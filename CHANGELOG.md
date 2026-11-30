@@ -1,5 +1,14 @@
 # better-auth-streampay
 
+## 3.7.1
+
+### Patch Changes
+
+- a5f2f5c: Tighten checkout payment evidence. One-time checkout verification now requires review for subscription, metered subscription, recurring, and proration invoices, applies the invoice's payment method when the payment detail omits it, and treats any collected amount on a link without a completed invoice as needing review. Subscription checkout links that report no billing interval are closed as a quote mismatch. Payment recovery accepts a paid checkout whose buyer chose a different seat count within the plan's editable bounds.
+- a5f2f5c: Release a durable refund request that never reached StreamPay instead of holding the payment for review, and return `PAYMENT_REFUND_REJECTED` for a rejected request key. A new request key now refreshes the payment's earlier request and reports `PAYMENT_REFUND_REVIEW_REQUIRED` when that request needs review. Refund amounts are normalized the same way in both refund modes.
+- a5f2f5c: Accept only the current period's recurring invoice as renewal evidence, so a proration or an older invoice no longer triggers `onSubscriptionRenewed`. Recover missed cycles when StreamPay's invoice and subscription period boundaries differ by seconds and after a lifecycle event advanced the local cycle number, and announce a paid checkout once when its creation event linked the subscription but the activation event was lost.
+- a5f2f5c: Deduplicate webhook deliveries on StreamPay's `event_idempotency_id`, so retries and dashboard re-sends of one event run once and distinct events with the same timestamp are no longer merged. Existing inbox records keep their legacy key. Log the name and a bounded message for errors that do not come from StreamPay, such as database or callback failures, while StreamPay errors still log only status, code, and request ID.
+
 ## 3.7.0
 
 ### Minor Changes
