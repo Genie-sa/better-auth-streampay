@@ -2,6 +2,8 @@ import { vi } from "vitest";
 import type { PluginAdapter, Subscription, SyncContext } from "../../src/plugins/subscriptions";
 import type { StreamPayWebhookPayload } from "../../src/webhooks/events";
 
+type WhereOperator = "lt" | "lte" | "contains";
+
 let nextId = 0;
 
 export function createMockAdapter(): PluginAdapter & {
@@ -25,12 +27,15 @@ export function createMockAdapter(): PluginAdapter & {
 
 	function satisfies(
 		actual: unknown,
-		clause: { value: unknown; operator?: "lt" | "lte" | undefined },
+		clause: { value: unknown; operator?: WhereOperator | undefined },
 	): boolean {
 		const left = comparable(actual ?? null);
 		const right = comparable(clause.value ?? null);
 		if (!clause.operator) return left === right;
 		if (left === null || right === null) return false;
+		if (clause.operator === "contains") {
+			return typeof left === "string" && typeof right === "string" && left.includes(right);
+		}
 		const order =
 			(left as number | string) < (right as number | string) ? -1 : left === right ? 0 : 1;
 		return clause.operator === "lt" ? order < 0 : order <= 0;
@@ -39,7 +44,7 @@ export function createMockAdapter(): PluginAdapter & {
 	/** Mirrors SQL: undefined columns read as NULL, dates compare by instant, and NULL never orders. */
 	function matches(
 		row: Record<string, unknown>,
-		where: Array<{ field: string; value: unknown; operator?: "lt" | "lte" | undefined }>,
+		where: Array<{ field: string; value: unknown; operator?: WhereOperator | undefined }>,
 	): boolean {
 		return where.every((clause) => satisfies(row[clause.field], clause));
 	}
@@ -109,7 +114,7 @@ export function createMockAdapter(): PluginAdapter & {
 		},
 		async findMany<T>(args: {
 			model: string;
-			where?: Array<{ field: string; value: unknown; operator?: "lt" | "lte" }>;
+			where?: Array<{ field: string; value: unknown; operator?: WhereOperator }>;
 			limit?: number;
 			offset?: number;
 			sortBy?: { field: string; direction: "asc" | "desc" };

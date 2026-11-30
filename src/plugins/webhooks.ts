@@ -4,7 +4,11 @@ import type { StreamPayOptions } from "../types";
 import { summarizeStreamPayError } from "../utils/format-error";
 import { getLogger } from "../utils/logger";
 import { dispatchWebhook, type WebhookHandlers } from "../webhooks/dispatcher";
-import { isKnownStreamPayWebhookPayload, isStreamPayWebhookEnvelope } from "../webhooks/events";
+import {
+	fromProvider,
+	isKnownStreamPayWebhookPayload,
+	isStreamPayWebhookEnvelope,
+} from "../webhooks/events";
 import {
 	DEFAULT_MAX_WEBHOOK_ATTEMPTS,
 	deliverWebhookEvent,
@@ -132,7 +136,7 @@ export const webhooks = (webhooksOptions: WebhooksOptions) => {
 								message: "Webhook body is not a valid StreamPay event envelope.",
 							});
 						}
-						const payload = parsed;
+						const payload = fromProvider(parsed);
 
 						if (registry?.subscriptionWebhookSync && isKnownStreamPayWebhookPayload(payload)) {
 							try {

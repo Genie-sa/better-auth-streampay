@@ -1,7 +1,13 @@
+import type { SubscriptionDetailed } from "@streamsdk/typescript";
 import type { StreamPayClient } from "../../types";
 import { findPaidCheckoutInvoice } from "../../utils/payment-evidence";
 import type { StreamPayWebhookPayload } from "../../webhooks/events";
-import { WEBHOOK_EVENT_MODEL, type WebhookEventRow, webhookEventId } from "../../webhooks/inbox";
+import {
+	deliverWebhookEvent,
+	WEBHOOK_EVENT_MODEL,
+	type WebhookEventRow,
+	webhookEventId,
+} from "../../webhooks/inbox";
 import type { SyncContext } from "./adapter";
 import type { ResolvedPlans } from "./plans";
 import {
@@ -10,13 +16,19 @@ import {
 	parseDate,
 	projectSubscriptionAgainstExisting,
 	subscriptionItemProductId,
+	subscriptionItemQuantity,
 } from "./reconcile";
 import {
 	confirmLatestRenewal,
 	findNextHistoricalRenewal,
 	renewalBaseline,
 } from "./renewal-evidence";
-import { releaseLockOfCompletedRenewal, syncWebhookPayload } from "./sync";
+import {
+	initialActivationEventId,
+	initialActivationScope,
+	releaseLockOfCompletedRenewal,
+	syncWebhookPayload,
+} from "./sync";
 import {
 	APP_ID_METADATA_KEY,
 	PLAN_NAME_METADATA_KEY,
@@ -123,6 +135,30 @@ async function recoverTrial(
 	return updated ? "recovered" : "retry";
 }
 
+/** The reserved quote, rescaled to the seat count a buyer may choose on the hosted checkout. */
+function expectedCheckoutTotal(
+	row: Subscription,
+	plan: StreamPayPlanLike,
+	stream: SubscriptionDetailed,
+): number | null {
+	const reserved = row.amountInSmallestUnit;
+	if (!plan.seatBilling?.customerEditable) return reserved;
+	const item = stream.items?.find((entry) => subscriptionItemProductId(entry) === plan.productId);
+	const paidSeats = item ? subscriptionItemQuantity(item) : null;
+	const { minimum = 1, maximum } = plan.seatBilling;
+	if (
+		reserved === null ||
+		!row.seats ||
+		reserved % row.seats !== 0 ||
+		paidSeats === null ||
+		paidSeats < minimum ||
+		(maximum !== undefined && paidSeats > maximum)
+	)
+		return null;
+	const total = (reserved / row.seats) * paidSeats;
+	return Number.isSafeInteger(total) ? total : null;
+}
+
 async function recoverCheckout(
 	ctx: SyncContext,
 	row: Subscription,
@@ -140,12 +176,7 @@ async function recoverCheckout(
 		return recoverTrial(ctx, row, options, plan, linkId, consumerId);
 	const invoice = evidence.invoice;
 	const subscriptionId = invoice?.subscription_id ?? invoice?.subscription?.id;
-	if (
-		!invoice ||
-		!subscriptionId ||
-		invoice.currency !== row.currency ||
-		invoice.total !== row.amountInSmallestUnit
-	) {
+	if (!invoice || !subscriptionId || invoice.currency !== row.currency) {
 		return "needs_review";
 	}
 
@@ -159,7 +190,8 @@ async function recoverCheckout(
 		stream.id !== subscriptionId ||
 		stream.organization_consumer_id !== consumerId ||
 		stream.status !== "ACTIVE" ||
-		!stream.items?.some((item) => subscriptionItemProductId(item) === plan.productId)
+		!stream.items?.some((item) => subscriptionItemProductId(item) === plan.productId) ||
+		invoice.total !== expectedCheckoutTotal(row, plan, stream)
 	) {
 		return "needs_review";
 	}
@@ -243,7 +275,7 @@ async function recoverRenewal(
 		const historical = await findNextHistoricalRenewal(client, stream, row, baseline);
 		if (!historical) return "needs_review";
 		({ invoiceId, cycle: claimedCycle } = historical);
-	} else if (!(await confirmLatestRenewal(client, row, invoiceId))) return "needs_review";
+	} else if (!(await confirmLatestRenewal(client, row, stream, invoiceId))) return "needs_review";
 
 	const renewal: StreamPayWebhookPayload = {
 		webhook_delivery_id: `recovery-renewal:${invoiceId}`,
@@ -275,14 +307,109 @@ async function recoverRenewal(
 	return (updated?.renewedCycleNumber ?? 0) >= claimedCycle ? "recovered" : "retry";
 }
 
+/**
+ * Evidence that the app already heard this subscription's activation: the shared receipt, or an
+ * activation delivery that a release before the receipt existed stored under its own key.
+ */
+async function findActivationReceipt(ctx: SyncContext, subscriptionId: string) {
+	const adapter = ctx.context.adapter;
+	const receipt = await adapter.findOne<WebhookEventRow>({
+		model: WEBHOOK_EVENT_MODEL,
+		where: [{ field: "eventId", value: initialActivationEventId(subscriptionId) }],
+	});
+	if (receipt) return receipt;
+	for (const field of ["eventId", "rawPayload"] as const) {
+		const [delivery] = await adapter.findMany<WebhookEventRow>({
+			model: WEBHOOK_EVENT_MODEL,
+			where: [
+				{ field: "eventType", value: "SUBSCRIPTION_ACTIVATED" },
+				{ field, operator: "contains", value: subscriptionId },
+			],
+			limit: 1,
+		});
+		if (delivery) return delivery;
+	}
+	return null;
+}
+
+/**
+ * A creation event can link and activate the row from StreamPay's state while the activation event
+ * is lost. Announces that paid checkout once, through the receipt a late activation event shares.
+ * Returns `null` when the row needs no announcement.
+ */
+async function recoverActivation(
+	ctx: SyncContext,
+	row: Subscription,
+	{ client, subscriptions }: RecoveryOptions,
+): Promise<PaymentRecoveryStatus | null> {
+	const subscriptionId = row.streampaySubscriptionId;
+	const linkId = row.streampayPaymentLinkId;
+	const consumerId = row.streampayConsumerId;
+	if (
+		!subscriptions.onSubscriptionActivated ||
+		row.status !== "active" ||
+		!subscriptionId ||
+		!linkId ||
+		!consumerId
+	)
+		return null;
+	const receiptId = initialActivationEventId(subscriptionId);
+	const receipt = await findActivationReceipt(ctx, subscriptionId);
+	if (receipt?.eventId === receiptId && receipt.status === "pending") return "retry";
+	if (receipt?.eventId === receiptId && receipt.status === "dead_letter") return "needs_review";
+	if (receipt) return null;
+
+	const stream = await client.getSubscription(subscriptionId);
+	if (
+		stream.id !== subscriptionId ||
+		stream.organization_consumer_id !== consumerId ||
+		stream.status !== "ACTIVE" ||
+		(stream.current_cycle_number ?? 1) !== 1 ||
+		stream.latest_invoice?.payment_link_id !== linkId
+	)
+		return null;
+	const evidence = await findPaidCheckoutInvoice(client, linkId, consumerId);
+	if (evidence.status !== "paid") return "needs_review";
+	const { invoice } = evidence;
+	if (
+		(invoice.subscription_id ?? invoice.subscription?.id) !== subscriptionId ||
+		(row.currency !== null && invoice.currency !== row.currency)
+	)
+		return "needs_review";
+
+	const activation: StreamPayWebhookPayload = {
+		event_type: "SUBSCRIPTION_ACTIVATED",
+		entity_type: "SUBSCRIPTION",
+		entity_id: subscriptionId,
+		entity_url: "",
+		status: "ACTIVE",
+		timestamp: stream.updated_at ?? new Date().toISOString(),
+		data: {
+			payment_link: { id: linkId, url: "" },
+			invoice: { id: invoice.id, url: "" },
+		},
+	};
+	await deliverWebhookEvent(
+		ctx,
+		initialActivationScope(client, subscriptions, subscriptions.retryOnCallbackError !== false),
+		activation,
+		{ rawBody: JSON.stringify(activation), signatureHeader: null },
+	);
+	const stored = await ctx.context.adapter.findOne<WebhookEventRow>({
+		model: WEBHOOK_EVENT_MODEL,
+		where: [{ field: "eventId", value: receiptId }],
+	});
+	return stored?.status === "completed" ? "recovered" : "retry";
+}
+
 export async function reconcileSubscriptionPayment(
 	ctx: SyncContext,
 	row: Subscription,
 	options: RecoveryOptions,
-) {
+): Promise<PaymentRecoveryStatus> {
 	if (row.status === "incomplete" && !row.streampaySubscriptionId)
 		return recoverCheckout(ctx, row, options);
-	return recoverRenewal(ctx, row, options);
+	return (await recoverActivation(ctx, row, options)) ?? recoverRenewal(ctx, row, options);
 }
 
 export async function reconcileSubscriptionPayments(

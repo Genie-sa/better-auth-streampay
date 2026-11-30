@@ -103,12 +103,10 @@ describe("toAPIError", () => {
 		);
 	});
 
-	it("omits unclassified error messages", () => {
+	it("keeps the message of an error that did not come from StreamPay", () => {
 		const logger = createMockLogger();
 		expect(() => toAPIError("generic:", new Error("network down"), logger)).toThrow();
-		const message = logger.error.mock.calls[0]?.[0];
-		expect(message).toBe("generic: StreamPay request failed");
-		expect(message).not.toContain("[");
+		expect(logger.error.mock.calls[0]?.[0]).toBe("generic: Error: network down");
 	});
 
 	it("omits provider body content and validation messages from logs", () => {

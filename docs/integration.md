@@ -302,9 +302,12 @@ payment and checks that the combined amount matches the invoice and your quote. 
 also includes `paymentIds` for these invoices. Use `invoiceId` to apply fulfillment once per order.
 
 The helper returns `unpaid` for an open link without a completed invoice or collected funds.
-Incomplete, refunded, mismatched, or ambiguous payment evidence requires review. By default,
-payments recorded by hand in StreamPay require review. Set `allowManualPayments: true` in the
-server call if your app accepts those methods.
+Incomplete, refunded, mismatched, or ambiguous payment evidence requires review, and so does an
+invoice that belongs to a subscription or a metered subscription, or whose type is not one-time
+or installments. By default, payments recorded by hand in StreamPay require review. The helper
+reads the payment method from the payment, or from the invoice when the payment omits it, and
+requires review when the two disagree. Set `allowManualPayments: true` in the server call if
+your app accepts those methods.
 
 Call this helper from an `INVOICE_COMPLETED` handler, a checkout return, or scheduled
 reconciliation. Keep the payment link and expected quote in server-owned state.
@@ -445,7 +448,9 @@ const { results, nextOffset } = await auth.api.reconcileStreampaySubscriptionPay
 Carry `nextOffset` into the next batch and restart at zero after the end of each sweep. Report
 `needs_review` results to whoever handles payment exceptions. A `retry` result can be checked in
 the next sweep. Recovery verifies a paid invoice and its payment before activating a paid
-checkout. For free trials, it checks the provider's active trial, the exact reserved checkout
+checkout. When a plan lets buyers edit the seat count, recovery accepts the seat count the
+provider subscription reports if it is within the plan's bounds and the invoice matches it at the
+reserved per-seat price. For free trials, it checks the provider's active trial, the exact reserved checkout
 link and its metadata, the consumer, and the plan. A pending or unlinked trial does not grant
 access through recovery. Recovering a trial does not emit a paid activation callback.
 
@@ -714,7 +719,19 @@ the claim without retrying the refund. StreamPay can reject a remaining-balance 
 `PAYMENT_REFUNDED_ALREADY` after a partial refund. If there is no evidence that the balance was
 refunded, the request stays in `needs_review` for provider follow-up.
 
-The plugin only reads StreamPay when you retry an existing request.
+A request that has not reached StreamPay within one minute, for example because the payment read
+stalled or the server stopped, is released as `rejected` and sends nothing, so the payment accepts
+a new request key. The original request then fails with `PAYMENT_REFUND_REJECTED`, which is also
+the answer when a rejected key is retried. A request for a payment that another key still holds
+returns `PAYMENT_REFUND_IN_PROGRESS` while that refund is in flight and
+`PAYMENT_REFUND_REVIEW_REQUIRED` once it needs review.
+
+The plugin reads StreamPay again when you check or retry a request, and when a new key finds the
+payment held by an earlier request, so a refund that has settled since releases the payment.
+
+String amounts are normalized before they are sent, so `.50`, `+0.50`, and `00.50` are sent as
+`0.50` in both refund modes. A numeric amount must be a plain decimal with at most three fraction
+digits.
 
 ## Webhooks
 
@@ -754,9 +771,13 @@ The default is `false` to preserve existing installations that have no inbox tab
 A handler event that keeps failing is dead-lettered after `maxWebhookAttempts` deliveries
 (default 5), the same budget `subscriptions({ maxWebhookAttempts })` sets for subscription sync.
 
-The inbox uses StreamPay's `webhook_delivery_id` when the verified body includes it. Older
-envelopes use the existing event key. An existing inbox record keeps its original key when StreamPay
-redelivers it with a delivery ID, so upgrading preserves completed deliveries and pending work.
+The inbox deduplicates on StreamPay's `event_idempotency_id`, which stays the same across retries,
+dashboard re-sends, and endpoints, and stores the receipt as `event:<id>`. Envelopes without it,
+such as re-sends of webhooks created before StreamPay added the field, use the legacy key built from
+`event_type`, `entity_id`, and `timestamp`. An inbox record stored under the legacy key keeps that
+key when StreamPay redelivers the event with an `event_idempotency_id`, so upgrading preserves
+completed deliveries and pending work. Callback `idempotencyKey` values derive from the same
+receipt, so they stay stable across redeliveries.
 
 Verified payloads are persisted when processing is claimed, so an interrupted delivery can be
 recovered after its two-minute lease expires. A delivery that arrives while another worker holds

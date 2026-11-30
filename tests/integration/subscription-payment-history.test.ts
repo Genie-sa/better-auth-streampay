@@ -207,6 +207,30 @@ describe(`subscription payment history (${TEST_WITH})`, () => {
 		);
 	});
 
+	it("recovers missed cycles when subscription and invoice boundaries differ by seconds", async () => {
+		const { h, id, latest, onSubscriptionRenewed } = await renewalHistory();
+		const drift = (at: string, ms: number) => new Date(new Date(at).getTime() + ms).toISOString();
+		await h.setRow("subscription", id, { periodEnd: new Date(drift(windows[1], 2_000)) });
+		const provider = (offsetMs: number) =>
+			providerSubscription(subId, "ACTIVE", {
+				current_cycle_number: 3,
+				current_period_start: drift(windows[2], offsetMs),
+				current_period_end: drift(windows[3], offsetMs),
+				currency: "SAR",
+				latest_invoice: latest,
+				updated_at: windows[2],
+			});
+
+		h.stream.getSubscription.mockResolvedValue(provider(5 * 60_000));
+		expect(await reconcile(h)).toMatchObject({ results: [{ status: "needs_review" }] });
+
+		h.stream.getSubscription.mockResolvedValue(provider(-2_000));
+		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
+		expect(onSubscriptionRenewed).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:2` }),
+		);
+	});
+
 	it("keeps legacy rows without a cycle number on latest-period verification", async () => {
 		const { h, id, onSubscriptionRenewed } = await renewalHistory();
 		await h.setRow("subscription", id, { currentCycleNumber: null, renewedCycleNumber: null });
@@ -292,6 +316,101 @@ describe(`subscription payment history (${TEST_WITH})`, () => {
 		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
 		expect(onSubscriptionRenewed).toHaveBeenNthCalledWith(
 			3,
+			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:3` }),
+		);
+	});
+
+	it.each([
+		["a proration invoice", { type: "PRORATION" as const, total_amount: "0.01" }, 1],
+		["an earlier recurring invoice", {}, 100],
+	])("does not renew the current cycle from %s", async (_, override, minorAmount) => {
+		const { h, id, onSubscriptionRenewed } = await renewalHistory();
+		await h.setRow("subscription", id, {
+			currentCycleNumber: 2,
+			renewedCycleNumber: 2,
+			periodStart: new Date(windows[1]),
+			periodEnd: new Date(windows[2]),
+		});
+		const stale = { ...recurringInvoice("stale", windows[0], windows[1]), ...override };
+		h.stream.getSubscription.mockResolvedValue(
+			providerSubscription(subId, "ACTIVE", {
+				current_cycle_number: 3,
+				current_period_start: windows[2],
+				current_period_end: windows[3],
+				currency: "SAR",
+				latest_invoice: stale,
+				updated_at: windows[2],
+			}),
+		);
+		h.stream.getInvoice.mockResolvedValue(stale);
+		h.stream.getPayment.mockImplementation(async (paymentId) => ({
+			id: paymentId,
+			currency: "SAR",
+			current_status: "SUCCEEDED",
+			amount_in_smallest_unit: minorAmount,
+		}));
+
+		expect(await reconcile(h)).toMatchObject({ results: [{ status: "needs_review" }] });
+		expect((await h.deliver(completion(stale.id))).status).toBe(200);
+		expect(onSubscriptionRenewed).not.toHaveBeenCalled();
+		expect(await h.rows("subscription")).toMatchObject([
+			{ renewedCycleNumber: 2, periodEnd: new Date(windows[2]) },
+		]);
+	});
+
+	it("accepts the current recurring invoice when provider period boundaries drift by seconds", async () => {
+		const { h, id, latest, onSubscriptionRenewed } = await renewalHistory();
+		await h.setRow("subscription", id, { currentCycleNumber: 2, renewedCycleNumber: 2 });
+		await h.setRow("subscription", id, {
+			periodStart: new Date(windows[1]),
+			periodEnd: new Date(windows[2]),
+		});
+		const drifted = {
+			...latest,
+			period_start: windows[2].replace("Z", ""),
+			period_end: "2026-08-31T23:59:58",
+		};
+		h.stream.getInvoice.mockResolvedValue(drifted);
+		h.stream.getSubscription.mockResolvedValue(
+			providerSubscription(subId, "ACTIVE", {
+				current_cycle_number: 3,
+				current_period_start: windows[2],
+				current_period_end: windows[3],
+				currency: "SAR",
+				latest_invoice: drifted,
+				updated_at: windows[2],
+			}),
+		);
+
+		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
+		expect(onSubscriptionRenewed).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:3` }),
+		);
+	});
+
+	it("recovers missed cycles after a plan update advanced the local cycle", async () => {
+		const { h, onSubscriptionRenewed } = await renewalHistory();
+		const planUpdate = {
+			event_type: "SUBSCRIPTION_PLAN_UPDATED",
+			entity_type: "SUBSCRIPTION",
+			entity_id: subId,
+			timestamp: windows[2],
+		};
+		expect((await h.deliver(planUpdate)).status).toBe(200);
+		expect(await h.rows("subscription")).toMatchObject([
+			{ currentCycleNumber: 3, renewedCycleNumber: 1 },
+		]);
+
+		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
+		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
+		expect(await reconcile(h)).toMatchObject({ results: [{ status: "unchanged" }] });
+		expect(onSubscriptionRenewed).toHaveBeenCalledTimes(2);
+		expect(onSubscriptionRenewed).toHaveBeenNthCalledWith(
+			1,
+			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:2` }),
+		);
+		expect(onSubscriptionRenewed).toHaveBeenNthCalledWith(
+			2,
 			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:3` }),
 		);
 	});

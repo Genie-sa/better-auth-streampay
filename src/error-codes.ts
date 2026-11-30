@@ -35,6 +35,8 @@ export const $ERROR_CODES = defineErrorCodes({
 	PAYMENT_REFUND_KEY_CONFLICT: "This request key already identifies another refund.",
 	PAYMENT_REFUND_IN_PROGRESS: "A refund is in progress. Check the payment before trying again.",
 	PAYMENT_REFUND_REVIEW_REQUIRED: "Check the refund in StreamPay before trying again.",
+	PAYMENT_REFUND_REJECTED:
+		"This refund request was not completed. Use a new request key to try again.",
 	PAYMENT_REFUND_FAILED: "The payment processor rejected the refund.",
 	PAYMENT_GATEWAY_DECLINED: "The payment was declined by the gateway.",
 	PAYMENT_GATEWAY_UNAVAILABLE: "The payment gateway is temporarily unavailable. Try again later.",

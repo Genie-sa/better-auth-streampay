@@ -21,9 +21,11 @@ const PAYMENT_LOOKUP_CONCURRENCY = 6;
 const paidInvoice = z.object({
 	id,
 	status: z.literal("COMPLETED"),
+	type: id.optional(),
 	payment_link_id: id.nullish(),
 	subscription_id: id.nullish(),
 	subscription: z.object({ id }).nullish(),
+	metered_subscription_id: id.nullish(),
 	organization_consumer_id: id,
 	currency: id,
 	total_amount: z.string(),
@@ -32,7 +34,10 @@ const paidInvoice = z.object({
 	paid_amount: z.string().optional(),
 	remaining_amount_in_smallest_unit: minorAmount.nullish(),
 	total_refunded: z.string().optional(),
-	payments: z.array(z.object({ id })).min(1).max(MAX_INSTALLMENTS),
+	payments: z
+		.array(z.object({ id, payment_method: id.nullish() }))
+		.min(1)
+		.max(MAX_INSTALLMENTS),
 });
 
 const paidPayment = z.object({
@@ -79,6 +84,9 @@ export async function confirmInvoice(
 	)
 		return null;
 
+	const listedMethods = new Map(
+		invoice.data.payments.map((payment) => [payment.id, payment.payment_method ?? null]),
+	);
 	let verifiedTotal = 0;
 	for (let i = 0; i < paymentIds.length; i += PAYMENT_LOOKUP_CONCURRENCY) {
 		const payments = await Promise.all(
@@ -94,8 +102,11 @@ export async function confirmInvoice(
 				amountToSmallestUnit(String(result.data.amount_refunded ?? 0), currency) !== 0
 			)
 				return null;
+			const listedMethod = listedMethods.get(id) ?? null;
+			const reportedMethod = result.data.payment_method ?? null;
+			if (listedMethod && reportedMethod && listedMethod !== reportedMethod) return null;
 			// Older provider responses may omit the method for a single payment.
-			const method = result.data.payment_method;
+			const method = reportedMethod ?? listedMethod;
 			const methodAllowed = method
 				? AUTOMATED_PAYMENT_METHODS.has(method) ||
 					(policy.allowManualPayments === true && MANUAL_PAYMENT_METHODS.has(method))
@@ -123,7 +134,10 @@ export async function findPaidCheckoutInvoice(
 	const invoices = list.data ?? [];
 	if (invoices.length === 0) {
 		const link = await client.getPaymentLink(linkId);
-		if (link.id !== linkId || Number(link.amount_collected_in_smallest_unit) > 0) {
+		const collected = [link.amount_collected_in_smallest_unit, link.amount_collected].filter(
+			(amount) => amount != null,
+		);
+		if (link.id !== linkId || collected.some((amount) => Number(amount) !== 0)) {
 			return { status: "needs_review" } as const;
 		}
 		return { status: "unpaid" } as const;

@@ -1,6 +1,34 @@
 import { describe, expect, it } from "vitest";
-import { formatStreamPayError } from "../src/utils/format-error";
+import { formatStreamPayError, summarizeStreamPayError } from "../src/utils/format-error";
 import { mockApiError } from "./utils/helpers";
+
+describe("summarizeStreamPayError", () => {
+	it("keeps only structured identifiers from a provider error", () => {
+		const err = mockApiError(422, {
+			error: { code: "INVALID_PHONE", message: "Phone +966500000000 is invalid" },
+		});
+		Object.defineProperty(err, "requestId", { value: "req_1", enumerable: true });
+		const summary = summarizeStreamPayError(err);
+		expect(summary).toBe(
+			"StreamPay request failed [status=422 code=INVALID_PHONE request_id=req_1]",
+		);
+		expect(summary).not.toContain("+966500000000");
+	});
+
+	it("keeps the name and message of an application error", () => {
+		expect(summarizeStreamPayError(new TypeError("db down"))).toBe("TypeError: db down");
+	});
+
+	it("bounds a long application error message", () => {
+		const summary = summarizeStreamPayError(new Error("x".repeat(5000)));
+		expect(summary.length).toBeLessThanOrEqual(520);
+		expect(summary.startsWith("Error: xxx")).toBe(true);
+	});
+
+	it("does not print a thrown non-Error value", () => {
+		expect(summarizeStreamPayError({ token: "secret" })).toBe("Non-Error value thrown (object)");
+	});
+});
 
 describe("formatStreamPayError", () => {
 	describe("StreamPay error envelope", () => {

@@ -138,6 +138,15 @@ const ConsumersListQuery = z
 	})
 	.passthrough();
 
+/** Three fraction digits cover every minor unit StreamPay supports. */
+const PLAIN_DECIMAL_AMOUNT = /^\d+(?:\.\d{1,3})?$/;
+
+function canonicalDecimal(amount: string): string {
+	const [integer = "", fraction = ""] = amount.replace(/^\+/, "").split(".");
+	const whole = integer.replace(/^0+(?=\d)/, "") || "0";
+	return fraction ? `${whole}.${fraction}` : whole;
+}
+
 const RefundBody = z
 	.object({
 		idempotencyKey: refundIntentKey.optional(),
@@ -145,11 +154,16 @@ const RefundBody = z
 		refund_note: z.string().max(512).nullable().optional(),
 		amount: z
 			.union([
-				z.number().finite().positive(),
+				z
+					.number()
+					.finite()
+					.positive()
+					.refine((amount) => PLAIN_DECIMAL_AMOUNT.test(String(amount))),
 				z
 					.string()
 					.regex(/^\+?(?:\d+(?:\.\d*)?|\.\d+)$/)
-					.refine((amount) => /[1-9]/.test(amount)),
+					.refine((amount) => /[1-9]/.test(amount))
+					.transform(canonicalDecimal),
 			])
 			.nullable()
 			.optional(),

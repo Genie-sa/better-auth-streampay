@@ -5,7 +5,7 @@ import type { PluginAdapter, SyncContext } from "../plugins/subscriptions/adapte
 import { readEnvelope, readSdkErrorFields } from "../utils/error-envelope";
 import { scopedLogger } from "../utils/logger";
 import { isUniqueConstraintError } from "../utils/unique-constraint";
-import { isStreamPayWebhookEnvelope, type StreamPayWebhookEnvelope } from "./events";
+import { fromProvider, isStreamPayWebhookEnvelope, type StreamPayWebhookEnvelope } from "./events";
 
 export const WEBHOOK_EVENT_MODEL = "streampayWebhookEvent";
 export const DEFAULT_MAX_WEBHOOK_ATTEMPTS = 5;
@@ -126,10 +126,18 @@ function legacyEventId(payload: StreamPayWebhookEnvelope): string | null {
 	return `${payload.event_type}:${payload.entity_id}:${payload.timestamp}`;
 }
 
+function stableEventId(payload: StreamPayWebhookEnvelope): string | null {
+	if (payload.event_idempotency_id) return `event:${payload.event_idempotency_id}`;
+	if (payload.webhook_delivery_id) return `delivery:${payload.webhook_delivery_id}`;
+	return null;
+}
+
+/**
+ * StreamPay's `event_idempotency_id` survives retries and re-sends; `webhook_delivery_id` is set
+ * only on events the plugin builds during recovery. Envelopes without either keep the legacy key.
+ */
 export function webhookEventId(payload: StreamPayWebhookEnvelope): string | null {
-	return payload.webhook_delivery_id
-		? `delivery:${payload.webhook_delivery_id}`
-		: legacyEventId(payload);
+	return stableEventId(payload) ?? legacyEventId(payload);
 }
 
 function scopedEventId(eventId: string | null, prefix: string | null): string | null {
@@ -214,7 +222,7 @@ export async function claimOrAdvanceWebhookEvent(
 	const prefix = scope ?? null;
 	const legacyId = scopedEventId(legacyEventId(payload), prefix);
 	const legacyRow =
-		eventKey === undefined && payload.webhook_delivery_id && legacyId
+		eventKey === undefined && stableEventId(payload) && legacyId
 			? await ctx.context.adapter.findOne<WebhookEventRow>({
 					model: WEBHOOK_EVENT_MODEL,
 					where: [{ field: "eventId", value: legacyId }],
@@ -570,7 +578,9 @@ export function createWebhookInbox(): WebhookInbox {
 		} catch {
 			return unreplayable("has malformed stored JSON");
 		}
-		const run = isStreamPayWebhookEnvelope(payload) ? entry.scope.prepare(payload) : null;
+		const run = isStreamPayWebhookEnvelope(payload)
+			? entry.scope.prepare(row.signatureHeader ? fromProvider(payload) : payload)
+			: null;
 		if (!run) return unreplayable("has an invalid stored payload");
 		return { scope: entry.scope, run };
 	}
