@@ -29,8 +29,27 @@ describe("StreamPayAmount.toHalalat", () => {
 		expect(StreamPayAmount.toHalalat("-5.25")).toBe(-525);
 	});
 
+	it("accepts supported decimal string formats", () => {
+		expect(StreamPayAmount.toHalalat("+5")).toBe(500);
+		expect(StreamPayAmount.toHalalat(".5")).toBe(50);
+		expect(StreamPayAmount.toHalalat("5.")).toBe(500);
+		expect(StreamPayAmount.toHalalat("1e2")).toBe(10000);
+		expect(StreamPayAmount.toHalalat(" 10.50 ")).toBe(1050);
+	});
+
 	it("throws on NaN / Infinity / non-numeric strings", () => {
 		expect(() => StreamPayAmount.toHalalat("abc")).toThrow(RangeError);
+		for (const [sar, message] of [
+			["", 'invalid SAR value ""'],
+			["   ", 'invalid SAR value "   "'],
+			["\n", 'invalid SAR value "\\n"'],
+			["0x1A", 'invalid SAR value "0x1A"'],
+			["0b11", 'invalid SAR value "0b11"'],
+			["0o7", 'invalid SAR value "0o7"'],
+		] as const) {
+			expect(() => StreamPayAmount.toHalalat(sar)).toThrow(RangeError);
+			expect(() => StreamPayAmount.toHalalat(sar)).toThrow(message);
+		}
 		expect(() => StreamPayAmount.toHalalat(Number.NaN)).toThrow(RangeError);
 		expect(() => StreamPayAmount.toHalalat(Number.POSITIVE_INFINITY)).toThrow(RangeError);
 		expect(() => StreamPayAmount.toHalalat(Number.MAX_SAFE_INTEGER)).toThrow(RangeError);

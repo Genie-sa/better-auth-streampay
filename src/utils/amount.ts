@@ -1,8 +1,15 @@
 export const StreamPayAmount = {
 	toHalalat(sar: string | number): number {
+		const displaySar = typeof sar === "string" ? JSON.stringify(sar) : String(sar);
+		if (
+			typeof sar === "string" &&
+			!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(sar.trim())
+		) {
+			throw new RangeError(`StreamPayAmount.toHalalat: invalid SAR value ${displaySar}`);
+		}
 		const asNumber = typeof sar === "string" ? Number(sar) : sar;
 		if (!Number.isFinite(asNumber)) {
-			throw new RangeError(`StreamPayAmount.toHalalat: invalid SAR value ${String(sar)}`);
+			throw new RangeError(`StreamPayAmount.toHalalat: invalid SAR value ${displaySar}`);
 		}
 		const absoluteHalalat = Math.round(Number(`${Math.abs(asNumber)}e2`));
 		const halalat = Math.sign(asNumber) * absoluteHalalat;
