@@ -31,8 +31,25 @@ export function formatStreamPayError(err: unknown): string {
 	}
 }
 
-/** Provider responses may echo submitted values. Only log bounded, structured identifiers. */
+const MAX_LOGGED_MESSAGE_LENGTH = 500;
+
+function isProviderError(error: Error): boolean {
+	return error.name === "StreamSDKError" || readSdkErrorFields(error).status !== undefined;
+}
+
+/**
+ * Provider responses may echo submitted values, so a StreamPay error logs only bounded, structured
+ * identifiers. Other errors keep their name and a bounded message so operators can diagnose them.
+ */
 export function summarizeStreamPayError(error: unknown): string {
+	if (!(error instanceof Error)) return `Non-Error value thrown (${typeof error})`;
+	if (!isProviderError(error)) {
+		const message =
+			error.message.length > MAX_LOGGED_MESSAGE_LENGTH
+				? `${error.message.slice(0, MAX_LOGGED_MESSAGE_LENGTH)}…`
+				: error.message;
+		return `${error.name}: ${message}`;
+	}
 	const { status, code, requestId } = parseStreamPayError(error);
 	const safeId = /^[A-Za-z0-9_-]{1,128}$/;
 	const fields = [];

@@ -126,6 +126,12 @@ export type CheckoutParams = z.infer<typeof CheckoutBody>;
 
 type PaymentLinkItem = CreatePaymentLinkDto["items"][number];
 
+const ONE_TIME_INVOICE_TYPES: ReadonlySet<string> = new Set([
+	"ONE_OFF",
+	"ONE_OFF_FUTURE",
+	"INSTALLMENTS",
+]);
+
 const SERVER_ONLY_CHECKOUT_FIELDS = [
 	"products",
 	"slug",
@@ -302,8 +308,10 @@ export const checkout = (checkoutOptions: CheckoutOptions = {}) => {
 						if (evidence.status !== "paid") return ctx.json({ status: evidence.status });
 						const { invoice } = evidence;
 						if (
+							!ONE_TIME_INVOICE_TYPES.has(invoice.type ?? "") ||
 							invoice.subscription_id ||
 							invoice.subscription ||
+							invoice.metered_subscription_id ||
 							invoice.total !== ctx.body.amountInSmallestUnit ||
 							invoice.currency !== ctx.body.currency
 						) {

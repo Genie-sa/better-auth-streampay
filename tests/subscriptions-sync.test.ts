@@ -1809,7 +1809,7 @@ describe("syncWebhookPayload", () => {
 					m.includes("subscription callback onSubscriptionActivated failed"),
 				),
 			).toBe(true);
-			expect(ctx.logs.error.some((m) => m.includes("userland boom"))).toBe(false);
+			expect(ctx.logs.error.some((m) => m.includes("Error: userland boom"))).toBe(true);
 			expect(ctx.adapter.tables.streampayWebhookEvent?.[0]).toMatchObject({
 				status: "pending",
 				lastError: "Subscription callback onSubscriptionActivated failed: userland boom",

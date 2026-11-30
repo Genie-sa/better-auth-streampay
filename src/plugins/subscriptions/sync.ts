@@ -847,6 +847,13 @@ function initialCheckoutActivation(
 	);
 }
 
+const initialActivationKey = (subscriptionId: string) => `checkout:${subscriptionId}`;
+
+/** The inbox receipt that records the paid checkout's first activation callback. */
+export function initialActivationEventId(subscriptionId: string): string {
+	return `${ACTIVATION_EVENT_ID_PREFIX}:${initialActivationKey(subscriptionId)}`;
+}
+
 /** The paid checkout's first activation has one receipt across provider delivery and recovery. */
 export function initialActivationScope(
 	client: StreamPayClient,
@@ -855,7 +862,7 @@ export function initialActivationScope(
 ): WebhookInboxScope {
 	return {
 		eventIdPrefix: ACTIVATION_EVENT_ID_PREFIX,
-		eventKey: (event) => `checkout:${event.entity_id}`,
+		eventKey: (event) => initialActivationKey(event.entity_id),
 		maxAttempts: callbacks.maxWebhookAttempts ?? DEFAULT_MAX_WEBHOOK_ATTEMPTS,
 		isPermanentFailure: (err) => classifyWebhookFailure(err) === "PERMANENT",
 		prepare: (event) => {
@@ -1236,7 +1243,7 @@ async function handleRenewalEvidence(
 			!settlesLatestInvoice ||
 			!latestInvoiceId ||
 			stream.status !== "ACTIVE" ||
-			!(await confirmLatestRenewal(client, existing, latestInvoiceId))
+			!(await confirmLatestRenewal(client, existing, stream, latestInvoiceId))
 		)
 			return deferRenewal("the latest invoice has no verified payment for this subscription");
 	}

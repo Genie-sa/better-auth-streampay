@@ -416,9 +416,10 @@ export function buildSubscriptionEndpoints(
 					const currencyMismatch =
 						link.currency !== undefined && link.currency !== linkInput.currency;
 					const intervalMismatch =
-						link.recurring_interval != null && link.recurring_interval !== plan.billingInterval;
+						link.recurring_interval !== undefined &&
+						link.recurring_interval !== plan.billingInterval;
 					const intervalCountMismatch =
-						link.recurring_interval_count != null &&
+						link.recurring_interval_count !== undefined &&
 						link.recurring_interval_count !== (plan.billingIntervalCount ?? 1);
 					if (amountMismatch || currencyMismatch || intervalMismatch || intervalCountMismatch) {
 						try {
