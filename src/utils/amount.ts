@@ -1,13 +1,9 @@
 export const StreamPayAmount = {
 	toHalalat(sar: string | number): number {
-		const asNumber = typeof sar === "string" ? Number(sar) : sar;
-		if (!Number.isFinite(asNumber)) {
-			throw new RangeError(`StreamPayAmount.toHalalat: invalid SAR value ${String(sar)}`);
-		}
-		const absoluteHalalat = Math.round(Number(`${Math.abs(asNumber)}e2`));
-		const halalat = Math.sign(asNumber) * absoluteHalalat;
-		if (!Number.isSafeInteger(halalat)) {
-			throw new RangeError(`StreamPayAmount.toHalalat: SAR value is outside the safe range`);
+		const halalat = amountToSmallestUnit(String(sar), "SAR");
+		if (halalat === null) {
+			const shown = typeof sar === "string" ? JSON.stringify(sar) : String(sar);
+			throw new RangeError(`StreamPayAmount.toHalalat: invalid SAR value ${shown}`);
 		}
 		return halalat;
 	},
