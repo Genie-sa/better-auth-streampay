@@ -74,6 +74,7 @@ export interface StreamPayWebhookData {
 }
 
 const StreamPayWebhookEnvelopeSchema = z.object({
+	event_idempotency_id: z.string().min(1).max(128).nullish(),
 	webhook_delivery_id: z.string().min(1).max(128).optional(),
 	event_type: z.string().min(1),
 	entity_type: z.string().min(1),
@@ -89,6 +90,12 @@ export type StreamPayWebhookEnvelope<TData extends StreamPayWebhookData = Stream
 
 export function isStreamPayWebhookEnvelope(value: unknown): value is StreamPayWebhookEnvelope {
 	return StreamPayWebhookEnvelopeSchema.safeParse(value).success;
+}
+
+/** `webhook_delivery_id` marks events the plugin builds itself, so a provider body cannot set it. */
+export function fromProvider(payload: StreamPayWebhookEnvelope): StreamPayWebhookEnvelope {
+	const { webhook_delivery_id: _internalOnly, ...provided } = payload;
+	return provided;
 }
 
 function isStreamPayEventType(value: string): value is StreamPayEventType {

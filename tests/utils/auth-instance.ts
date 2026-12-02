@@ -2,11 +2,12 @@ import type { BetterAuthPlugin, Where } from "better-auth";
 import { getTestInstance } from "better-auth/test";
 import { streampayClient as createStreamPayClientPlugin } from "../../src/client";
 import { streampay } from "../../src/streampay";
-import type { StreamPayOptions, StreamPayPlugins } from "../../src/types";
+import type { StreamPayClient, StreamPayOptions, StreamPayPlugins } from "../../src/types";
 import { createMockStreamPayClient, type MockedStreamPayClient } from "./mocks";
 
 interface StreamPayTestInstanceOptions {
-	client?: MockedStreamPayClient;
+	/** A real SDK client with a local transport is not mocked; `streamPayClient` is then unusable. */
+	client?: MockedStreamPayClient | StreamPayClient;
 	streamPayOptions?: Partial<Omit<StreamPayOptions, "client" | "use">>;
 	use?: StreamPayPlugins;
 	disableTestUser?: boolean;

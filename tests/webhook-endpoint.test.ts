@@ -244,8 +244,8 @@ describe("webhooks plugin", () => {
 			expect(ctx.context.logger.error).toHaveBeenCalledWith(
 				expect.stringContaining("webhook handler failed"),
 			);
-			expect(ctx.context.logger.error).not.toHaveBeenCalledWith(
-				expect.stringContaining("database is down"),
+			expect(ctx.context.logger.error).toHaveBeenCalledWith(
+				expect.stringContaining("Error: database is down"),
 			);
 		});
 

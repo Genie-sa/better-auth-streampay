@@ -182,6 +182,8 @@ describe("subscriptions() endpoints", () => {
 			{ amount_in_smallest_unit: 12_000 },
 			{ currency: "USD" as const },
 			{ recurring_interval: "YEAR" as const },
+			{ recurring_interval: null as never },
+			{ recurring_interval_count: null },
 		])("closes a subscription link that disagrees with the configured quote", async (mismatch) => {
 			const plugin = buildSubsPlugin([PRO_PLAN], mockClient);
 			const handler = unwrapHandler(plugin.endpoints.upgradeSubscription);

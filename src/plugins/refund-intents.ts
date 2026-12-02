@@ -42,7 +42,11 @@ type RefundProviderRequest = PaymentRefundRequest & {
 	payment_is_part_of_related_set?: boolean | undefined;
 };
 
-type RefundStatus = "sending" | "pending" | "confirmed" | "needs_review" | "rejected";
+/**
+ * `claimed` holds the payment before any provider write. `sending` means the write may have
+ * started, so only provider evidence can settle it.
+ */
+type RefundStatus = "claimed" | "sending" | "pending" | "confirmed" | "needs_review" | "rejected";
 
 interface RefundIntent {
 	id: string;
@@ -95,7 +99,8 @@ function conflict(
 	code:
 		| "PAYMENT_REFUND_IN_PROGRESS"
 		| "PAYMENT_REFUND_REVIEW_REQUIRED"
-		| "PAYMENT_REFUND_KEY_CONFLICT",
+		| "PAYMENT_REFUND_KEY_CONFLICT"
+		| "PAYMENT_REFUND_REJECTED",
 ) {
 	return new APIError("CONFLICT", $ERROR_CODES[code]);
 }
@@ -224,13 +229,31 @@ function observeRefund(
 	}
 }
 
-async function refreshIntent(adapter: PluginAdapter, client: StreamPayClient, row: RefundIntent) {
-	if (row.status === "confirmed" || row.status === "rejected") return { row };
+function isFinal(status: RefundStatus) {
+	return status === "confirmed" || status === "rejected";
+}
+
+async function refreshIntent(
+	adapter: PluginAdapter,
+	client: StreamPayClient,
+	row: RefundIntent,
+): Promise<{ row: RefundIntent; payment?: PaymentResponse }> {
+	if (isFinal(row.status)) return { row };
 	if (
-		row.status === "sending" &&
+		(row.status === "claimed" || row.status === "sending") &&
 		Date.now() - new Date(row.createdAt).getTime() < REQUEST_WINDOW_MS
 	) {
 		return { row };
+	}
+	if (row.status === "claimed") {
+		// The owner moves a claim to `sending` before it writes, so an expired claim sent nothing.
+		const released = await writeOutcome(adapter, row, "rejected");
+		if (released) return { row: released };
+		const current = await adapter.findOne<RefundIntent>({
+			model: MODEL,
+			where: [{ field: "id", value: row.id }],
+		});
+		return { row: current ?? row };
 	}
 	let payment: PaymentResponse;
 	try {
@@ -259,7 +282,8 @@ export async function getRefundIntent(
 	const { row } = await refreshIntent(adapter, client, stored);
 	return {
 		paymentId: row.paymentId,
-		status: row.status === "sending" ? ("pending" as const) : row.status,
+		status:
+			row.status === "claimed" || row.status === "sending" ? ("pending" as const) : row.status,
 		providerStatus: row.providerStatus,
 		currency: row.currency,
 		amountRefunded: row.amountRefunded,
@@ -283,33 +307,15 @@ export async function runRefundIntent(
 	const requestKey = digest([paymentId, key]);
 	const fingerprint = digest(request);
 	const full = request.amount == null;
-	let row: RefundIntent;
-	try {
-		row = await adapter.create<RefundIntent>({
-			model: MODEL,
-			data: {
-				requestKey,
-				fingerprint,
-				paymentId,
-				full,
-				activePaymentId: paymentId,
-				status: "sending",
-				createdAt: new Date(),
-			},
-		});
-	} catch (err) {
-		if (!isUniqueConstraintError(err)) throw err;
-		const stored = await findIntent(adapter, paymentId, key);
-		if (!stored) throw conflict("PAYMENT_REFUND_IN_PROGRESS");
-		if (stored.fingerprint !== fingerprint) throw conflict("PAYMENT_REFUND_KEY_CONFLICT");
-		const refreshed = await refreshIntent(adapter, client, stored);
-		if (refreshed.row.status === "confirmed")
-			return refreshed.payment ?? client.getPayment(paymentId);
-		if (refreshed.row.status === "sending" || refreshed.row.status === "pending") {
-			throw conflict("PAYMENT_REFUND_IN_PROGRESS");
-		}
-		throw conflict("PAYMENT_REFUND_REVIEW_REQUIRED");
-	}
+	const claim = await claimIntent(adapter, client, {
+		requestKey,
+		fingerprint,
+		paymentId,
+		key,
+		full,
+	});
+	if ("payment" in claim) return claim.payment;
+	let row = claim.row;
 
 	let before: PaymentResponse;
 	try {
@@ -353,18 +359,19 @@ export async function runRefundIntent(
 			? current.amount_in_smallest_unit - beforeAmount
 			: requested;
 	const prepared = prepareEvidence(current, request, expected);
-	if (prepared) {
-		const staged = await adapter.update<RefundIntent>({
-			model: MODEL,
-			where: [
-				{ field: "id", value: row.id },
-				{ field: "status", value: "sending" },
-			],
-			update: { refundEvidence: JSON.stringify(prepared.evidence) },
-		});
-		if (!staged) throw conflict("PAYMENT_REFUND_REVIEW_REQUIRED");
-		row = staged;
-	}
+	const sending = await adapter.update<RefundIntent>({
+		model: MODEL,
+		where: [
+			{ field: "id", value: row.id },
+			{ field: "status", value: "claimed" },
+		],
+		update: {
+			status: "sending",
+			...(prepared ? { refundEvidence: JSON.stringify(prepared.evidence) } : {}),
+		},
+	});
+	if (!sending) throw conflict("PAYMENT_REFUND_REJECTED");
+	row = sending;
 	let payment: PaymentResponse;
 	try {
 		payment = await client.refundPayment(
@@ -382,7 +389,7 @@ export async function runRefundIntent(
 			code !== "PAYMENT_REFUND_BUSY" &&
 			code !== "PAYMENT_REFUNDED_ALREADY"
 		) {
-			await writeOutcome(adapter, row, "rejected");
+			await writeOutcome(adapter, row, "rejected", undefined, { writeResponse: true });
 			throw err;
 		}
 		await writeOutcome(adapter, row, "needs_review");
@@ -390,10 +397,8 @@ export async function runRefundIntent(
 		const observed = stored && (await refreshIntent(adapter, client, stored));
 		if (observed?.row.status === "confirmed")
 			return observed.payment ?? client.getPayment(paymentId);
-		if (observed?.row.status === "pending" || code === "PAYMENT_REFUND_BUSY") {
-			throw conflict("PAYMENT_REFUND_IN_PROGRESS");
-		}
-		throw conflict("PAYMENT_REFUND_REVIEW_REQUIRED");
+		if (code === "PAYMENT_REFUND_BUSY") throw conflict("PAYMENT_REFUND_IN_PROGRESS");
+		throw unsettled(observed ? observed.row.status : "needs_review");
 	}
 
 	const state = readState(payment, paymentId);
@@ -415,7 +420,72 @@ export async function runRefundIntent(
 	const { status } = observed;
 	await writeOutcome(adapter, row, status, state, { ...observed, writeResponse: true });
 	if (status === "confirmed") return payment;
-	throw conflict(
-		status === "pending" ? "PAYMENT_REFUND_IN_PROGRESS" : "PAYMENT_REFUND_REVIEW_REQUIRED",
-	);
+	throw unsettled(status);
+}
+
+function unsettled(status: RefundStatus) {
+	switch (status) {
+		case "claimed":
+		case "sending":
+		case "pending":
+			return conflict("PAYMENT_REFUND_IN_PROGRESS");
+		case "rejected":
+			return conflict("PAYMENT_REFUND_REJECTED");
+		default:
+			return conflict("PAYMENT_REFUND_REVIEW_REQUIRED");
+	}
+}
+
+interface ClaimInput {
+	requestKey: string;
+	fingerprint: string;
+	paymentId: string;
+	key: string;
+	full: boolean;
+}
+
+/**
+ * Claims the payment for a request key. Another key's open intent is refreshed first, so a refund
+ * that has settled since releases the payment.
+ */
+async function claimIntent(
+	adapter: PluginAdapter,
+	client: StreamPayClient,
+	{ requestKey, fingerprint, paymentId, key, full }: ClaimInput,
+): Promise<{ row: RefundIntent } | { payment: PaymentResponse }> {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
+			const row = await adapter.create<RefundIntent>({
+				model: MODEL,
+				data: {
+					requestKey,
+					fingerprint,
+					paymentId,
+					full,
+					activePaymentId: paymentId,
+					status: "claimed",
+					createdAt: new Date(),
+				},
+			});
+			return { row };
+		} catch (err) {
+			if (!isUniqueConstraintError(err)) throw err;
+		}
+		const stored = await findIntent(adapter, paymentId, key);
+		if (stored) {
+			if (stored.fingerprint !== fingerprint) throw conflict("PAYMENT_REFUND_KEY_CONFLICT");
+			const refreshed = await refreshIntent(adapter, client, stored);
+			if (refreshed.row.status !== "confirmed") throw unsettled(refreshed.row.status);
+			return { payment: refreshed.payment ?? (await client.getPayment(paymentId)) };
+		}
+		const active = await adapter.findOne<RefundIntent>({
+			model: MODEL,
+			where: [{ field: "activePaymentId", value: paymentId }],
+		});
+		if (active) {
+			const refreshed = await refreshIntent(adapter, client, active);
+			if (!isFinal(refreshed.row.status)) throw unsettled(refreshed.row.status);
+		}
+	}
+	throw conflict("PAYMENT_REFUND_IN_PROGRESS");
 }
