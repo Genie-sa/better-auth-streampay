@@ -1,17 +1,21 @@
 /**
  * A stateful Tap API built from the recorded fixtures, so the real adapter runs through the engine.
- * Charges keep the fixture's ID (the recorded webhooks are signed over it) and echo the create
- * request's `reference`, `redirect` and `post`, as Tap does. Refunds are recorded per charge and
- * appear both in `charge.refunds.refund[]` and in the refund list.
+ * Charges keep the fixture's ID because the recorded webhooks are signed over it.
  */
 import { createTapProvider } from "../../src/payments/providers/tap/provider";
+import {
+	type AdapterInstanceOptions,
+	type AdminAction,
+	adapterInstance,
+	type InstanceOptions,
+} from "./_harness";
 import { fixture, TAP_FIXTURE_SECRET_KEY, webhookFixture } from "./providers/tap/helpers";
 
 type Json = Record<string, unknown>;
 
 interface ChargeState {
 	id: string;
-	/** When the fake created the charge; it stamps `transaction.created`, so expiry is relative to it. */
+	/** Stamps `transaction.created`, so expiry is relative to when the fake created the charge. */
 	createdAt: number;
 	fixture: string;
 	echo: Json;
@@ -19,13 +23,13 @@ interface ChargeState {
 }
 
 export interface TapApiOptions {
-	/** The fixture a create answers with (and the first charge's ID). */
+	/** The fixture a create answers with, and the first charge's ID. */
 	create?: string;
 	/** The first charge's ID, when it should differ from the create fixture's. */
 	firstId?: string;
 	/** Applied to every new charge, from its create response on (e.g. a different amount). */
 	createPatch?: (charge: Json) => void;
-	/** The adapter's clock for the hosted page's expiry check (`createTapProvider`'s `now` seam). */
+	/** The adapter's clock for the hosted page's expiry check. */
 	now?: () => Date;
 }
 
@@ -214,3 +218,42 @@ export function tapApi(options: TapApiOptions = {}) {
 }
 
 export type TapApi = ReturnType<typeof tapApi>;
+
+export interface TapOrderOptions extends TapApiOptions {
+	/** Default 1050. */
+	amountMinor?: number;
+	/** Default "review". */
+	ref?: string;
+	/** The charge fixture shown after checkout; default "charge-captured-sar". `null` shows none. */
+	show?: string | null;
+	/** Reconciles once the fixture is shown; default true. */
+	reconcile?: boolean;
+	customer?: AdapterInstanceOptions["customer"];
+	instance?: Omit<InstanceOptions, "gateway" | "providers" | "fake">;
+}
+
+/** A Tap checkout through the plugin on `tapApi`, by default shown captured and reconciled. */
+export async function tapOrder(options: TapOrderOptions = {}) {
+	const {
+		amountMinor = 1050,
+		ref = "review",
+		show = "charge-captured-sar",
+		reconcile = true,
+		customer,
+		instance,
+		...apiOptions
+	} = options;
+	const api = tapApi(apiOptions);
+	const t = await adapterInstance(api.provider, { amountMinor, customer, instance });
+	const started = await t.startCheckout({ provider: "tap", orderReferenceId: ref });
+	if (started.status !== 200) throw new Error(`checkout failed: ${JSON.stringify(started.body)}`);
+	const id = api.lastId();
+	const admin = (action?: AdminAction, body?: Record<string, unknown>) => t.admin(id, action, body);
+	if (show !== null) {
+		api.show(show);
+		const reconciled = reconcile ? await admin("reconcile") : undefined;
+		if (reconciled && reconciled.status !== 200)
+			throw new Error(`reconcile failed: ${reconciled.status}`);
+	}
+	return { api, t, id, admin };
+}

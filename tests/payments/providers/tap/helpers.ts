@@ -1,16 +1,20 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { vi } from "vitest";
 import type { ProviderContext } from "../../../../src/payments/core/provider";
 import type { PaymentCheckoutInput } from "../../../../src/payments/core/types";
-import type { TapCharge, TapRefund } from "../../../../src/payments/providers/tap";
+import type {
+	TapCharge,
+	TapEmbeddedRefund,
+	TapOptions,
+	TapRefund,
+} from "../../../../src/payments/providers/tap";
+import { createTapProvider } from "../../../../src/payments/providers/tap/provider";
 
 const FIXTURES = fileURLToPath(new URL("../../../fixtures/tap", import.meta.url));
 
-/**
- * A placeholder secret key. The recorded webhook deliveries were re-signed with it, so their
- * `hashstring` values verify (see the fixtures README).
- */
+/** A placeholder key. The recorded deliveries were re-signed with it, so they verify. */
 export const TAP_FIXTURE_SECRET_KEY = "sk_test_fixture-only-not-a-real-key";
 export const BASE_URL = "https://api.tap.test";
 
@@ -28,10 +32,8 @@ export function refundFixture(name: string): TapRefund {
 }
 
 /**
- * `row` with a request key of its own (round 24, adapter blocker 1). Refunds built from one recorded
- * refund all inherit its `reference.idempotent`, and two refunds whose credible copies state one key
- * contest it: the key is withheld from both and the read is a gap. A test about independent refunds
- * gives each refund its own key, as Tap's idempotency gives each request one refund.
+ * `row` with a request key of its own. Refunds copied from one recording share its key, and two
+ * refunds stating one key contest it, so the read withholds the key from both.
  */
 export function withOwnKey<T extends { id: string; reference?: TapRefund["reference"] }>(
 	row: T,
@@ -170,10 +172,7 @@ export function logs(): CapturedLogs {
 
 export const noSleep = async (): Promise<void> => {};
 
-/**
- * One minute after the recorded charges were created (`transaction.created` 1796240261603, with a
- * 30-minute expiry), so their hosted pages are still payable. Against the real clock they expired.
- */
+/** One minute after the recorded charges were created, while their hosted pages are payable. */
 export const FIXTURE_NOW = new Date(1796240261603 + 60_000);
 export const fixtureClock = (): Date => FIXTURE_NOW;
 
@@ -197,4 +196,59 @@ export function checkoutInput(overrides: Partial<PaymentCheckoutInput> = {}): Pa
 		},
 		...overrides,
 	};
+}
+
+/** `createTapProvider` with the fixture key over `fakeFetch(routes)`; retries do not sleep. */
+export function tapAdapter(
+	routes: FakeRoute[] = [],
+	options: Partial<TapOptions> = {},
+	seams: Parameters<typeof createTapProvider>[1] = {},
+) {
+	const http = fakeFetch(routes);
+	const provider = createTapProvider(
+		{ secretKey: TAP_FIXTURE_SECRET_KEY, fetch: http.fetch, ...options },
+		{ sleep: noSleep, ...seams },
+	);
+	return { provider, http };
+}
+
+export interface TapReadsOptions {
+	/** What every charge GET answers; default the captured SAR charge. */
+	charge?: TapCharge;
+	/** Replaces the charge's embedded refunds. */
+	entries?: TapEmbeddedRefund[];
+	/** The refund list, as one page. */
+	rows?: TapRefund[];
+	/** Rejects every refund GET; by default a GET answers the listed row with that ID. */
+	detailError?: Error;
+	merchantId?: string;
+}
+
+/** A Tap provider whose charge, list and refund reads are spies over the given copies. */
+export function tapReads(options: TapReadsOptions = {}) {
+	const {
+		charge = chargeFixture("charge-captured-sar"),
+		entries,
+		rows = [],
+		detailError,
+	} = options;
+	const { provider } = tapAdapter(
+		[],
+		options.merchantId === undefined ? {} : { merchantId: options.merchantId },
+	);
+	const get = vi
+		.spyOn(provider.client, "retrieveCharge")
+		.mockResolvedValue(entries ? { ...charge, refunds: { refund: entries } } : charge);
+	const list = vi
+		.spyOn(provider.client, "listRefunds")
+		.mockResolvedValue({ refunds: rows, has_more: false });
+	const detail = vi.spyOn(provider.client, "retrieveRefund");
+	if (detailError) detail.mockRejectedValue(detailError);
+	else
+		detail.mockImplementation(async (id) => {
+			const row = rows.find((refund) => refund.id === id);
+			if (!row) throw new Error("missing detail");
+			return row;
+		});
+	return { provider, get, list, detail };
 }

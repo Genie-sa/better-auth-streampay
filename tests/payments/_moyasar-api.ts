@@ -1,9 +1,14 @@
 /**
  * A stateful Moyasar API built from the recorded fixtures, so the real adapter runs through the
- * engine. Each created invoice is rendered from a fixture with its own ID, the amount and metadata
- * of the create request (Moyasar echoes metadata), and the merchant URLs the engine sent.
+ * engine. Invoices echo the create request's amount, metadata and URLs, as Moyasar does.
  */
 import { moyasar } from "../../src/payments/providers/moyasar";
+import {
+	type AdapterInstanceOptions,
+	type AdminAction,
+	adapterInstance,
+	type InstanceOptions,
+} from "./_harness";
 import {
 	apiBody,
 	BASE_URL,
@@ -21,7 +26,7 @@ interface InvoiceState {
 	metadata: Record<string, string>;
 	urls: Json;
 	fixture: string;
-	/** Applied to the rendered body, oldest first: refunds, voids and test edits. */
+	/** Applied to the rendered body, oldest first. */
 	patches: Array<(invoice: Json) => void>;
 }
 
@@ -55,9 +60,7 @@ export function moyasarApi(options: MoyasarApiOptions = {}) {
 		createFailure: null as "lost" | "network" | null,
 		/** Answers refund requests; the default refunds synchronously. */
 		onRefund: null as null | ((paymentId: string, body: Json) => Response | Promise<Response>),
-		/** Answers every invoice read with an error while set. */
 		readFailure: null as Error | null,
-		/** Shows a fixture's state for an invoice (default: the last created). */
 		show(fixture: string, id: string = lastId()): void {
 			const invoice = state(id);
 			invoice.fixture = fixture;
@@ -271,3 +274,42 @@ export function moyasarApi(options: MoyasarApiOptions = {}) {
 }
 
 export type MoyasarApi = ReturnType<typeof moyasarApi>;
+
+export interface MoyasarOrderOptions extends MoyasarApiOptions {
+	/** Default 1000. */
+	amountMinor?: number;
+	/** Default "review". */
+	ref?: string;
+	/** The invoice fixture shown after checkout; default "invoice-paid". `null` shows none. */
+	show?: string | null;
+	/** Reconciles once the fixture is shown; default true. */
+	reconcile?: boolean;
+	customer?: AdapterInstanceOptions["customer"];
+	instance?: Omit<InstanceOptions, "gateway" | "providers" | "fake">;
+}
+
+/** A Moyasar checkout through the plugin on `moyasarApi`, by default shown paid and reconciled. */
+export async function moyasarOrder(options: MoyasarOrderOptions = {}) {
+	const {
+		amountMinor = 1000,
+		ref = "review",
+		show = "invoice-paid",
+		reconcile = true,
+		customer,
+		instance,
+		...apiOptions
+	} = options;
+	const api = moyasarApi(apiOptions);
+	const t = await adapterInstance(api.provider, { amountMinor, customer, instance });
+	const started = await t.startCheckout({ provider: "moyasar", orderReferenceId: ref });
+	if (started.status !== 200) throw new Error(`checkout failed: ${JSON.stringify(started.body)}`);
+	const id = api.lastId();
+	const admin = (action?: AdminAction, body?: Record<string, unknown>) => t.admin(id, action, body);
+	if (show !== null) {
+		api.show(show);
+		const reconciled = reconcile ? await admin("reconcile") : undefined;
+		if (reconciled && reconciled.status !== 200)
+			throw new Error(`reconcile failed: ${reconciled.status}`);
+	}
+	return { api, t, id, admin };
+}

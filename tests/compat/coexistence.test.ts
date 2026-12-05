@@ -4,8 +4,6 @@ import { streampay } from "../../src/streampay";
 import { makeInstance } from "../payments/_harness";
 import { createMockStreamPayClient } from "../utils/mocks";
 
-// Existing StreamPay apps will add the payments engine next to the plugin they already run. Both
-// must register side by side without sharing endpoint keys, paths, tables, or side effects.
 describe("StreamPay and gcc-payments installed together", () => {
 	async function setup() {
 		const client = createMockStreamPayClient();

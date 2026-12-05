@@ -7,6 +7,7 @@ import {
 	MOYASAR_ORDER_WEBHOOK_EVENTS,
 	MoyasarClient,
 	type MoyasarWebhook,
+	type MoyasarWebhookList,
 	moyasarSecretsEqual,
 	readMoyasarHandshakeCode,
 	verifyMoyasarWebhook,
@@ -633,8 +634,7 @@ describe("ensureMoyasarWebhook", () => {
 			deleted: [],
 			retained: ["wh_old"],
 		});
-		// The first read comes before any sleep (review round 12, important 2): unverified, then a
-		// one-second pause, then the 404 that ends the wait.
+		// The first read comes before any sleep: unverified, one pause, then the 404 ends the wait.
 		expect(sleeps).toEqual([1_000]);
 		expect(fake.calls.some((call) => call.method === "DELETE")).toBe(false);
 	});
@@ -763,31 +763,9 @@ describe("ensureMoyasarWebhook", () => {
 			},
 		});
 		expect(result).toMatchObject({ deleted: [], retained: [verifiedWebhook.id] });
-		// The first read is made before any sleep (review round 12, important 2), and its 404 ends it.
+		// The first read comes before any sleep, and its 404 ends the wait.
 		expect(sleeps).toEqual([]);
 		expect(fake.calls.some((call) => call.method === "DELETE")).toBe(false);
-	});
-
-	it("deletes only what the rotation listed before its create, and never lists again", async () => {
-		// A webhook another instance creates after this listing is never seen, so never deleted.
-		const created = { ...verifiedWebhook, id: "wh_new", verified: true };
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([verifiedWebhook]) },
-			{ method: "POST", path: "/v1/webhooks", body: created },
-			{
-				method: "DELETE",
-				path: `/v1/webhooks/${String(verifiedWebhook.id)}`,
-				body: apiBody("webhook-deleted"),
-			},
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "rotated",
-			client: c,
-			recreate: true,
-		});
-		expect(result.deleted).toEqual([verifiedWebhook.id]);
-		expect(fake.calls.map((call) => call.method)).toEqual(["GET", "POST", "DELETE"]);
 	});
 
 	it("follows pagination", async () => {
@@ -834,5 +812,341 @@ describe("ensureMoyasarWebhook", () => {
 		],
 	])("validates its options: %j", async (options, message) => {
 		await expect(ensureMoyasarWebhook(options)).rejects.toThrow(message);
+	});
+
+	/** A client whose webhook calls are spies; only `listWebhooks` answers until a test mocks more. */
+	function spied(listed: MoyasarWebhook[] = [verifiedWebhook], meta?: MoyasarWebhookList["meta"]) {
+		const { client: c } = client([]);
+		vi.spyOn(c, "listWebhooks").mockResolvedValue({ webhooks: listed, meta });
+		return c;
+	}
+
+	describe("rotation deadline", () => {
+		const replacement = { ...verifiedWebhook, id: "wh_new", verified: false };
+
+		function rotation(read: () => Promise<MoyasarWebhook>) {
+			const c = spied();
+			vi.spyOn(c, "createWebhook").mockResolvedValue(replacement);
+			const get = vi.spyOn(c, "getWebhook").mockImplementation(read);
+			const remove = vi.spyOn(c, "deleteWebhook").mockResolvedValue(undefined);
+			return { c, get, remove };
+		}
+
+		/** A clock that only moves when a read or a sleep spends time. */
+		function clock() {
+			const state = { elapsed: 0 };
+			return {
+				state,
+				now: () => new Date(2_000_000_000_000 + state.elapsed),
+				sleep: async (ms: number) => {
+					state.elapsed += ms;
+				},
+			};
+		}
+
+		it("still deletes once the replacement verifies within the deadline, reads included", async () => {
+			const time = clock();
+			const { c, remove } = rotation(async () => {
+				time.state.elapsed += 400;
+				return { ...replacement, verified: time.state.elapsed > 1000 };
+			});
+			const result = await ensureMoyasarWebhook({
+				client: c,
+				url,
+				sharedSecret: "new",
+				recreate: true,
+				verificationTimeoutMs: 3000,
+				now: time.now,
+				sleep: time.sleep,
+			});
+			expect(remove).toHaveBeenCalledWith(verifiedWebhook.id);
+			expect(result.deleted).toEqual([verifiedWebhook.id]);
+		});
+
+		it("deletes nothing when the verified read itself returns after the deadline", async () => {
+			const time = clock();
+			const { c, remove } = rotation(async () => {
+				time.state.elapsed += 5000;
+				return { ...replacement, verified: true };
+			});
+			const result = await ensureMoyasarWebhook({
+				client: c,
+				url,
+				sharedSecret: "new",
+				recreate: true,
+				verificationTimeoutMs: 3000,
+				now: time.now,
+				sleep: time.sleep,
+			});
+			expect(remove).not.toHaveBeenCalled();
+			expect(result.retained).toEqual([verifiedWebhook.id]);
+		});
+
+		it("bounds rotation wait when the last webhook read is still in flight", async () => {
+			vi.useFakeTimers();
+			try {
+				const { c, remove } = rotation(async () => {
+					await new Promise((resolve) => setTimeout(resolve, 6000));
+					return { ...replacement, verified: true };
+				});
+				let finished = false;
+				const run = ensureMoyasarWebhook({
+					client: c,
+					url,
+					recreate: true,
+					sharedSecret: "new",
+					verificationTimeoutMs: 2000,
+				}).then((result) => {
+					finished = true;
+					return result;
+				});
+				await vi.advanceTimersByTimeAsync(2001);
+				const finishedAtDeadline = finished;
+				await vi.advanceTimersByTimeAsync(6000);
+				expect((await run).retained).toContain(verifiedWebhook.id);
+				expect(remove).not.toHaveBeenCalled();
+				expect(finishedAtDeadline).toBe(true);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("a positive half-second verification wait checks a replacement that verified after create", async () => {
+			vi.useFakeTimers();
+			try {
+				const { c, get } = rotation(async () => ({ ...replacement, verified: true }));
+				const run = ensureMoyasarWebhook({
+					client: c,
+					url,
+					recreate: true,
+					verificationTimeoutMs: 500,
+					sharedSecret: "fixture-only",
+				});
+				await vi.advanceTimersByTimeAsync(500);
+				const result = await run;
+				expect(get).toHaveBeenCalled();
+				expect(result.deleted).toEqual([verifiedWebhook.id]);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("makes no verification read for a zero budget", async () => {
+			const { c, get, remove } = rotation(async () => ({ ...replacement, verified: true }));
+			const result = await ensureMoyasarWebhook({
+				client: c,
+				url,
+				recreate: true,
+				verificationTimeoutMs: 0,
+				sharedSecret: "fixture-only",
+			});
+			expect(get).not.toHaveBeenCalled();
+			expect(remove).not.toHaveBeenCalled();
+			expect(result.retained).toEqual([verifiedWebhook.id]);
+		});
+	});
+
+	describe("setup and rotation interleave safely", () => {
+		/** Webhooks held in a map that list, delete and read share, so concurrent calls see each other. */
+		function stateful() {
+			const { client: c } = client([]);
+			const webhooks = new Map([[verifiedWebhook.id, verifiedWebhook]]);
+			vi.spyOn(c, "listWebhooks").mockImplementation(async () => ({
+				webhooks: [...webhooks.values()],
+				meta: { current_page: 1, next_page: null },
+			}));
+			vi.spyOn(c, "deleteWebhook").mockImplementation(async (id) => {
+				webhooks.delete(id);
+			});
+			vi.spyOn(c, "getWebhook").mockImplementation(async (id) => {
+				const webhook = webhooks.get(id);
+				if (!webhook) {
+					throw new PaymentProviderError("moyasar", "moyasar: Object not found", { status: 404 });
+				}
+				return webhook;
+			});
+			return { c, webhooks };
+		}
+
+		it("ends with only the rotation's webhook once it verifies, while the overlapping boot deletes nothing", async () => {
+			const { c, webhooks } = stateful();
+			const next = { ...verifiedWebhook, id: "wh_next", verified: false };
+			const options = { client: c, url, sharedSecret: "new-secret" };
+			let boot: Awaited<ReturnType<typeof ensureMoyasarWebhook>> | undefined;
+			vi.spyOn(c, "createWebhook").mockImplementation(async () => {
+				webhooks.set(next.id, { ...next, created_at: new Date().toISOString() });
+				boot = await ensureMoyasarWebhook(options);
+				// The engine's handshake verifies the new webhook while the rotation waits.
+				webhooks.set(next.id, { ...next, verified: true });
+				return next;
+			});
+			const result = await ensureMoyasarWebhook({ ...options, recreate: true, sleep: noSleep });
+			expect(boot).toMatchObject({
+				action: "reused",
+				webhook: { id: verifiedWebhook.id },
+				deleted: [],
+				retained: [next.id],
+			});
+			expect(result).toMatchObject({
+				webhook: { id: next.id },
+				deleted: [verifiedWebhook.id],
+				retained: [],
+			});
+			expect([...webhooks.keys()]).toEqual([next.id]);
+		});
+
+		it("leaves a verified webhook when two rotations overlap", async () => {
+			const { c, webhooks } = stateful();
+			const first = { ...verifiedWebhook, id: "wh_first", verified: false };
+			const second = { ...verifiedWebhook, id: "wh_second", verified: true };
+			const options = {
+				client: c,
+				url,
+				sharedSecret: "new-secret",
+				recreate: true,
+				sleep: noSleep,
+			};
+			vi.spyOn(c, "createWebhook")
+				.mockImplementationOnce(async () => {
+					webhooks.set(first.id, {
+						...first,
+						created_at: new Date(Date.now() - 1000).toISOString(),
+					});
+					// A second rotation lists the first one's new webhook and replaces it.
+					await ensureMoyasarWebhook(options);
+					return first;
+				})
+				.mockImplementationOnce(async () => {
+					webhooks.set(second.id, { ...second, created_at: new Date().toISOString() });
+					return second;
+				});
+			const result = await ensureMoyasarWebhook(options);
+			// The first rotation's webhook is gone, so it stops waiting and deletes nothing more.
+			expect(result).toMatchObject({ webhook: { id: first.id }, deleted: [] });
+			expect([...webhooks.keys()]).toEqual([second.id]);
+			expect(webhooks.get(second.id)?.verified).toBe(true);
+		});
+
+		it("reports the 404 webhook as deleted and keeps a refused one", async () => {
+			const gone = { ...verifiedWebhook, id: "wh_gone" };
+			const missing = { ...verifiedWebhook, id: "wh_missing" };
+			const refused = { ...verifiedWebhook, id: "wh_refused" };
+			const c = spied([gone, missing, refused]);
+			vi.spyOn(c, "createWebhook").mockResolvedValue({ ...verifiedWebhook, id: "wh_new" });
+			vi.spyOn(c, "deleteWebhook").mockImplementation(async (id) => {
+				if (id === gone.id) {
+					throw new PaymentProviderError("moyasar", "Not found", {
+						status: 404,
+						providerCode: "record_not_found",
+					});
+				}
+				if (id === missing.id)
+					throw new PaymentProviderError("moyasar", "Not found", { status: 404 });
+				throw new PaymentProviderError("moyasar", "Forbidden", { status: 403 });
+			});
+			const result = await ensureMoyasarWebhook({
+				client: c,
+				url,
+				sharedSecret: "new",
+				recreate: true,
+			});
+			expect(result.deleted).toEqual([gone.id, missing.id]);
+			expect(result.retained).toEqual([refused.id]);
+		});
+	});
+
+	describe("listing pages", () => {
+		it("keeps Moyasar setup from creating a webhook on a prematurely terminal list", async () => {
+			const c = spied([], { current_page: 1, next_page: null, total_pages: 2 });
+			const create = vi.spyOn(c, "createWebhook");
+			await expect(
+				ensureMoyasarWebhook({ client: c, url, sharedSecret: "review" }),
+			).rejects.toThrow(/page 1 names no next page, but reports 2 pages/);
+			expect(create).not.toHaveBeenCalled();
+		});
+
+		it("refuses a webhook listing that jumps over a page", async () => {
+			const c = spied([], { current_page: 1, next_page: 3, total_pages: 3 });
+			const create = vi.spyOn(c, "createWebhook");
+			await expect(
+				ensureMoyasarWebhook({ client: c, url, sharedSecret: "review" }),
+			).rejects.toThrow(/webhook listing is incomplete: page 1 names page 3/);
+			expect(create).not.toHaveBeenCalled();
+		});
+
+		it("does not create a webhook when a listing page answers as another page", async () => {
+			const c = spied([]);
+			vi.spyOn(c, "listWebhooks")
+				.mockResolvedValueOnce({ webhooks: [], meta: { current_page: 1, next_page: 2 } })
+				.mockResolvedValueOnce({ webhooks: [], meta: { current_page: 3, next_page: null } });
+			const create = vi.spyOn(c, "createWebhook");
+			await expect(ensureMoyasarWebhook({ client: c, url, sharedSecret: "test" })).rejects.toThrow(
+				/webhook listing is incomplete: asked for page 2, got page 3/,
+			);
+			expect(create).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("a replacement must be the webhook requested before old ones go", () => {
+		const current = { ...verifiedWebhook, events: ["payment_failed"] };
+
+		it("deletes nothing on recreate when the create answers for another URL", async () => {
+			const c = spied([current]);
+			vi.spyOn(c, "createWebhook").mockResolvedValue({
+				...current,
+				id: "other",
+				url: "https://other.invalid/hook",
+				events: ["payment_paid"],
+			});
+			const remove = vi.spyOn(c, "deleteWebhook");
+			await expect(
+				ensureMoyasarWebhook({
+					client: c,
+					url,
+					events: ["payment_paid"],
+					sharedSecret: "rotated",
+					recreate: true,
+				}),
+			).rejects.toThrow(/not the one requested \(it is registered for another URL\)/);
+			expect(remove).not.toHaveBeenCalled();
+		});
+
+		it("deletes nothing when the create reuses the old webhook's ID or misses an event", async () => {
+			for (const answer of [
+				{ ...current, events: ["payment_paid"], verified: true },
+				{ ...current, id: "fresh", events: ["payment_failed"], verified: true },
+				{ ...current, id: "fresh", http_method: "put", events: ["payment_paid"], verified: true },
+			]) {
+				const c = spied([current]);
+				vi.spyOn(c, "createWebhook").mockResolvedValue(answer);
+				const remove = vi.spyOn(c, "deleteWebhook");
+				await expect(
+					ensureMoyasarWebhook({ client: c, url, events: ["payment_paid"], sharedSecret: "test" }),
+				).rejects.toThrow(/not the one requested/);
+				expect(remove).not.toHaveBeenCalled();
+			}
+		});
+
+		it("deletes nothing when the verification read describes another webhook", async () => {
+			const c = spied([current]);
+			const created = { ...current, id: "fresh", events: ["payment_paid"], verified: false };
+			vi.spyOn(c, "createWebhook").mockResolvedValue(created);
+			vi.spyOn(c, "getWebhook").mockResolvedValue({
+				...created,
+				url: "https://other.invalid/hook",
+				verified: true,
+			});
+			const remove = vi.spyOn(c, "deleteWebhook");
+			await expect(
+				ensureMoyasarWebhook({
+					client: c,
+					url,
+					events: ["payment_paid"],
+					sharedSecret: "test",
+					sleep: noSleep,
+				}),
+			).rejects.toThrow(/verification read answered with a webhook that is not the one requested/);
+			expect(remove).not.toHaveBeenCalled();
+		});
 	});
 });

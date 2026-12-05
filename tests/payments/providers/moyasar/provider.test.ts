@@ -1,29 +1,35 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	isDefinitiveRejection,
+	isIdentityRefusal,
+	isRefundNotFound,
+	observedOrderOf,
 	PaymentPluginError,
 	PaymentProviderError,
 } from "../../../../src/payments/core/errors";
 import type { PaymentProvider } from "../../../../src/payments/core/provider";
 import { resultOperations } from "../../../../src/payments/plugins/refund-command";
+import { snapshotMoney } from "../../../../src/payments/plugins/snapshot";
 import {
+	fromMoyasarInvoice,
 	MOYASAR_METHODS,
 	type MoyasarInvoice,
 	type MoyasarOptions,
 	type MoyasarPayment,
 	moyasar,
 } from "../../../../src/payments/providers/moyasar";
+import { sar } from "../../_harness";
 import {
 	apiBody,
 	apiFixture,
-	BASE_URL,
 	checkoutInput,
 	createdInvoiceBody,
+	type FakeRoute,
 	FIXTURE_WEBHOOK_SECRET,
-	fakeFetch,
 	invoiceFixture,
 	invoiceWith,
 	LIVE_SECRET_KEY,
+	moyasarAdapter,
 	paymentFixture,
 	silentContext,
 	TEST_SECRET_KEY,
@@ -32,19 +38,24 @@ import {
 	webhookRequest,
 } from "./helpers";
 
-function setup(
-	routes: Parameters<typeof fakeFetch>[0] = [],
-	options: Partial<MoyasarOptions> = {},
-) {
-	const fake = fakeFetch(routes);
-	const provider = moyasar({
-		secretKey: TEST_SECRET_KEY,
-		webhookSecret: FIXTURE_WEBHOOK_SECRET,
-		baseUrl: BASE_URL,
-		fetch: fake.fetch,
-		...options,
-	});
-	return { provider, fake, ctx: silentContext() };
+function setup(routes: FakeRoute[] = [], options: Partial<MoyasarOptions> = {}) {
+	const { provider, http } = moyasarAdapter(routes, options);
+	return { provider, http, ctx: silentContext() };
+}
+
+/** A provider whose invoice reads all answer `invoice`. */
+function reading(invoice: MoyasarInvoice) {
+	const { provider } = moyasarAdapter();
+	vi.spyOn(provider.client, "getInvoice").mockResolvedValue(invoice);
+	return provider;
+}
+
+/** A provider whose refund POST is lost and whose recovery read answers `payment`. */
+function lostRefund(invoice: MoyasarInvoice, payment: MoyasarPayment) {
+	const provider = reading(invoice);
+	vi.spyOn(provider.client, "refundPayment").mockRejectedValue(new TypeError("connection lost"));
+	vi.spyOn(provider.client, "getPayment").mockResolvedValue(payment);
+	return provider;
 }
 
 async function caught(promise: Promise<unknown>): Promise<unknown> {
@@ -60,7 +71,10 @@ const PAID = invoiceFixture("invoice-paid");
 const INVOICE_ID = PAID.id;
 const PAYMENT = PAID.payments?.[0] as MoyasarPayment;
 const PAYMENT_ID = PAYMENT.id;
-const sar = (amount: string) => ({ amount, currency: "SAR" as const });
+const getPaid = { method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: PAID };
+const CAPTURED = invoiceFixture("invoice-captured");
+const CAPTURED_PAYMENT = CAPTURED.payments?.[0] as MoyasarPayment;
+const refundArgs = { totalAmount: sar("1.00"), idempotencyKey: "review" };
 
 /** A recorded payment response re-keyed onto the PAID invoice's payment. */
 function asPaidPayment(name: string): MoyasarPayment {
@@ -119,8 +133,6 @@ describe("moyasar() options", () => {
 		["malformed secret key", { secretKey: "sk_prod_abc" }],
 		["missing webhook secret", { webhookSecret: "  " }],
 		["webhook secret equal to the API key", { webhookSecret: TEST_SECRET_KEY }],
-		["malformed publishable key", { publishableKey: "sk_test_abc" }],
-		["mixed modes", { publishableKey: "pk_live_abc" }],
 		["relative base URL", { baseUrl: "/api" }],
 		["non-function fetch", { fetch: "fetch" as unknown as typeof fetch }],
 		["zero timeout", { timeoutMs: 0 }],
@@ -137,15 +149,10 @@ describe("moyasar() options", () => {
 		);
 	});
 
-	it("accepts a matching publishable key", () => {
-		expect(() => moyasar({ ...valid, publishableKey: "pk_test_abc123" })).not.toThrow();
-	});
-
 	it("accepts key bodies with underscores and hyphens, and still reads the mode from the prefix", () => {
 		const provider = moyasar({
 			...valid,
 			secretKey: "sk_live_ab_C-12_x",
-			publishableKey: "pk_live_ab-C_12",
 		});
 		expect(provider.mode).toBe("live");
 		expect(() => moyasar({ ...valid, secretKey: "sk_test_" })).toThrow(PaymentPluginError);
@@ -155,21 +162,20 @@ describe("moyasar() options", () => {
 
 describe("createCheckout", () => {
 	it("creates an invoice and returns its hosted URL", async () => {
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{ method: "POST", path: "/v1/invoices", status: 201, body: createdInvoiceBody() },
 		]);
 		const result = await provider.createCheckout(
 			checkoutInput({ metadata: { custom: "x" }, locale: "ar", expiresInMinutes: 60 }),
 			ctx,
 		);
-		const body = fake.calls[0]?.body as Record<string, unknown>;
+		const body = http.calls[0]?.body as Record<string, unknown>;
 		expect(result).toMatchObject({
 			providerOrderId: INVOICE_ID,
 			providerCheckoutId: INVOICE_ID,
 			checkoutUrl: `https://checkout.moyasar.com/invoices/${INVOICE_ID}?lang=ar`,
 			status: "new",
-			// The hour this request sent ends before the recorded response's 2027 expiry: the
-			// earlier deadline wins (round 7, I3).
+			// The hour this request sent ends before the recorded 2027 expiry: the earlier one wins.
 			expiresAt: body.expired_at,
 		});
 		expect(body).toMatchObject({
@@ -190,11 +196,11 @@ describe("createCheckout", () => {
 	});
 
 	it("records the payer's locale on the invoice so later reads keep it", async () => {
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{ method: "POST", path: "/v1/invoices", status: 201, body: createdInvoiceBody() },
 		]);
 		await provider.createCheckout(checkoutInput({ locale: "ar" }), ctx);
-		expect((fake.calls[0]?.body as { metadata: Record<string, string> }).metadata).toMatchObject({
+		expect((http.calls[0]?.body as { metadata: Record<string, string> }).metadata).toMatchObject({
 			gcc_locale: "ar",
 		});
 	});
@@ -215,7 +221,7 @@ describe("createCheckout", () => {
 	});
 
 	it("rejects locally, without a request, when validation fails", async () => {
-		const { provider, fake, ctx } = setup();
+		const { provider, http, ctx } = setup();
 		const error = await caught(
 			provider.createCheckout(checkoutInput({ totalAmount: sar("0.50") }), ctx),
 		);
@@ -227,7 +233,7 @@ describe("createCheckout", () => {
 			),
 		);
 		expect(currency).toMatchObject({ code: "CURRENCY_NOT_SUPPORTED_BY_PROVIDER" });
-		expect(fake.calls).toHaveLength(0);
+		expect(http.calls).toHaveLength(0);
 	});
 
 	it.each([
@@ -278,6 +284,39 @@ describe("createCheckout", () => {
 		]);
 		const error = await caught(provider.createCheckout(checkoutInput(), ctx));
 		expect(isDefinitiveRejection(error)).toBe(false);
+	});
+
+	describe("keeps the earlier of the sent and the reported deadline", () => {
+		const created = (expired_at: string | null): FakeRoute[] => [
+			{
+				method: "POST",
+				path: "/v1/invoices",
+				status: 201,
+				body: { ...createdInvoiceBody(), expired_at },
+			},
+		];
+
+		it("retains the requested Moyasar invoice expiry when creation omits expired_at", async () => {
+			const { provider, http, ctx } = setup(created(null));
+			const result = await provider.createCheckout(checkoutInput({ expiresInMinutes: 5 }), ctx);
+			const sent = (http.calls[0]?.body as { expired_at?: unknown }).expired_at;
+			expect(typeof sent).toBe("string");
+			expect(result.expiresAt).toBe(sent);
+		});
+
+		it("returns Moyasar's deadline when it is the earlier one", async () => {
+			const earlier = new Date(Date.now() + 10 * 60_000).toISOString();
+			const { provider, ctx } = setup(created(earlier));
+			const input = checkoutInput({ expiresInMinutes: 60 });
+			expect((await provider.createCheckout(input, ctx)).expiresAt).toBe(earlier);
+		});
+
+		it("reports no deadline when none was sent and Moyasar records none", async () => {
+			const { provider, ctx } = setup(created(null));
+			const result = await provider.createCheckout(checkoutInput(), ctx);
+			expect(result.expiresAt).toBeUndefined();
+			expect(result.checkoutUrl).toBeDefined();
+		});
 	});
 });
 
@@ -365,14 +404,45 @@ describe("fetchOrder", () => {
 		]);
 		await expect(provider.fetchOrder(INVOICE_ID, ctx)).rejects.toThrow(/identity mismatch/);
 	});
+
+	it("cost: an ordinary Moyasar read is one invoice GET", async () => {
+		const { provider, http, ctx } = setup([getPaid]);
+		expect((await provider.fetchOrder(INVOICE_ID, ctx)).capturedAmountMinor).toBe(PAID.amount);
+		expect(http.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+			`GET /v1/invoices/${INVOICE_ID}`,
+		]);
+	});
+
+	it("does not attach foreign-currency money to a marked Moyasar invoice error", () => {
+		const invoice = invoiceFixture("invoice-refunded-partial");
+		const [payment] = invoice.payments ?? [];
+		if (!payment) throw new Error("fixture changed");
+		invoice.payments?.push({
+			...payment,
+			id: "253528a1-6c7a-4efa-b948-299ef062b1b2",
+			currency: "KWD",
+		});
+		let error: unknown;
+		try {
+			fromMoyasarInvoice(invoice);
+		} catch (thrown) {
+			error = thrown;
+		}
+		const evidenceIn = (currency: string) => ({
+			evidence: expect.arrayContaining([
+				expect.objectContaining({ operation: expect.objectContaining({ currency }) }),
+			]),
+		});
+		expect(error).toMatchObject({ discrepancy: true, ...evidenceIn("SAR") });
+		expect(error).not.toMatchObject(evidenceIn("KWD"));
+	});
 });
 
 describe("refund", () => {
 	const args = (amount: string) => ({ totalAmount: sar(amount), idempotencyKey: "rk_1" });
-	const getPaid = { method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: PAID };
 
 	it("refunds part of the paid payment with the synthetic refund ID", async () => {
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			getPaid,
 			{
 				method: "POST",
@@ -396,7 +466,7 @@ describe("refund", () => {
 				},
 			],
 		});
-		expect(fake.calls[1]?.body).toEqual({ amount: 300 });
+		expect(http.calls[1]?.body).toEqual({ amount: 300 });
 	});
 
 	it("refunds the full amount", async () => {
@@ -408,21 +478,16 @@ describe("refund", () => {
 		expect((await provider.refund(INVOICE_ID, args("10.00"), ctx)).amountMinor).toBe(1000);
 	});
 
-	async function rejectedWithout(
-		invoice: MoyasarInvoice,
-		amount: string,
-		code: string,
-		currency: "SAR" | "USD" = "SAR",
-	) {
-		const { provider, fake, ctx } = setup([
+	async function rejectedWithout(invoice: MoyasarInvoice, amount: string, code: string) {
+		const { provider, http, ctx } = setup([
 			{ method: "GET", path: `/v1/invoices/${invoice.id}`, body: invoice },
 		]);
 		const error = await caught(
-			provider.refund(invoice.id, { totalAmount: { amount, currency }, idempotencyKey: "rk" }, ctx),
+			provider.refund(invoice.id, { totalAmount: sar(amount), idempotencyKey: "rk" }, ctx),
 		);
 		expect(error).toBeInstanceOf(PaymentPluginError);
 		expect(error).toMatchObject({ code, rejected: true });
-		expect(fake.calls.filter((call) => call.method === "POST")).toHaveLength(0);
+		expect(http.calls.filter((call) => call.method === "POST")).toHaveLength(0);
 	}
 
 	it.each([
@@ -436,12 +501,12 @@ describe("refund", () => {
 			"INVALID_AMOUNT",
 		],
 	])("rejects a refund amount %s before any request", async (_name, totalAmount, code) => {
-		const { provider, fake, ctx } = setup();
+		const { provider, http, ctx } = setup();
 		const error = await caught(
 			provider.refund(INVOICE_ID, { totalAmount, idempotencyKey: "rk" }, ctx),
 		);
 		expect(error).toMatchObject({ code, rejected: true });
-		expect(fake.calls).toHaveLength(0);
+		expect(http.calls).toHaveLength(0);
 	});
 
 	it("refuses a second refund locally: one refund per payment", async () => {
@@ -455,9 +520,6 @@ describe("refund", () => {
 	it("refuses refunds above the paid amount or below Moyasar's 100 minimum", async () => {
 		await rejectedWithout(PAID, "10.01", "REFUND_EXCEEDS_CAPTURED");
 		await rejectedWithout(PAID, "0.99", "AMOUNT_BELOW_MINIMUM");
-		await rejectedWithout(PAID, "0.00", "INVALID_AMOUNT");
-		await rejectedWithout(PAID, "1.001", "INVALID_AMOUNT");
-		await rejectedWithout(PAID, "1.00", "INVALID_AMOUNT", "USD");
 	});
 
 	it("refuses refunds without a paid payment", async () => {
@@ -524,7 +586,7 @@ describe("refund", () => {
 	});
 
 	it("rejects before dispatch when the invoice cannot be read", async () => {
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{
 				method: "GET",
 				path: `/v1/invoices/${INVOICE_ID}`,
@@ -534,7 +596,7 @@ describe("refund", () => {
 		]);
 		const error = await caught(provider.refund(INVOICE_ID, args("1.00"), ctx));
 		expect(isDefinitiveRejection(error)).toBe(true);
-		expect(fake.calls).toHaveLength(1);
+		expect(http.calls).toHaveLength(1);
 	});
 
 	it("after a timeout, confirms a refund that went through", async () => {
@@ -573,7 +635,7 @@ describe("refund", () => {
 	});
 
 	it("rethrows a throttled refund before any recovery read, instead of reporting `unknown`", async () => {
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			getPaid,
 			{
 				method: "POST",
@@ -588,7 +650,7 @@ describe("refund", () => {
 		expect(error).toBeInstanceOf(PaymentProviderError);
 		expect(error.rateLimited).toBe(true);
 		expect(isDefinitiveRejection(error)).toBe(false);
-		expect(fake.calls.map((call) => call.method)).toEqual(["GET", "POST"]);
+		expect(http.calls.map((call) => call.method)).toEqual(["GET", "POST"]);
 	});
 
 	it("after a timeout, reports `failed` when the payment now reads voided with nothing refunded", async () => {
@@ -636,7 +698,6 @@ describe("refund", () => {
 				},
 			],
 			raw: expect.any(Object),
-			// Round 14 (decision 1): the invoice read before the request travels with the result.
 			order: expect.objectContaining({ providerOrderId: INVOICE_ID }),
 		});
 		// The engine's own check: the same provider order and refund ID, every operation failed with
@@ -680,13 +741,13 @@ describe("refund", () => {
 			status: 429,
 			body: { type: "rate_limit_error", message: "Too many requests" },
 		};
-		const { provider, fake, ctx } = setup([throttled, throttled, throttled]);
+		const { provider, http, ctx } = setup([throttled, throttled, throttled]);
 		const error = (await caught(
 			provider.refund(INVOICE_ID, args("3.00"), ctx),
 		)) as PaymentProviderError;
 		expect(error).toMatchObject({ rateLimited: true, rejected: true, status: 429 });
 		expect(error.providerCode).toBe("rate_limit_error");
-		expect(fake.calls.every((call) => call.method === "GET")).toBe(true);
+		expect(http.calls.every((call) => call.method === "GET")).toBe(true);
 	});
 
 	it("after a timeout, reports `unknown` when the payment cannot be read either", async () => {
@@ -791,11 +852,116 @@ describe("refund", () => {
 		expect(error).toBeInstanceOf(PaymentProviderError);
 		expect(isDefinitiveRejection(error)).toBe(false);
 	});
+
+	it("rejects a whitespace key before reading or sending anything", async () => {
+		const { provider, http, ctx } = setup();
+		const error = await caught(
+			provider.refund(INVOICE_ID, { idempotencyKey: "   ", totalAmount: sar("2.00") }, ctx),
+		);
+		expect(isDefinitiveRejection(error)).toBe(true);
+		expect(http.calls).toHaveLength(0);
+	});
+
+	it("throws Moyasar's refund preflight discrepancy with its mark intact and sends nothing", async () => {
+		const invoice = invoiceFixture("invoice-paid");
+		const [payment] = invoice.payments ?? [];
+		if (!payment) throw new Error("fixture changed");
+		payment.refunded = 1100;
+		const provider = reading(invoice);
+		const send = vi.spyOn(provider.client, "refundPayment");
+		const error = await caught(
+			provider.refund(
+				invoice.id,
+				{ idempotencyKey: "preflight", totalAmount: sar("1.00") },
+				silentContext(),
+			),
+		);
+		expect(send).not.toHaveBeenCalled();
+		// Rejected before dispatch; the engine's wrapper lifts the discrepancy mark from the cause.
+		expect(isDefinitiveRejection(error)).toBe(true);
+		const cause = (error as PaymentProviderError).cause;
+		expect(cause).toBeInstanceOf(PaymentProviderError);
+		expect((cause as PaymentProviderError).discrepancy).toBe(true);
+	});
+
+	it.each([
+		"initiated",
+		"paid",
+		"failed",
+		"authorized",
+		"captured",
+		"refunded",
+		"voided",
+		"verified",
+		"expired",
+		"abandoned",
+		"canceled",
+	])("checks post-timeout refund evidence for %s", async (status) => {
+		const provider = lostRefund(CAPTURED, {
+			...CAPTURED_PAYMENT,
+			status,
+			captured: ["captured", "refunded", "voided"].includes(status) ? 600 : 0,
+			refunded: status === "refunded" ? 100 : 0,
+		});
+		const attempt = provider.refund(CAPTURED.id, refundArgs, silentContext());
+		// A paid purchase of 1,100 beside the invoice's manual capture of 600 is a typed
+		// discrepancy whose order keeps only the 600 both reads prove.
+		if (status === "paid") {
+			const error = await caught(attempt);
+			expect(error).toMatchObject({ discrepancy: true });
+			expect(observedOrderOf(error)).toMatchObject({ capturedAmountMinor: 600 });
+			return;
+		}
+		expect((await attempt).state).toBe(
+			status === "refunded" ? "succeeded" : status === "voided" ? "failed" : "unknown",
+		);
+	});
+
+	it("keeps Moyasar's request-specific outcomes apart from the capture, void and successful refund", async () => {
+		const provider = reading(CAPTURED);
+		vi.spyOn(provider.client, "refundPayment").mockRejectedValue(new Error("lost"));
+		vi.spyOn(provider.client, "getPayment")
+			.mockResolvedValueOnce(CAPTURED_PAYMENT)
+			.mockResolvedValueOnce({ ...CAPTURED_PAYMENT, status: "voided" })
+			.mockResolvedValueOnce({ ...CAPTURED_PAYMENT, status: "refunded", refunded: 100 });
+		const ctx = silentContext();
+		const send = (key: string) =>
+			provider.refund(CAPTURED.id, { idempotencyKey: key, totalAmount: sar("1.00") }, ctx);
+		const unknown = await send("A");
+		const failed = await send("B");
+		const succeeded = await send("C");
+		const paymentId = CAPTURED_PAYMENT.id;
+		expect(unknown.operations?.[0]).toMatchObject({
+			id: `${paymentId}:refund-attempt:A`,
+			requestKey: "A",
+			state: "unknown",
+		});
+		expect(failed.operations?.[0]).toMatchObject({
+			id: `${paymentId}:refund-attempt:B`,
+			requestKey: "B",
+			state: "failed",
+		});
+		expect(succeeded.operations?.[0]).toMatchObject({
+			id: `${paymentId}:refund`,
+			state: "succeeded",
+		});
+		expect(await provider.fetchRefund(CAPTURED.id, unknown.refundId, ctx)).toMatchObject({
+			id: unknown.refundId,
+			requestKey: "A",
+			state: "unknown",
+		});
+		const voided = fromMoyasarInvoice({
+			...CAPTURED,
+			payments: [{ ...CAPTURED_PAYMENT, status: "voided" }],
+		}).operations?.find((operation) => operation.kind === "voided");
+		expect(
+			new Set([paymentId, voided?.id, unknown.refundId, failed.refundId, succeeded.refundId]).size,
+		).toBe(5);
+	});
 });
 
 describe("voidPayment", () => {
 	const voidArgs = { idempotencyKey: "vk_1" };
-	const getPaid = { method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: PAID };
 	/** The recorded voided payment, re-keyed onto the PAID invoice's 1000 payment. */
 	const voidedPaid = (): MoyasarPayment => ({ ...asPaidPayment("payment-voided"), amount: 1000 });
 
@@ -836,7 +1002,7 @@ describe("voidPayment", () => {
 	});
 
 	it("rethrows a throttled void before any recovery read", async () => {
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			getPaid,
 			{
 				method: "POST",
@@ -849,7 +1015,7 @@ describe("voidPayment", () => {
 			provider.voidPayment?.(INVOICE_ID, voidArgs, ctx) ?? Promise.resolve(),
 		);
 		expect((error as PaymentProviderError).rateLimited).toBe(true);
-		expect(fake.calls.map((call) => call.method)).toEqual(["GET", "POST"]);
+		expect(http.calls.map((call) => call.method)).toEqual(["GET", "POST"]);
 	});
 
 	it("surfaces a throttled pre-void invoice read as rate-limited, with nothing sent", async () => {
@@ -859,12 +1025,12 @@ describe("voidPayment", () => {
 			status: 429,
 			body: { type: "rate_limit_error", message: "Too many requests" },
 		};
-		const { provider, fake, ctx } = setup([throttled, throttled, throttled]);
+		const { provider, http, ctx } = setup([throttled, throttled, throttled]);
 		const error = (await caught(
 			provider.voidPayment?.(INVOICE_ID, voidArgs, ctx) ?? Promise.resolve(),
 		)) as PaymentProviderError;
 		expect(error).toMatchObject({ rateLimited: true, rejected: true, status: 429 });
-		expect(fake.calls.every((call) => call.method === "GET")).toBe(true);
+		expect(http.calls.every((call) => call.method === "GET")).toBe(true);
 	});
 
 	it("voids what a manual capture captured, not the authorized amount", async () => {
@@ -899,12 +1065,12 @@ describe("voidPayment", () => {
 
 	it("is idempotent for an already voided payment, without a second request", async () => {
 		const voided = invoiceFixture("invoice-voided");
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{ method: "GET", path: `/v1/invoices/${voided.id}`, body: voided },
 		]);
 		const result = await provider.voidPayment?.(voided.id, voidArgs, ctx);
 		expect(result).toMatchObject({ status: "voided", amountMinor: 1500 });
-		expect(fake.calls).toHaveLength(1);
+		expect(http.calls).toHaveLength(1);
 	});
 
 	it.each([
@@ -912,14 +1078,14 @@ describe("voidPayment", () => {
 		["a refunded payment", invoiceFixture("invoice-refunded-partial")],
 		["a SADAD payment", invoiceWith(PAID, "paid", [{ ...PAYMENT, source: { type: "sadadbill" } }])],
 	])("refuses to void %s locally", async (_name, invoice) => {
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{ method: "GET", path: `/v1/invoices/${invoice.id}`, body: invoice },
 		]);
 		const error = await caught(
 			provider.voidPayment?.(invoice.id, voidArgs, ctx) ?? Promise.resolve(),
 		);
 		expect(error).toMatchObject({ code: "VOID_FAILED", rejected: true });
-		expect(fake.calls).toHaveLength(1);
+		expect(http.calls).toHaveLength(1);
 	});
 
 	it("passes Moyasar's refusal through (e.g. after the void window)", async () => {
@@ -1000,23 +1166,97 @@ describe("voidPayment", () => {
 	});
 });
 
+describe("a contradictory source never fails a card refund", () => {
+	it("does not fail a named card-refund attempt on a later invoice that changes its source to SADAD", async () => {
+		const changed = { ...CAPTURED_PAYMENT, source: { type: "sadadbill" } };
+		const provider = lostRefund({ ...CAPTURED, payments: [changed] }, changed);
+		vi.mocked(provider.client.getInvoice).mockResolvedValueOnce(CAPTURED);
+		const ctx = silentContext();
+		const result = await provider.refund(CAPTURED.id, refundArgs, ctx);
+		expect(result.state).toBe("unknown");
+		expect((await provider.fetchRefund(CAPTURED.id, result.refundId, ctx)).state).toBe("unknown");
+	});
+
+	it("keeps money reserved if the recovery read changes a known card payment to SADAD", async () => {
+		const ctx = silentContext();
+		const provider = lostRefund(CAPTURED, { ...CAPTURED_PAYMENT, source: { type: "sadadbill" } });
+		const result = await provider.refund(CAPTURED.id, refundArgs, ctx);
+		expect(result.state).toBe("unknown");
+		expect(result.refundId).toBe(`${CAPTURED_PAYMENT.id}:refund-attempt:review`);
+		expect(result.operations?.[0]).toMatchObject({ state: "unknown", requestKey: "review" });
+		expect(ctx.messages).toContainEqual({
+			level: "warn",
+			msg: expect.stringMatching(/unknown outcome: the payment read back with source sadadbill/),
+		});
+	});
+
+	it.each([
+		["a voided SADAD", { status: "voided", source: { type: "sadadbill" } }],
+		["another card brand's source type", { source: { type: "applepay" } }],
+	])("treats %s read back as unknown, never failed", async (_case, change) => {
+		const provider = lostRefund(CAPTURED, { ...CAPTURED_PAYMENT, ...change });
+		expect((await provider.refund(CAPTURED.id, refundArgs, silentContext())).state).toBe("unknown");
+	});
+
+	it("refuses a refund response that reports another source", async () => {
+		const provider = reading(CAPTURED);
+		vi.spyOn(provider.client, "refundPayment").mockResolvedValue({
+			...CAPTURED_PAYMENT,
+			status: "refunded",
+			refunded: 100,
+			source: { type: "sadadbill" },
+		});
+		await expect(provider.refund(CAPTURED.id, refundArgs, silentContext())).rejects.toThrow(
+			/reports another source/,
+		);
+	});
+
+	it("does not confirm a void whose recovery read reports another source", async () => {
+		const provider = reading(CAPTURED);
+		vi.spyOn(provider.client, "voidPayment").mockRejectedValue(new TypeError("connection lost"));
+		vi.spyOn(provider.client, "getPayment").mockResolvedValue({
+			...CAPTURED_PAYMENT,
+			status: "voided",
+			source: { type: "sadadbill" },
+		});
+		const error = await caught(
+			provider.voidPayment(CAPTURED.id, { idempotencyKey: "review-void" }, silentContext()),
+		);
+		expect(error).toBeInstanceOf(Error);
+		expect((error as PaymentProviderError).rejected).not.toBe(true);
+	});
+
+	it("keeps an attempt unknown when the void read also names a SADAD source", async () => {
+		const voided = invoiceFixture("invoice-voided");
+		const [payment] = voided.payments ?? [];
+		if (!payment) throw new Error("fixture changed");
+		const provider = reading({
+			...voided,
+			payments: [{ ...payment, source: { type: "sadadbill" } }],
+		});
+		const id = `${payment.id}:refund-attempt:review`;
+		expect((await provider.fetchRefund(voided.id, id, silentContext())).state).toBe("unknown");
+	});
+});
+
 describe("cancelCheckout", () => {
 	const canceled = invoiceFixture("invoice-canceled");
 	const id = canceled.id;
 
 	it("cancels an unpaid invoice", async () => {
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{ method: "PUT", path: `/v1/invoices/${id}/cancel`, body: canceled },
 		]);
 		expect(await provider.cancelCheckout?.(id, ctx)).toMatchObject({
 			providerOrderId: id,
 			status: "canceled",
+			order: { status: "canceled" },
 		});
-		expect(fake.calls[0]?.method).toBe("PUT");
+		expect(http.calls[0]?.method).toBe("PUT");
 	});
 
 	it("rethrows a throttled cancel before any recovery read", async () => {
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{
 				method: "PUT",
 				path: `/v1/invoices/${id}/cancel`,
@@ -1026,7 +1266,7 @@ describe("cancelCheckout", () => {
 		]);
 		const error = await caught(provider.cancelCheckout?.(id, ctx) ?? Promise.resolve());
 		expect((error as PaymentProviderError).rateLimited).toBe(true);
-		expect(fake.calls).toHaveLength(1);
+		expect(http.calls).toHaveLength(1);
 	});
 
 	it("treats 'already canceled' as success once the invoice reads as canceled", async () => {
@@ -1048,7 +1288,7 @@ describe("cancelCheckout", () => {
 		["on_hold (payment in progress)", "invoice-cancel-on-hold"],
 	])("passes the refusal for a %s invoice through as rejected", async (_name, fixture) => {
 		const refused = apiFixture(fixture);
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{
 				method: "PUT",
 				path: `/v1/invoices/${id}/cancel`,
@@ -1058,7 +1298,7 @@ describe("cancelCheckout", () => {
 		]);
 		const error = await caught(provider.cancelCheckout?.(id, ctx) ?? Promise.resolve());
 		expect(isDefinitiveRejection(error)).toBe(true);
-		expect(fake.calls).toHaveLength(1);
+		expect(http.calls).toHaveLength(1);
 	});
 
 	it("after a timeout, re-reads the invoice", async () => {
@@ -1096,7 +1336,6 @@ describe("fetchRefund", () => {
 				body: apiBody("invoice-refunded-partial"),
 			},
 		]);
-		// Round 14 (adapter nit): the individual read reports the same effective time as the invoice.
 		expect(await provider.fetchRefund?.(INVOICE_ID, `${PAYMENT_ID}:refund`, ctx)).toEqual({
 			id: `${PAYMENT_ID}:refund`,
 			kind: "refunded",
@@ -1104,7 +1343,6 @@ describe("fetchRefund", () => {
 			currency: "SAR",
 			state: "succeeded",
 			createdAt: "2026-12-02T19:35:24.834Z",
-			// Round 16 (adapter important 3): the invoice the read checked travels with the answer.
 			order: expect.objectContaining({ providerOrderId: INVOICE_ID }),
 		});
 	});
@@ -1120,7 +1358,6 @@ describe("fetchRefund", () => {
 			amountMinor: 0,
 			currency: "SAR",
 			state: "unknown",
-			// Round 16 (adapter important 3): the invoice the read checked travels with the answer.
 			order: expect.objectContaining({ providerOrderId: INVOICE_ID }),
 		});
 	});
@@ -1162,12 +1399,12 @@ describe("fetchRefund", () => {
 	});
 
 	it("refuses a refund ID of another payment", async () => {
-		const { provider, ctx } = setup([
-			{ method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: PAID },
-		]);
-		await expect(provider.fetchRefund?.(INVOICE_ID, "other:refund", ctx)).rejects.toThrow(
-			/does not belong/,
-		);
+		const { provider, ctx } = setup([getPaid]);
+		const error = await caught(provider.fetchRefund(INVOICE_ID, "other:refund", ctx));
+		expect((error as Error).message).toMatch(/does not belong/);
+		expect(isIdentityRefusal(error)).toBe(true);
+		expect(isRefundNotFound(error)).toBe(true);
+		expect(observedOrderOf(error)?.providerOrderId).toBe(INVOICE_ID);
 	});
 
 	describe("a request's attempt ID", () => {
@@ -1184,7 +1421,6 @@ describe("fetchRefund", () => {
 				currency: "SAR",
 				requestKey: "rk_1",
 				state: "unknown",
-				// Round 16 (adapter important 3): the invoice the read checked travels with the answer.
 				order: expect.objectContaining({ providerOrderId: INVOICE_ID }),
 			});
 		});
@@ -1230,6 +1466,106 @@ describe("fetchRefund", () => {
 			}
 		});
 	});
+
+	it("answers fetchRefund `unknown`, not failed, for an older authorized snapshot", async () => {
+		const older = invoiceFixture("invoice-authorized");
+		const { provider, ctx } = setup([
+			{ method: "GET", path: `/v1/invoices/${older.id}`, body: older },
+		]);
+		const operation = await provider.fetchRefund(
+			older.id,
+			`${older.payments?.[0]?.id}:refund`,
+			ctx,
+		);
+		expect(operation).toMatchObject({ state: "unknown", amountMinor: 0 });
+	});
+
+	describe("finds the exact payment among the attempts", () => {
+		const STALE = ["initiated", "failed", "verified", "expired", "abandoned", "canceled"];
+		const staleRead = (status: string) =>
+			reading({ ...CAPTURED, payments: [{ ...CAPTURED_PAYMENT, status, captured: 0 }] });
+
+		it.each(
+			STALE,
+		)("returns unknown for the requested refund in an earlier %s attempt", async (status) => {
+			const id = `${CAPTURED_PAYMENT.id}:refund`;
+			await expect(
+				staleRead(status).fetchRefund(CAPTURED.id, id, silentContext()),
+			).resolves.toEqual({
+				id,
+				kind: "refunded",
+				amountMinor: 0,
+				currency: "SAR",
+				state: "unknown",
+				order: expect.objectContaining({ providerOrderId: CAPTURED.id }),
+			});
+		});
+
+		it.each(
+			STALE,
+		)("returns unknown with its request key for an attempt ID in an earlier %s attempt", async (status) => {
+			const id = `${CAPTURED_PAYMENT.id}:refund-attempt:rk_1`;
+			await expect(
+				staleRead(status).fetchRefund(CAPTURED.id, id, silentContext()),
+			).resolves.toEqual({
+				id,
+				kind: "refunded",
+				amountMinor: 0,
+				currency: "SAR",
+				requestKey: "rk_1",
+				state: "unknown",
+				order: expect.objectContaining({ providerOrderId: CAPTURED.id }),
+			});
+		});
+
+		it("reads an earlier attempt beside the settled payment as unknown, and the settled one as before", async () => {
+			const earlier = {
+				...CAPTURED_PAYMENT,
+				id: "11111111-2222-3333-4444-555555555555",
+				status: "failed",
+				captured: 0,
+			};
+			const provider = reading({
+				...CAPTURED,
+				payments: [{ ...CAPTURED_PAYMENT, status: "refunded", refunded: 300 }, earlier],
+			});
+			const ctx = silentContext();
+			await expect(
+				provider.fetchRefund(CAPTURED.id, `${earlier.id}:refund`, ctx),
+			).resolves.toMatchObject({
+				state: "unknown",
+				amountMinor: 0,
+			});
+			await expect(
+				provider.fetchRefund(CAPTURED.id, `${CAPTURED_PAYMENT.id}:refund`, ctx),
+			).resolves.toMatchObject({ state: "succeeded", amountMinor: 300 });
+		});
+
+		it("validates a stale attempt's invoice and currency", async () => {
+			const { provider } = moyasarAdapter();
+			const stale = { ...CAPTURED_PAYMENT, status: "failed", captured: 0 };
+			const read = vi.spyOn(provider.client, "getInvoice");
+			const id = `${CAPTURED_PAYMENT.id}:refund`;
+			read.mockResolvedValueOnce({ ...CAPTURED, payments: [{ ...stale, invoice_id: "another" }] });
+			await expect(provider.fetchRefund(CAPTURED.id, id, silentContext())).rejects.toThrow(
+				/belongs to another invoice/,
+			);
+			read.mockResolvedValueOnce({ ...CAPTURED, payments: [{ ...stale, currency: "USD" }] });
+			await expect(provider.fetchRefund(CAPTURED.id, id, silentContext())).rejects.toThrow(
+				/currency differs/,
+			);
+		});
+	});
+});
+
+describe("Moyasar declares which refund IDs can carry money", () => {
+	it("answers false for a request's attempt ID only", () => {
+		const { provider } = moyasarAdapter();
+		expect(provider.refundIdCarriesMoney("pay_1:refund-attempt:rk_1")).toBe(false);
+		expect(provider.refundIdCarriesMoney("pay_1:refund")).toBe(true);
+		expect(provider.refundIdCarriesMoney("pay_1:refund-attempt:")).toBe(true);
+		expect(provider.refundIdCarriesMoney("re_1")).toBe(true);
+	});
 });
 
 describe("findRefund", () => {
@@ -1258,7 +1594,6 @@ describe("findRefund", () => {
 				// `refunded_at`: Moyasar refunds are synchronous, so it is the refund's creation time.
 				createdAt: "2026-12-02T19:35:24.834Z",
 			},
-			// Round 13 A: the invoice read is returned, complete, so the engine books what it shows.
 			order: expect.objectContaining({ providerOrderId: INVOICE_ID, refundedAmountMinor: 300 }),
 		});
 		expect(found?.order?.incomplete).toBeUndefined();
@@ -1323,6 +1658,36 @@ describe("findRefund", () => {
 		};
 		await expect(lookup(impossible, 300)).rejects.toMatchObject({ discrepancy: true });
 	});
+
+	it.each([
+		["invoice-paid", 200, "absent"],
+		["invoice-refunded-partial", 300, "found"],
+		["invoice-refunded-partial", 400, "inconclusive"],
+	] as const)("Moyasar %s for %i minor returns the complete invoice on %s", async (fixture, amountMinor, expected) => {
+		const invoice = invoiceFixture(fixture);
+		const { provider, ctx } = setup([
+			{ method: "GET", path: `/v1/invoices/${invoice.id}`, body: invoice },
+		]);
+		const found = await provider.findRefund(invoice.id, request(amountMinor), ctx);
+		expect(found.status).toBe(expected);
+		if (!found.order) throw new Error("the lookup returned no order");
+		expect(found.order.providerOrderId).toBe(invoice.id);
+		expect(snapshotMoney(found.order)).toMatchObject({
+			complete: true,
+			unexplainedRefundedMinor: 0,
+			unexplainedVoidedMinor: 0,
+		});
+	});
+
+	it("answers findRefund `inconclusive`, never absent, for an older authorized snapshot", async () => {
+		const older = invoiceFixture("invoice-authorized");
+		const lookup = await reading(older).findRefund(
+			older.id,
+			{ amountMinor: 100, currency: "SAR", idempotencyKey: "fixture-key" },
+			silentContext(),
+		);
+		expect(lookup.status).toBe("inconclusive");
+	});
 });
 
 describe("findCheckoutsByReference", () => {
@@ -1346,7 +1711,7 @@ describe("findCheckoutsByReference", () => {
 			...listed(invoiceFixture("invoice-voided")),
 			metadata: { gcc_order_reference: "ord_fixture_10" },
 		};
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{ method: "GET", path: /^\/v1\/invoices\?page=1&/, body: list([listed(PAID), decoy]) },
 			{ method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: PAID },
 		]);
@@ -1354,7 +1719,7 @@ describe("findCheckoutsByReference", () => {
 		expect(states).toHaveLength(1);
 		expect(states?.[0]).toMatchObject({ providerOrderId: INVOICE_ID, status: "fully_captured" });
 		expect(
-			new URL(fake.calls[0]?.url ?? "").searchParams.get("metadata[gcc_order_reference]"),
+			new URL(http.calls[0]?.url ?? "").searchParams.get("metadata[gcc_order_reference]"),
 		).toBe("ord_fixture_1");
 	});
 
@@ -1374,15 +1739,15 @@ describe("findCheckoutsByReference", () => {
 	});
 
 	it("returns [] for an empty reference without a request", async () => {
-		const { provider, fake, ctx } = setup();
+		const { provider, http, ctx } = setup();
 		expect(await provider.findCheckoutsByReference?.("", ctx)).toEqual([]);
-		expect(fake.calls).toHaveLength(0);
+		expect(http.calls).toHaveLength(0);
 	});
 
 	it("with an idempotency key, finds only that attempt's invoice, never an earlier attempt", async () => {
 		const attempt2 = { ...createdInvoiceBody("gccp-attempt-2"), id: "inv_attempt_2" };
 		const attempt1 = { ...listed(createdInvoiceBody("gccp-attempt-1")), status: "expired" };
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{
 				method: "GET",
 				path: /^\/v1\/invoices\?page=1&/,
@@ -1397,7 +1762,7 @@ describe("findCheckoutsByReference", () => {
 		expect(states?.map((state) => [state.providerOrderId, state.requestKey])).toEqual([
 			["inv_attempt_2", "gccp-attempt-2"],
 		]);
-		const query = new URL(fake.calls[0]?.url ?? "").searchParams;
+		const query = new URL(http.calls[0]?.url ?? "").searchParams;
 		expect(query.get("metadata[gcc_order_reference]")).toBe("ord_fixture_1");
 		expect(query.get("metadata[gcc_request_key]")).toBe("gccp-attempt-2");
 	});
@@ -1431,6 +1796,57 @@ describe("findCheckoutsByReference", () => {
 			/more than 5 pages/,
 		);
 	});
+
+	describe("reads numbered pages one after another", () => {
+		const row = invoiceFixture("invoice-created");
+		const reference = row.metadata?.gcc_order_reference ?? "missing";
+		function paged(...pages: Array<{ invoices: MoyasarInvoice[]; meta: Record<string, unknown> }>) {
+			const { provider } = moyasarAdapter();
+			const list = vi.spyOn(provider.client, "listInvoices");
+			for (const page of pages) list.mockResolvedValueOnce(page as never);
+			vi.spyOn(provider.client, "getInvoice").mockResolvedValue(row);
+			return provider;
+		}
+
+		it("refuses a Moyasar invoice list that skips page two (next_page=null)", async () => {
+			const provider = paged(
+				{ invoices: [row], meta: { current_page: 1, next_page: null, total_pages: 3 } },
+				{ invoices: [], meta: { current_page: 3, next_page: null, total_pages: 3 } },
+			);
+			await expect(provider.findCheckoutsByReference(reference, silentContext())).rejects.toThrow(
+				/names no next page, but reports 3 pages/,
+			);
+		});
+
+		it("does not conclude a Moyasar search on a backward next_page", async () => {
+			const provider = paged(
+				{ invoices: [row], meta: { current_page: 1, next_page: 2 } },
+				{ invoices: [row], meta: { current_page: 2, next_page: 1 } },
+			);
+			await expect(provider.findCheckoutsByReference(reference, silentContext())).rejects.toThrow(
+				/incomplete: page 2 names page 1/,
+			);
+		});
+
+		it("detects a Moyasar page that never delivered the requested page number", async () => {
+			const provider = paged(
+				{ invoices: [row], meta: { current_page: 1, next_page: 2, total_pages: 3 } },
+				{ invoices: [], meta: { current_page: 3, next_page: null, total_pages: 3 } },
+			);
+			await expect(provider.findCheckoutsByReference(reference, silentContext())).rejects.toThrow(
+				/asked for page 2, got page 3/,
+			);
+		});
+
+		it("still reads a Moyasar search to its last page", async () => {
+			const provider = paged(
+				{ invoices: [], meta: { current_page: 1, next_page: 2 } },
+				{ invoices: [row], meta: { current_page: 2, next_page: null } },
+			);
+			const states = await provider.findCheckoutsByReference(reference, silentContext());
+			expect(states.map((state) => state.providerOrderId)).toEqual([row.id]);
+		});
+	});
 });
 
 describe("webhooks through the provider", () => {
@@ -1462,7 +1878,7 @@ describe("webhooks through the provider", () => {
 
 	it("completes the handshake end to end without persisting the code", async () => {
 		const webhookId = "fce22ac1-fb01-4d7f-b7f8-77a80cfb2d67";
-		const { provider, fake, ctx } = setup([
+		const { provider, http, ctx } = setup([
 			{
 				method: "POST",
 				path: `/v1/webhooks/${webhookId}/verify`,
@@ -1483,7 +1899,7 @@ describe("webhooks through the provider", () => {
 			verified.handshake,
 		);
 		expect(handshake).toEqual({ handled: true, detail: `verified webhook ${webhookId}` });
-		expect(fake.calls[0]?.body).toEqual({ code: "482913" });
+		expect(http.calls[0]?.body).toEqual({ code: "482913" });
 		// The code lives only in the request: replaying the stored payload cannot re-run the handshake.
 		await expect(provider.handleWebhookHandshake?.(verified.payload, ctx)).rejects.toMatchObject({
 			code: "WEBHOOK_HANDSHAKE_FAILED",
@@ -1491,14 +1907,14 @@ describe("webhooks through the provider", () => {
 	});
 
 	it("does not post the code when autoVerifyWebhooks is off", async () => {
-		const { provider, fake, ctx } = setup([], { autoVerifyWebhooks: false });
+		const { provider, http, ctx } = setup([], { autoVerifyWebhooks: false });
 		const verified = await provider.verifyWebhook(
 			webhookRequest(webhookFixture("webhook-verification")),
 			ctx,
 		);
 		if (!verified.ok) throw new Error("expected verification");
 		expect((await provider.handleWebhookHandshake?.(verified.payload, ctx))?.handled).toBe(true);
-		expect(fake.calls).toHaveLength(0);
+		expect(http.calls).toHaveLength(0);
 	});
 
 	it("leaves ordinary events to the engine", async () => {
@@ -1540,7 +1956,7 @@ describe("webhooks through the provider", () => {
 
 	it("ensureWebhook registers with the provider's own webhook secret", async () => {
 		const url = "https://merchant.example/api/auth/gcc-payments/webhooks/moyasar";
-		const { provider, fake } = setup([
+		const { provider, http } = setup([
 			{
 				method: "GET",
 				path: "/v1/webhooks?page=1",
@@ -1554,6 +1970,177 @@ describe("webhooks through the provider", () => {
 		]);
 		const result = await provider.ensureWebhook({ url });
 		expect(result.action).toBe("created");
-		expect(fake.calls[1]?.body).toMatchObject({ url, shared_secret: FIXTURE_WEBHOOK_SECRET });
+		expect(http.calls[1]?.body).toMatchObject({ url, shared_secret: FIXTURE_WEBHOOK_SECRET });
 	});
+});
+
+describe("the order a mutation read travels with its outcome", () => {
+	const refunded = invoiceFixture("invoice-refunded-partial");
+	const payment = refunded.payments?.[0] as MoyasarPayment;
+	const secondId = "253528a1-6c7a-4efa-b948-299ef062b1b2";
+	const twoPaid = { ...refunded, payments: [payment, { ...payment, id: secondId }] };
+
+	/** A void whose POST timed out, then a payment read and a final invoice read (or its failure). */
+	function voidRecovery(last: MoyasarInvoice | Error) {
+		const { provider, ctx } = setup([
+			getPaid,
+			{ method: "POST", path: `/v1/payments/${PAYMENT_ID}/void`, error: timeoutError() },
+			{ method: "GET", path: `/v1/payments/${PAYMENT_ID}`, body: payment },
+			{
+				method: "GET",
+				path: `/v1/invoices/${INVOICE_ID}`,
+				...(last instanceof Error ? { error: last } : { body: last }),
+			},
+		]);
+		return caught(provider.voidPayment(INVOICE_ID, { idempotencyKey: "vk_1" }, ctx));
+	}
+
+	function cancelRecovery(invoice: MoyasarInvoice) {
+		const { provider, ctx } = setup([
+			{ method: "PUT", path: `/v1/invoices/${invoice.id}/cancel`, error: timeoutError() },
+			{ method: "GET", path: `/v1/invoices/${invoice.id}`, body: invoice },
+		]);
+		return provider.cancelCheckout(invoice.id, ctx);
+	}
+
+	it("does not lose the reversal that resolved the lost Moyasar refund POST", async () => {
+		const voided = { ...PAYMENT, status: "voided", voided_at: PAYMENT.updated_at };
+		const { provider, ctx } = setup([
+			getPaid,
+			{ method: "POST", path: `/v1/payments/${PAYMENT_ID}/refund`, error: timeoutError() },
+			{ method: "GET", path: `/v1/payments/${PAYMENT_ID}`, body: voided },
+			{
+				method: "GET",
+				path: `/v1/invoices/${INVOICE_ID}`,
+				body: { ...PAID, status: "voided", payments: [voided] },
+			},
+		]);
+		const result = await provider.refund(
+			INVOICE_ID,
+			{ totalAmount: sar("3.00"), idempotencyKey: "rk_test" },
+			ctx,
+		);
+		expect(result.state).toBe("failed");
+		expect(result.order?.operations).toContainEqual(
+			expect.objectContaining({ kind: "voided", amountMinor: PAYMENT.amount }),
+		);
+	});
+
+	it.each([
+		["invoice-canceled", 0],
+		["invoice-refunded-partial", 300],
+	])("carries %s from cancellation recovery", async (name, refundedAmountMinor) => {
+		const invoice = invoiceFixture(name);
+		const seen = await cancelRecovery(invoice).then(
+			(result) => result.order,
+			(error: unknown) => observedOrderOf(error),
+		);
+		expect(seen).toMatchObject({ providerOrderId: invoice.id, refundedAmountMinor });
+	});
+
+	it("preserves the competing refund amount read while recovering a timed-out Moyasar refund", async () => {
+		const { provider, ctx } = setup([
+			getPaid,
+			{ method: "POST", path: `/v1/payments/${PAYMENT_ID}/refund`, error: timeoutError() },
+			{ method: "GET", path: `/v1/payments/${PAYMENT_ID}`, body: payment },
+			{ method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: refunded },
+		]);
+		const seen = await provider
+			.refund(INVOICE_ID, { totalAmount: sar("2.00"), idempotencyKey: "rk_test" }, ctx)
+			.then(
+				(result) => result.order,
+				(error: unknown) => observedOrderOf(error),
+			);
+		expect(seen?.refundedAmountMinor).toBe(300);
+	});
+
+	it.each([
+		["void recovery", () => voidRecovery(twoPaid)],
+		["cancel recovery", () => caught(cancelRecovery(twoPaid))],
+	])("propagates a marked invoice from %s", async (_path, recover) => {
+		expect(await recover()).toMatchObject({
+			discrepancy: true,
+			refundIds: expect.arrayContaining([`${secondId}:refund`]),
+		});
+	});
+
+	it("keeps the preflight order on a mutation response that fails the identity check", async () => {
+		const { provider, ctx } = setup([
+			getPaid,
+			{
+				method: "POST",
+				path: `/v1/payments/${PAYMENT_ID}/refund`,
+				body: { ...payment, id: secondId },
+			},
+		]);
+		const error = await caught(
+			provider.refund(INVOICE_ID, { idempotencyKey: "r16", totalAmount: sar("3.00") }, ctx),
+		);
+		expect(observedOrderOf(error)).toMatchObject({
+			providerOrderId: INVOICE_ID,
+			capturedAmountMinor: 1000,
+		});
+	});
+
+	it("keeps a foreign payment out of a refund recovery result with a changed source", async () => {
+		const { provider, ctx } = setup([
+			getPaid,
+			{ method: "POST", path: `/v1/payments/${PAYMENT_ID}/refund`, error: timeoutError() },
+			{
+				method: "GET",
+				path: `/v1/payments/${PAYMENT_ID}`,
+				body: { ...payment, id: secondId, source: { type: "sadad" } },
+			},
+		]);
+		const result = await provider
+			.refund(INVOICE_ID, { idempotencyKey: "r16", totalAmount: sar("3.00") }, ctx)
+			.catch((error: unknown) => ({ raw: undefined, order: observedOrderOf(error) }));
+		expect(JSON.stringify([result.raw, result.order])).not.toContain(secondId);
+	});
+
+	it("carries an identified refund of another amount on a successful Moyasar POST mismatch", async () => {
+		const { provider, ctx } = setup([
+			getPaid,
+			{ method: "POST", path: `/v1/payments/${PAYMENT_ID}/refund`, body: payment },
+			{ method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: refunded },
+		]);
+		const error = await caught(
+			provider.refund(INVOICE_ID, { idempotencyKey: "audit", totalAmount: sar("2.00") }, ctx),
+		);
+		expect(observedOrderOf(error)?.operations).toContainEqual(
+			expect.objectContaining({ id: `${PAYMENT_ID}:refund`, amountMinor: 300, state: "succeeded" }),
+		);
+	});
+
+	it("carries the refund a Moyasar void recovery read found on the thrown error", async () => {
+		const error = await voidRecovery(refunded);
+		expect(error).toBeInstanceOf(PaymentProviderError);
+		expect((error as PaymentProviderError).rejected).toBe(false);
+		expect(observedOrderOf(error)).toMatchObject({
+			providerOrderId: INVOICE_ID,
+			refundedAmountMinor: 300,
+		});
+		expect(observedOrderOf(error)?.incomplete).toBeUndefined();
+	});
+
+	it("falls back to the patched pre-dispatch invoice, marked scope, when the refreshed read fails", async () => {
+		const order = observedOrderOf(await voidRecovery(timeoutError()));
+		expect(order?.refundedAmountMinor).toBe(300);
+		expect(order?.incompleteKind).toBe("scope");
+	});
+});
+
+it("refuses a malformed invoice ID locally on all five Moyasar paths", async () => {
+	const { provider, http, ctx } = setup();
+	const id = "invalid";
+	const calls = [
+		() => provider.fetchOrder(id, ctx),
+		() => provider.refund(id, { totalAmount: sar("1.00"), idempotencyKey: "audit" }, ctx),
+		() => provider.voidPayment(id, { idempotencyKey: "audit" }, ctx),
+		() => provider.cancelCheckout(id, ctx),
+		() => provider.fetchRefund(id, "missing", ctx),
+	];
+	for (const call of calls)
+		await expect(call()).rejects.toMatchObject({ code: "INVALID_RESOURCE_ID" });
+	expect(http.calls).toHaveLength(0);
 });

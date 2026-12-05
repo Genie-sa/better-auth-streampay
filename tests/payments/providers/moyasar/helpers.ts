@@ -6,7 +6,12 @@ import type {
 	PaymentCheckoutInput,
 	PaymentProviderUrls,
 } from "../../../../src/payments/core/types";
-import type { MoyasarInvoice, MoyasarPayment } from "../../../../src/payments/providers/moyasar";
+import {
+	type MoyasarInvoice,
+	type MoyasarOptions,
+	type MoyasarPayment,
+	moyasar,
+} from "../../../../src/payments/providers/moyasar";
 
 const FIXTURES = fileURLToPath(new URL("../../../fixtures/moyasar", import.meta.url));
 
@@ -34,11 +39,7 @@ export function invoiceFixture(name: string): MoyasarInvoice {
 	return apiBody<MoyasarInvoice>(name);
 }
 
-/**
- * The recorded create response with the `gcc_request_key` the adapter now sends. The recording
- * predates that key; Moyasar echoes create metadata back verbatim, which the live suite checks
- * through `createCheckout`'s own response check.
- */
+/** The recorded create response, with the `gcc_request_key` metadata Moyasar echoes back. */
 export function createdInvoiceBody(requestKey = "ord_fixture_1:4f2a"): MoyasarInvoice {
 	const invoice = invoiceFixture("invoice-created");
 	return { ...invoice, metadata: { ...invoice.metadata, gcc_request_key: requestKey } };
@@ -95,10 +96,7 @@ export interface RecordedCall {
 	body: unknown;
 }
 
-/**
- * A scripted `fetch`: each request consumes the first unused route with the same method and path,
- * and anything unscripted fails the test.
- */
+/** A scripted `fetch`: each request consumes the first matching route; anything else throws. */
 export function fakeFetch(routes: FakeRoute[]): {
 	fetch: typeof globalThis.fetch;
 	calls: RecordedCall[];
@@ -186,4 +184,16 @@ export function invoiceWith(
 		status,
 		payments: payments.map((payment) => ({ ...payment, invoice_id: invoice.id })),
 	};
+}
+
+/** `moyasar()` with the test keys over `fakeFetch(routes)`. */
+export function moyasarAdapter(routes: FakeRoute[] = [], options: Partial<MoyasarOptions> = {}) {
+	const http = fakeFetch(routes);
+	const provider = moyasar({
+		secretKey: TEST_SECRET_KEY,
+		webhookSecret: FIXTURE_WEBHOOK_SECRET,
+		fetch: http.fetch,
+		...options,
+	});
+	return { provider, http };
 }

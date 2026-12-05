@@ -1,8 +1,0 @@
-{
-	"status": 400,
-	"body": {
-		"type": "invalid_request",
-		"message": "Only paid or captured payments can be refunded.",
-		"errors": null
-	}
-}

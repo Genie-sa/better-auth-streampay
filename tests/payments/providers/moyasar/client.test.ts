@@ -211,7 +211,7 @@ describe("MoyasarClient", () => {
 
 	it("refuses a refund below Moyasar's recorded minimum (99 minor units) before dispatch", async () => {
 		const refused = apiFixture<{ errors: { amount: string[] } }>("refund-below-minimum-error");
-		// The recording is the evidence for MOYASAR_MINIMUM_AMOUNT_MINOR on refunds.
+		// The recording is the evidence for the refund minimum.
 		expect(refused.body.errors.amount).toEqual([
 			`The value must be greater than or equal to ${MOYASAR_MINIMUM_AMOUNT_MINOR}.`,
 		]);
@@ -254,12 +254,38 @@ describe("MoyasarClient", () => {
 		});
 	});
 
+	it.each([
+		["invalid_request_error", 400, true, false],
+		["authentication_error", 401, true, false],
+		["account_inactive_error", 405, true, false],
+		["rate_limit_error", 429, false, true],
+		["api_connection_error", 503, false, false],
+		["api_error", 404, true, false],
+		["api_error", 500, false, false],
+		["3ds_auth_error", 400, true, false],
+		["api_connection_error", 400, false, false],
+		["rate_limit_error", 400, false, true],
+	] as const)("Moyasar %s under HTTP %i", async (type, status, rejected, rateLimited) => {
+		const { client } = makeClient([
+			{
+				method: "POST",
+				path: `/v1/payments/${PAYMENT_ID}/refund`,
+				status,
+				body: { type, message: "review" },
+			},
+		]);
+		await expect(client.refundPayment(PAYMENT_ID, { amount: 200 })).rejects.toMatchObject({
+			providerCode: type,
+			rejected,
+			rateLimited,
+		});
+	});
+
 	it("includes Moyasar's field errors in the message", async () => {
 		const invalid = apiFixture("invoice-min-amount-error");
 		const { client } = makeClient([
 			{ method: "POST", path: "/v1/invoices", status: invalid.status, body: invalid.body },
 		]);
-		// Bypass local validation to see the provider's own answer.
 		const error = (await caught(
 			client.createInvoice({ amount: 100, currency: "SAR", description: "x" }),
 		)) as PaymentProviderError;

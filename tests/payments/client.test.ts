@@ -7,6 +7,7 @@ import type { PaymentProvider } from "../../src/payments/core/provider";
 import type {
 	OptionalProviderResult,
 	PaymentCancelCheckoutResult,
+	PaymentCheckoutInput,
 	PaymentVoidArgs,
 	PaymentVoidResult,
 } from "../../src/payments/core/types";
@@ -48,6 +49,18 @@ function recordingClient<P extends Record<string, PaymentProvider> | string = st
 	});
 	return { client, requests };
 }
+
+const SERVER_CHECKOUT: PaymentCheckoutInput = {
+	orderReferenceId: "srv",
+	description: "x",
+	totalAmount: { amount: "10.00", currency: "SAR" },
+	idempotencyKey: "k",
+	urls: {
+		return: "https://x.example.com/r",
+		cancel: "https://x.example.com/c",
+		notification: "https://x.example.com/n",
+	},
+};
 
 describe("gccPaymentsClient", () => {
 	it("types the commandId a 409 names, so callers can resolve the stuck command", () => {
@@ -98,7 +111,7 @@ describe("gccPaymentsClient", () => {
 		expect(requests[1]?.body).toEqual({ orderReferenceId: "r", provider: "moyasar" });
 	});
 
-	it("C3: carries the error codes and the browser-safe constants", () => {
+	it("carries the error codes and the browser-safe constants", () => {
 		expect(gccPaymentsClient().$ERROR_CODES).toBe(PAYMENT_ERROR_CODES);
 		expect(browser.PAYMENT_ERROR_CODES).toBe(PAYMENT_ERROR_CODES);
 		expect(browser.PAYMENT_CURRENCIES).toContain("SAR");
@@ -214,17 +227,7 @@ describe("createPaymentClient", () => {
 	it("calls providers directly, generically and by namespace", async () => {
 		const gateway = new FakeGateway();
 		const client = createPaymentClient({ providers: { fake: fakeProvider("fake", gateway) } });
-		const created = await client.fake.createCheckout({
-			orderReferenceId: "srv",
-			description: "x",
-			totalAmount: { amount: "10.00", currency: "SAR" },
-			idempotencyKey: "k",
-			urls: {
-				return: "https://x.example.com/r",
-				cancel: "https://x.example.com/c",
-				notification: "https://x.example.com/n",
-			},
-		});
+		const created = await client.fake.createCheckout(SERVER_CHECKOUT);
 		gateway.pay(created.providerOrderId);
 		const state = await client.fetchOrder("fake", created.providerOrderId);
 		expect(state.capturedAmountMinor).toBe(1000);
@@ -288,17 +291,7 @@ describe("createPaymentClient", () => {
 			["ref-1", { idempotencyKey: "gccp-k" }],
 			["ref-2", { idempotencyKey: "gccp-j" }],
 		]);
-		const created = await client.fake.createCheckout({
-			orderReferenceId: "srv",
-			description: "x",
-			totalAmount: { amount: "10.00", currency: "SAR" },
-			idempotencyKey: "k",
-			urls: {
-				return: "https://x.example.com/r",
-				cancel: "https://x.example.com/c",
-				notification: "https://x.example.com/n",
-			},
-		});
+		const created = await client.fake.createCheckout(SERVER_CHECKOUT);
 		const lookup = await client.findRefund("fake", created.providerOrderId, {
 			idempotencyKey: "gccp-r",
 			amountMinor: 100,
@@ -323,22 +316,18 @@ describe("createPaymentClient", () => {
 			tap: tap({ secretKey: "sk_test_abcdefghijklmnop" }),
 		};
 		const client = createPaymentClient({ providers });
-		// Tap's type declares its refund and checkout lookups; nothing else is guaranteed.
 		expectTypeOf(client.tap.fetchRefund).toBeFunction();
 		expectTypeOf(client.tap.findRefund).toBeFunction();
 		expectTypeOf(client.tap.findCheckoutsByReference).toBeFunction();
 		expectTypeOf(client.tap)
 			.toHaveProperty("voidPayment")
 			.toEqualTypeOf<PaymentOptionalOperations["voidPayment"] | undefined>();
-		// An optional method the provider's type leaves optional keeps the contract's result.
 		expectTypeOf<NonNullable<typeof client.tap.voidPayment>>().returns.toEqualTypeOf<
 			Promise<OptionalProviderResult<PaymentVoidResult>>
 		>();
 		expectTypeOf<NonNullable<typeof client.tap.cancelCheckout>>().returns.toEqualTypeOf<
 			Promise<OptionalProviderResult<PaymentCancelCheckoutResult>>
 		>();
-		// Moyasar's type declares every optional method it always implements, as Tap's does, with
-		// its own result: a void or cancel always answers, so no `| void` widening.
 		expectTypeOf(client.moyasar.voidPayment).toEqualTypeOf<
 			(providerOrderId: string, args: PaymentVoidArgs) => Promise<PaymentVoidResult>
 		>();
@@ -348,7 +337,6 @@ describe("createPaymentClient", () => {
 		expectTypeOf(client.provider("moyasar").voidPayment).returns.toEqualTypeOf<
 			Promise<PaymentVoidResult>
 		>();
-		// The generic call takes any configured provider ID, so it keeps the contract's result.
 		expectTypeOf(client.voidPayment).returns.toEqualTypeOf<
 			Promise<OptionalProviderResult<PaymentVoidResult>>
 		>();
@@ -366,7 +354,6 @@ describe("createPaymentClient", () => {
 			.toEqualTypeOf<PaymentOptionalOperations["capture"] | undefined>();
 		expectTypeOf(client.provider("tap").fetchRefund).toBeFunction();
 		expectTypeOf(client.provider("moyasar").voidPayment).toBeFunction();
-		// Moyasar implements void and cancel; Tap does not.
 		expect(client.moyasar.voidPayment).toBeTypeOf("function");
 		expect(client.moyasar.cancelCheckout).toBeTypeOf("function");
 		expect(client.tap.voidPayment).toBeUndefined();

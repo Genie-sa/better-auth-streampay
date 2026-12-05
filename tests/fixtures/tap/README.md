@@ -37,8 +37,8 @@ published test key, and was then re-signed with the placeholder key in
 | `refund-create-sar.json`, `refund-get-sar.json` | refund create and single read (with `reference.merchant`) |
 | `refund-create-kwd.json` | 0.123 KWD refund |
 | `refund-idempotent-replay.json` | refund replayed with the same key and a different amount: Tap returns the original |
-| `error-*.json` | error envelopes: 9997 (unknown ID, HTTP 400), 1139, 1156, 1161, 1263 |
-| `error-1251-refunds-not-found.json`, `error-1249-charges-not-found.json` | an empty list: `POST /v2/refunds/list` for a charge with no refunds, `POST /v2/charges/list` with no match. Sent with **HTTP 400** and `http_code: "404"` (recorded 2026-12-03) |
+| `error-*.json` | error envelopes: 9997 (unknown ID, HTTP 400), 1139, 1161 |
+| `error-1251-refunds-not-found.json`, `error-1249-charges-not-found.json`, `error-1250-authorizes-not-found.json` | an empty list: `POST /v2/refunds/list` for a charge with no refunds, `POST /v2/charges/list` or `POST /v2/authorize/list` with no match. Sent with **HTTP 400** and `http_code: "404"` |
 | `webhooks/*.json` | real deliveries: `{ headers, rawBody }` |
 
 `webhooks/charge-abandoned-legacy-notifier.json` and `charge-abandoned-merchant-notifier.json` are

@@ -54,8 +54,8 @@ function config(): { secretKey: string; publishableKey: string; webhookSecret: s
 }
 
 function provider(): MoyasarProvider {
-	const { secretKey, publishableKey, webhookSecret } = config();
-	return moyasar({ secretKey, publishableKey, webhookSecret });
+	const { secretKey, webhookSecret } = config();
+	return moyasar({ secretKey, webhookSecret });
 }
 
 let sequence = 0;
