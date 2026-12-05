@@ -1,0 +1,50 @@
+{
+	"status": 200,
+	"body": {
+		"id": "2f5140a0-3494-4694-b05a-4f4567476da6",
+		"status": "voided",
+		"amount": 1500,
+		"fee": 0,
+		"currency": "SAR",
+		"refunded": 0,
+		"refunded_at": null,
+		"captured": 0,
+		"captured_at": null,
+		"voided_at": "2026-12-02T19:35:49.878Z",
+		"description": "GCC fixture ord_fixture_void",
+		"amount_format": "15.00 SAR",
+		"fee_format": "0.00 SAR",
+		"refunded_format": "0.00 SAR",
+		"captured_format": "0.00 SAR",
+		"invoice_id": "ab2f6024-90c0-4239-8a38-e0ad84d20bef",
+		"ip": "203.0.113.10",
+		"callback_url": "https://example.com/payment-return",
+		"created_at": "2026-12-02T19:35:38.600Z",
+		"updated_at": "2026-12-02T19:35:49.879Z",
+		"metadata": {
+			"payment_meta": "yes"
+		},
+		"source": {
+			"type": "creditcard",
+			"company": "visa",
+			"parent_scheme": "visa",
+			"name": "Test User",
+			"number": "4111-11XX-XXXX-1111",
+			"gateway_id": "moyasar_cc_vH48WG1xZvh64v9vSLDNey1",
+			"reference_number": "992633691730",
+			"refund_reference": null,
+			"void_reference": "992633683308",
+			"capture_reference": null,
+			"token": null,
+			"message": "APPROVED",
+			"transaction_url": null,
+			"response_code": "00",
+			"authorization_code": "00510",
+			"issuer_name": "MOYASAR PAY SANDBOX",
+			"issuer_country": "SA",
+			"issuer_card_type": "credit",
+			"issuer_card_category": "PREPAID"
+		},
+		"splits": []
+	}
+}

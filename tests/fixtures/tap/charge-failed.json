@@ -1,0 +1,176 @@
+{
+	"id": "chg_TS02A4220261942Pm5i0212589",
+	"object": "charge",
+	"live_mode": false,
+	"customer_initiated": true,
+	"api_version": "V2",
+	"method": "GET",
+	"status": "FAILED",
+	"amount": 1,
+	"currency": "SAR",
+	"threeDSecure": true,
+	"card_threeDSecure": true,
+	"save_card": false,
+	"product": "GOSELL",
+	"description": "gcc-payments tap fixture fx-declined",
+	"metadata": {
+		"orderReferenceId": "gccpay-fx-declined"
+	},
+	"order": {
+		"id": "ord_P9Pb13261949cwJL2Zk12p810"
+	},
+	"transaction": {
+		"timezone": "UTC+03:00",
+		"created": "1796240562590",
+		"expiry": {
+			"period": 30,
+			"type": "MINUTE"
+		},
+		"asynchronous": false,
+		"amount": 1,
+		"currency": "SAR",
+		"date": {
+			"created": 1796240562590,
+			"completed": 1796240993844,
+			"transaction": 1796240562590
+		}
+	},
+	"reference": {
+		"track": "tck_TS06A4220261942Qy4k0212636",
+		"payment": "42022619421263684270",
+		"order": "gccpay-fx-declined",
+		"idempotent": "gccpay-fx-declined-idem",
+		"acquirer": "633619244490",
+		"gateway": "123456789"
+	},
+	"response": {
+		"code": "408",
+		"message": "Failed, Unspecified Failure"
+	},
+	"security": {
+		"threeDSecure": {
+			"id": "auth_payer_sC0iU3026194963oe2h5118141",
+			"status": "Y"
+		}
+	},
+	"acquirer": {
+		"response": {
+			"code": "AA",
+			"message": "Declined"
+		}
+	},
+	"gateway": {
+		"response": {
+			"code": "33",
+			"message": "UNSPECIFIED_FAILURE"
+		}
+	},
+	"card": {
+		"object": "card",
+		"first_six": "512345",
+		"first_eight": "51234500",
+		"scheme": "MASTERCARD",
+		"brand": "MASTERCARD",
+		"last_four": "0008",
+		"name": "TEST USER",
+		"expiry": {
+			"month": "02",
+			"year": "37"
+		}
+	},
+	"receipt": {
+		"id": "204202261942127663",
+		"email": true,
+		"sms": true
+	},
+	"customer": {
+		"first_name": "Test",
+		"last_name": "User",
+		"email": "test@example.com"
+	},
+	"merchant": {
+		"country": "SA",
+		"currency": "KWD",
+		"id": "599424"
+	},
+	"source": {
+		"object": "token",
+		"type": "CARD_NOT_PRESENT",
+		"payment_type": "DEBIT",
+		"channel": "INTERNET",
+		"id": "tok_TS72A2926194945fG2SP112346",
+		"on_file": false,
+		"payment_method": "MASTERCARD"
+	},
+	"redirect": {
+		"status": "SUCCESS",
+		"url": "https://example.com/return/tap?token=opaque-fx-declined"
+	},
+	"post": {
+		"status": "PENDING",
+		"url": "https://merchant.example/hook/fx-declined"
+	},
+	"authentication": {
+		"version": "3DS2",
+		"acsEci": "02",
+		"authentication_token": "REDACTED",
+		"transaction_id": "REDACTED",
+		"paRes_status": "Y",
+		"protocol_version": "2.2.0",
+		"transaction_status": "Y",
+		"ds_transaction_id": "REDACTED",
+		"threeds_server_transaction_id": "9a4314f7-586c-4280-bdb4-6af9fccfc337",
+		"threeDSecure": {
+			"acs_eci": "02",
+			"authentication_token": "REDACTED",
+			"transaction_id": "REDACTED",
+			"version": "3DS2",
+			"acs_trans_id": "3c1533a2-8fac-4a39-b418-7aa9be37db84",
+			"message_version": "2.2.0",
+			"trans_status": "Y",
+			"mode": "C",
+			"status": "AUTHENTICATED"
+		},
+		"mode": "C",
+		"acs_transaction_id": "REDACTED",
+		"provider": "MPGS",
+		"ds_reference_id": "MC_DS_SANDBOX",
+		"acs_reference_id": "MPGS_ACS_SANDBOX",
+		"authentication_scheme": "MASTERCARD",
+		"id": "auth_payer_sC0iU3026194963oe2h5118141",
+		"status": "AUTHENTICATED"
+	},
+	"activities": [
+		{
+			"id": "activity_TS01A5220261949x2PR0212215",
+			"object": "activity",
+			"created": 1796240562590,
+			"status": "INITIATED",
+			"currency": "SAR",
+			"amount": 1,
+			"remarks": "charge - created",
+			"txn_id": "chg_TS02A4220261942Pm5i0212589"
+		},
+		{
+			"id": "activity_TS07A5320261949Yx140212844",
+			"object": "activity",
+			"created": 1796240993844,
+			"status": "FAILED",
+			"currency": "SAR",
+			"amount": 1,
+			"remarks": "charge - failed",
+			"txn_id": "chg_TS02A4220261942Pm5i0212589"
+		}
+	],
+	"auto_reversed": false,
+	"device": {},
+	"intent": {
+		"id": "intent_TS765n42261942WAVC2SJ11Q729"
+	},
+	"protect": {
+		"id": "protect_TS065220261949Zk2x0212195",
+		"is_in_exclusion_list": true,
+		"status": "SCREENED"
+	},
+	"initiator": "CUSTOMER"
+}

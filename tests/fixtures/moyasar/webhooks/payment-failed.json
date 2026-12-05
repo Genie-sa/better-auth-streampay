@@ -1,0 +1,11 @@
+{
+	"headers": {
+		"user-agent": "Moyasar Payment Gateway",
+		"content-type": "application/json; charset=utf-8",
+		"x-event-attempt-number": "1",
+		"x-event-id": "f326d424-9eeb-4fb9-861d-01af345ae553",
+		"x-event-secret": "whsec_fixture_moyasar_0001",
+		"x-event-type": "payment_failed"
+	},
+	"rawBody": "{\"id\":\"f326d424-9eeb-4fb9-861d-01af345ae553\",\"type\":\"payment_failed\",\"created_at\":\"2026-12-02T19:41:25+00:00\",\"secret_token\":\"whsec_fixture_moyasar_0001\",\"account_name\":null,\"live\":false,\"data\":{\"id\":\"06c105b4-0aa5-4418-910b-7a0ce53a271f\",\"status\":\"failed\",\"amount\":3000,\"fee\":0,\"currency\":\"SAR\",\"refunded\":0,\"refunded_at\":null,\"captured\":0,\"captured_at\":null,\"voided_at\":null,\"description\":\"GCC fixture\",\"amount_format\":\"30.00 SAR\",\"fee_format\":\"0.00 SAR\",\"refunded_format\":\"0.00 SAR\",\"captured_format\":\"0.00 SAR\",\"invoice_id\":\"7be28b6b-4875-49ce-816e-2f2449030d6a\",\"ip\":\"203.0.113.10\",\"callback_url\":\"https://example.com/payment-return\",\"created_at\":\"2026-12-02T19:41:21.474Z\",\"updated_at\":\"2026-12-02T19:41:25.156Z\",\"metadata\":null,\"source\":{\"type\":\"creditcard\",\"company\":\"visa\",\"parent_scheme\":\"visa\",\"name\":\"Test User\",\"number\":\"4111-11XX-XXXX-1111\",\"gateway_id\":\"moyasar_cc_ovH2NLgEN7HpG9B1Umvuj2n\",\"reference_number\":null,\"refund_reference\":null,\"void_reference\":null,\"capture_reference\":null,\"token\":null,\"message\":\"3DS: Card authentication declined.\",\"transaction_url\":null,\"response_code\":null,\"authorization_code\":null,\"issuer_name\":\"CONOTOXIA SP. Z O.O\",\"issuer_country\":\"PL\",\"issuer_card_type\":\"debit\",\"issuer_card_category\":\"CLASSIC\"},\"splits\":[]}}"
+}

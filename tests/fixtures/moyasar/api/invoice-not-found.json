@@ -1,0 +1,8 @@
+{
+	"status": 404,
+	"body": {
+		"type": "record_not_found",
+		"message": "The Invoice record you were looking for was not found",
+		"errors": null
+	}
+}

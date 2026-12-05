@@ -1,0 +1,182 @@
+{
+	"id": "chg_TS01A4120261942k4M50212304",
+	"object": "charge",
+	"live_mode": false,
+	"customer_initiated": true,
+	"api_version": "V2",
+	"method": "GET",
+	"status": "CAPTURED",
+	"amount": 1.234,
+	"currency": "KWD",
+	"threeDSecure": true,
+	"card_threeDSecure": true,
+	"save_card": false,
+	"product": "GOSELL",
+	"description": "gcc-payments tap fixture fx-kwd",
+	"metadata": {
+		"orderReferenceId": "gccpay-fx-kwd"
+	},
+	"order": {
+		"id": "ord_wRSt48261944mE8M27o12f734"
+	},
+	"transaction": {
+		"authorization_id": "250659",
+		"timezone": "UTC+03:00",
+		"created": "1796240561303",
+		"expiry": {
+			"period": 30,
+			"type": "MINUTE"
+		},
+		"asynchronous": false,
+		"amount": 1.234,
+		"currency": "KWD",
+		"date": {
+			"created": 1796240561303,
+			"completed": 1796240831133,
+			"transaction": 1796240561303
+		}
+	},
+	"reference": {
+		"track": "tck_TS02A4120261942Tt440212335",
+		"payment": "41022619421233589451",
+		"order": "gccpay-fx-kwd",
+		"idempotent": "gccpay-fx-kwd-idem",
+		"acquirer": "633619250659",
+		"gateway": "123456789"
+	},
+	"response": {
+		"code": "000",
+		"message": "Captured"
+	},
+	"card_security": {
+		"code": "M",
+		"message": "MATCH"
+	},
+	"security": {
+		"threeDSecure": {
+			"id": "auth_payer_s4BtG43261946K45S29v11j820",
+			"status": "Y"
+		}
+	},
+	"acquirer": {
+		"response": {
+			"code": "00",
+			"message": "Approved"
+		}
+	},
+	"gateway": {
+		"response": {
+			"code": "0",
+			"message": "APPROVED"
+		}
+	},
+	"card": {
+		"object": "card",
+		"first_six": "512345",
+		"first_eight": "51234500",
+		"scheme": "MASTERCARD",
+		"brand": "MASTERCARD",
+		"last_four": "0008",
+		"name": "TEST USER",
+		"expiry": {
+			"month": "01",
+			"year": "39"
+		}
+	},
+	"receipt": {
+		"id": "204102261942123629",
+		"email": true,
+		"sms": true
+	},
+	"customer": {
+		"id": "cus_TS01A0720261947Rw240212196",
+		"first_name": "Test",
+		"last_name": "User",
+		"email": "test@example.com"
+	},
+	"merchant": {
+		"country": "SA",
+		"currency": "KWD",
+		"id": "599424"
+	},
+	"source": {
+		"object": "token",
+		"type": "CARD_NOT_PRESENT",
+		"payment_type": "DEBIT",
+		"channel": "INTERNET",
+		"id": "tok_TS03A432619469pCE2Kn115236",
+		"on_file": false,
+		"payment_method": "MASTERCARD"
+	},
+	"redirect": {
+		"status": "SUCCESS",
+		"url": "https://example.com/return/tap?token=opaque-fx-kwd"
+	},
+	"post": {
+		"status": "PENDING",
+		"url": "https://merchant.example/hook/fx-kwd"
+	},
+	"authentication": {
+		"version": "3DS2",
+		"acsEci": "02",
+		"authentication_token": "REDACTED",
+		"transaction_id": "REDACTED",
+		"paRes_status": "Y",
+		"protocol_version": "2.2.0",
+		"transaction_status": "Y",
+		"ds_transaction_id": "REDACTED",
+		"threeds_server_transaction_id": "a43fd76f-1053-4bbe-bd14-20a6b82f7843",
+		"threeDSecure": {
+			"acs_eci": "02",
+			"authentication_token": "REDACTED",
+			"transaction_id": "REDACTED",
+			"version": "3DS2",
+			"acs_trans_id": "80121642-9e96-40ed-8b21-b7737ac99c32",
+			"message_version": "2.2.0",
+			"trans_status": "Y",
+			"mode": "C",
+			"status": "AUTHENTICATED"
+		},
+		"mode": "C",
+		"acs_transaction_id": "REDACTED",
+		"provider": "MPGS",
+		"ds_reference_id": "MC_DS_SANDBOX",
+		"acs_reference_id": "MPGS_ACS_SANDBOX",
+		"authentication_scheme": "MASTERCARD",
+		"id": "auth_payer_s4BtG43261946K45S29v11j820",
+		"status": "AUTHENTICATED"
+	},
+	"activities": [
+		{
+			"id": "activity_TS01A0820261947n4PP0212381",
+			"object": "activity",
+			"created": 1796240561303,
+			"status": "INITIATED",
+			"currency": "KWD",
+			"amount": 1.234,
+			"remarks": "charge - created",
+			"txn_id": "chg_TS01A4120261942k4M50212304"
+		},
+		{
+			"id": "activity_TS07A1120261947Ym350212133",
+			"object": "activity",
+			"created": 1796240831133,
+			"status": "CAPTURED",
+			"currency": "KWD",
+			"amount": 1.234,
+			"remarks": "charge - captured",
+			"txn_id": "chg_TS01A4120261942k4M50212304"
+		}
+	],
+	"auto_reversed": false,
+	"device": {},
+	"intent": {
+		"id": "intent_TSmJn941261942507Z2pi11j446"
+	},
+	"protect": {
+		"id": "protect_TS050820261947Xg5p0212362",
+		"is_in_exclusion_list": true,
+		"status": "SCREENED"
+	},
+	"initiator": "CUSTOMER"
+}

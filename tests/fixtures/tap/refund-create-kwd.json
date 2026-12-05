@@ -1,0 +1,65 @@
+{
+	"id": "re_TS05A2520261952Hy9t0212061",
+	"object": "refund",
+	"api_version": "V2",
+	"live_mode": false,
+	"amount": 0.123,
+	"charge_id": "chg_TS01A4120261942k4M50212304",
+	"created": "1796241145171",
+	"date": "1796241145954",
+	"currency": "KWD",
+	"status": "REFUNDED",
+	"reference": {
+		"id": "2502261952121869397",
+		"gateway": "123456789",
+		"payment": "activity_TS02A2520261952Mu210212202",
+		"acquirer": "633619247550",
+		"merchant": "gccpay-fx-kwd-rf-a",
+		"idempotent": "gccpay-fx-kwd-rf-a-idem"
+	},
+	"receipt": {
+		"id": "402502261952126619",
+		"email": false,
+		"sms": false
+	},
+	"response": {
+		"code": "000",
+		"message": "Refunded"
+	},
+	"post": {
+		"status": "PENDING",
+		"url": "https://merchant.example/hook/kwd-refund-a"
+	},
+	"acquirer": {
+		"response": {
+			"code": "000",
+			"message": "Refunded"
+		}
+	},
+	"gateway": {
+		"response": {
+			"code": "000",
+			"message": "Refunded"
+		}
+	},
+	"method": "CREATE",
+	"transaction": {
+		"authorization_id": "247550",
+		"timezone": "UTC+03:00",
+		"asynchronous": false,
+		"amount": 0.123,
+		"currency": "KWD",
+		"date": {
+			"created": 1796241145171,
+			"completed": 1796241145954,
+			"transaction": 1796241145171
+		}
+	},
+	"wallet": {
+		"debit": false
+	},
+	"merchant": {
+		"id": "599424"
+	},
+	"reason": "requested_by_customer"
+}

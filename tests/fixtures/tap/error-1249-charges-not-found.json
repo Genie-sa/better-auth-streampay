@@ -1,0 +1,9 @@
+{
+	"errors": [
+		{
+			"code": "1249",
+			"description": "Charges not found"
+		}
+	],
+	"http_code": "404"
+}

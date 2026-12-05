@@ -1,0 +1,8 @@
+{
+	"status": 400,
+	"body": {
+		"type": "invalid_request_error",
+		"message": "Payment failed. Invoice was already paid.",
+		"errors": null
+	}
+}

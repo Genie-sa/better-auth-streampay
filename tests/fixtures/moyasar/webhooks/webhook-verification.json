@@ -1,0 +1,10 @@
+{
+	"headers": {
+		"user-agent": "Moyasar Payment Gateway",
+		"content-type": "application/json; charset=utf-8",
+		"x-event-id": "10d117e1-779c-493f-96d9-cfe0639e52c1",
+		"x-event-secret": "whsec_fixture_moyasar_0001",
+		"x-event-type": "webhook_verification"
+	},
+	"rawBody": "{\"id\":\"10d117e1-779c-493f-96d9-cfe0639e52c1\",\"type\":\"webhook_verification\",\"created_at\":\"2026-12-02T19:40:45Z\",\"secret_token\":\"whsec_fixture_moyasar_0001\",\"account_name\":null,\"data\":{\"webhook_id\":\"fce22ac1-fb01-4d7f-b7f8-77a80cfb2d67\",\"verification_code\":\"482913\"}}"
+}

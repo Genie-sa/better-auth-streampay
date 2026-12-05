@@ -1,0 +1,105 @@
+{
+	"id": "chg_TS06A4520261942Mq9e0212809",
+	"object": "charge",
+	"live_mode": false,
+	"customer_initiated": true,
+	"api_version": "V2",
+	"method": "GET",
+	"status": "CANCELLED",
+	"amount": 1,
+	"currency": "SAR",
+	"threeDSecure": true,
+	"card_threeDSecure": true,
+	"save_card": false,
+	"product": "GOSELL",
+	"description": "gcc-payments tap fixture fx-src-mada",
+	"metadata": {
+		"orderReferenceId": "gccpay-fx-src-mada"
+	},
+	"order": {},
+	"transaction": {
+		"timezone": "UTC+03:00",
+		"created": "1796240565809",
+		"expiry": {
+			"period": 30,
+			"type": "MINUTE"
+		},
+		"asynchronous": false,
+		"amount": 1,
+		"currency": "SAR",
+		"date": {
+			"created": 1796240565809,
+			"completed": 1796241215209,
+			"transaction": 1796240565809
+		}
+	},
+	"reference": {
+		"track": "tck_TS02A4520261942y2HK0212856",
+		"payment": "45022619421285680454",
+		"order": "gccpay-fx-src-mada",
+		"idempotent": "gccpay-fx-src-mada-idem"
+	},
+	"response": {
+		"code": "302",
+		"message": "Cancelled"
+	},
+	"receipt": {
+		"id": "204602261942124309",
+		"email": true,
+		"sms": true
+	},
+	"customer": {
+		"first_name": "Test",
+		"last_name": "User",
+		"email": "test@example.com"
+	},
+	"merchant": {
+		"country": "SA",
+		"currency": "KWD",
+		"id": "599424"
+	},
+	"source": {
+		"object": "source",
+		"type": "",
+		"payment_type": "",
+		"channel": "",
+		"id": "src_sa.mada",
+		"on_file": false,
+		"payment_method": ""
+	},
+	"redirect": {
+		"status": "SUCCESS",
+		"url": "https://example.com/return/tap?token=opaque-fx-src-mada"
+	},
+	"post": {
+		"status": "PENDING",
+		"url": "https://merchant.example/hook/fx-src-mada"
+	},
+	"activities": [
+		{
+			"id": "activity_TS01A4620261942r9ZH0212200",
+			"object": "activity",
+			"created": 1796240565809,
+			"status": "INITIATED",
+			"currency": "SAR",
+			"amount": 1,
+			"remarks": "charge - created",
+			"txn_id": "chg_TS06A4520261942Mq9e0212809"
+		},
+		{
+			"id": "activity_TS07A3520261953Kp2h0212209",
+			"object": "activity",
+			"created": 1796241215209,
+			"status": "CANCELLED",
+			"currency": "SAR",
+			"amount": 1,
+			"remarks": "charge - cancelled",
+			"txn_id": "chg_TS06A4520261942Mq9e0212809"
+		}
+	],
+	"auto_reversed": false,
+	"intent": {
+		"id": "intent_TSt7fW45261942hhfk2tt11I946"
+	},
+	"initiator": "CUSTOMER"
+}
