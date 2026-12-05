@@ -1,10 +1,6 @@
 import { createTapProvider, type TapOptions, type TapProvider } from "./provider";
 
-/**
- * Tap Payments provider. Checkout is a charge on Tap's hosted page (`source.id` `src_all`, or one
- * method's source); `providerOrderId` is the `chg_…` ID; capture is automatic. Refunds are
- * `POST /v2/refunds` with a per-request `post.url`. Webhooks are verified by `hashstring`.
- */
+/** Creates the Tap Payments provider: hosted-page charges, refunds and `hashstring` webhooks. */
 export function tap(options: TapOptions): TapProvider {
 	return createTapProvider(options);
 }

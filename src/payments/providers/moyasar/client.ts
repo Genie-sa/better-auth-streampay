@@ -1,5 +1,4 @@
 import type { z } from "zod";
-import { PaymentPluginError } from "../../core/errors";
 import type { ProviderFetch } from "../../core/provider";
 import {
 	DEFAULT_PROVIDER_TIMEOUT_MS,
@@ -8,7 +7,7 @@ import {
 	requestProviderJson,
 	type SleepFn,
 } from "../http";
-import { scrubMoyasarRaw, scrubMoyasarVerificationBody } from "./adapter";
+import { errors, scrubMoyasarRaw, scrubMoyasarVerificationBody } from "./adapter";
 import {
 	moyasarAmountRequestSchema,
 	moyasarAvailableEventsSchema,
@@ -42,7 +41,7 @@ import type {
 export const MOYASAR_DEFAULT_BASE_URL = "https://api.moyasar.com";
 
 export interface MoyasarClientConfig {
-	/** `sk_test_…` or `sk_live_…`. Live keys only work from IP addresses allow-listed in the dashboard. */
+	/** `sk_test_…` or `sk_live_…`. Live keys work only from IPs allow-listed in the dashboard. */
 	secretKey: string;
 	baseUrl?: string;
 	fetch?: ProviderFetch;
@@ -66,14 +65,7 @@ export interface MoyasarListPaymentsQuery {
 	metadata?: Record<string, string>;
 }
 
-/**
- * Low-level typed Moyasar API client (secret-key Basic auth). Every response is validated against
- * a schema; mutations are never retried, GETs retry on network errors and 429/5xx.
- *
- * Moyasar has no idempotency for invoices, refunds, captures or voids (`given_id` exists only on
- * `POST /v1/payments`), so callers must not blindly retry a failed mutation: re-read the object
- * first.
- */
+/** Typed Moyasar API client. Mutations are never retried (no idempotency); GETs retry. */
 export class MoyasarClient {
 	readonly baseUrl: string;
 	private readonly authorization: string;
@@ -83,7 +75,6 @@ export class MoyasarClient {
 
 	constructor(config: MoyasarClientConfig) {
 		this.baseUrl = (config.baseUrl ?? MOYASAR_DEFAULT_BASE_URL).replace(/\/+$/, "");
-		// Basic auth: the API key is the username and the password is empty.
 		this.authorization = `Basic ${Buffer.from(`${config.secretKey}:`, "utf8").toString("base64")}`;
 		this.fetchImpl = config.fetch ?? globalThis.fetch;
 		this.timeoutMs = config.timeoutMs;
@@ -100,9 +91,7 @@ export class MoyasarClient {
 		label: string;
 		body?: TBodySchema extends z.ZodTypeAny ? z.input<TBodySchema> : unknown;
 		bodySchema?: TBodySchema;
-		/** Replaces the default scrubber for an endpoint whose bodies carry other secrets. */
 		sanitizeBody?: ProviderBodySanitizer;
-		/** A shorter deadline for this request (retries included) than the client's own. */
 		timeoutMs?: number;
 	}): Promise<z.infer<TResponseSchema>> {
 		const timeoutMs =
@@ -125,14 +114,11 @@ export class MoyasarClient {
 			...(args.bodySchema === undefined ? {} : { bodySchema: args.bodySchema }),
 			schema: args.schema,
 			label: args.label,
-			// Error bodies echo invoices (return URLs, card tokens) and webhook secrets.
 			sanitizeBody: args.sanitizeBody ?? scrubMoyasarRaw,
 			...(timeoutMs === undefined ? {} : { timeoutMs }),
 			...(this.sleep === undefined ? {} : { sleep: this.sleep }),
 		});
 	}
-
-	// Invoices
 
 	/** `POST /v1/invoices`. Not idempotent: a retried create can produce a second invoice. */
 	async createInvoice(body: MoyasarCreateInvoiceRequest): Promise<MoyasarInvoice> {
@@ -146,7 +132,7 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `GET /v1/invoices/:id`, including every payment attempt in `payments[]` (newest first). */
+	/** `GET /v1/invoices/:id`, with every payment attempt in `payments[]` (newest first). */
 	async getInvoice(invoiceId: string): Promise<MoyasarInvoice> {
 		return this.request({
 			method: "GET",
@@ -184,8 +170,6 @@ export class MoyasarClient {
 		});
 	}
 
-	// Payments
-
 	async getPayment(paymentId: string): Promise<MoyasarPayment> {
 		return this.request({
 			method: "GET",
@@ -210,11 +194,7 @@ export class MoyasarClient {
 		});
 	}
 
-	/**
-	 * `POST /v1/payments/:id/refund`. Omit `amount` for a full refund. Sandbox-verified: a payment
-	 * accepts exactly one refund, partial or full; a second returns 400 "Payment is already refunded."
-	 * The minimum refund is 100 minor units.
-	 */
+	/** `POST /v1/payments/:id/refund`. One refund per payment; a second returns 400. */
 	async refundPayment(paymentId: string, body: MoyasarAmountRequest = {}): Promise<MoyasarPayment> {
 		return this.request({
 			method: "POST",
@@ -251,9 +231,7 @@ export class MoyasarClient {
 		});
 	}
 
-	// Webhooks
-
-	/** `POST /v1/webhooks`. The response never echoes `shared_secret`; it starts `verified: false`. */
+	/** `POST /v1/webhooks`. The response never echoes `shared_secret`; it starts unverified. */
 	async createWebhook(body: MoyasarCreateWebhookRequest): Promise<MoyasarWebhook> {
 		return this.request({
 			method: "POST",
@@ -276,10 +254,6 @@ export class MoyasarClient {
 		});
 	}
 
-	/**
-	 * `GET /v1/webhooks/:id`. `timeoutMs` shortens the request's deadline (its retries included) below
-	 * the client's own: a rotation's verification read is aborted when its wait runs out.
-	 */
 	async getWebhook(
 		webhookId: string,
 		options: { timeoutMs?: number } = {},
@@ -303,10 +277,7 @@ export class MoyasarClient {
 		});
 	}
 
-	/**
-	 * `POST /v1/webhooks/:id/verify`. Sandbox-verified: repeating a correct code returns the verified
-	 * webhook again (200); a wrong code returns 400 `webhook_verification_invalid`.
-	 */
+	/** `POST /v1/webhooks/:id/verify`. A correct code may be posted twice. */
 	async verifyWebhookEndpoint(webhookId: string, code: string): Promise<MoyasarWebhook> {
 		return this.request({
 			method: "POST",
@@ -315,7 +286,6 @@ export class MoyasarClient {
 			bodySchema: moyasarVerifyWebhookRequestSchema,
 			schema: moyasarWebhookSchema,
 			label: "verifyWebhook",
-			// A refused or invalid request carries `{ code }` in its error body.
 			sanitizeBody: scrubMoyasarVerificationBody,
 		});
 	}
@@ -341,14 +311,12 @@ export class MoyasarClient {
 	}
 }
 
-/** Path-segment encodes an ID and refuses empty or dot-segment IDs, which would change the route. */
+/** Refuses empty or dot-segment IDs, which would change the route. */
 function resourceId(id: string): string {
 	if (typeof id !== "string" || id.trim().length === 0 || id === "." || id === "..") {
-		throw new PaymentPluginError(
+		throw errors.rejected(
 			"INVALID_RESOURCE_ID",
-			"moyasar: resource ID must be nonempty and cannot be a dot segment",
-			undefined,
-			{ rejected: true },
+			"resource ID must be nonempty and cannot be a dot segment",
 		);
 	}
 	return encodeURIComponent(id);
@@ -359,18 +327,7 @@ function withQuery(path: string, params: URLSearchParams): string {
 	return query ? `${path}?${query}` : path;
 }
 
-/**
- * The page to read after `page` of a numbered Moyasar listing, or why the listing cannot be read to
- * its end. Pages are numbered from 1 and `next_page` names the following one. A listing counts as
- * complete only when it is read page by page:
- *
- * - the response answers as `page` (`current_page`);
- * - it names exactly `page + 1` as the next page, or none: a jump ahead leaves pages unread;
- * - a terminal page (`next_page: null`) does not contradict its own `total_pages`: one that says
- *   more pages exist leaves them unread.
- *
- * A response without `meta` (the webhook listing can omit it) is a single page.
- */
+/** The page after `page`, or why the listing cannot be read to its end. */
 export function moyasarNextPage(
 	page: number,
 	meta: MoyasarPaginationMeta | undefined,

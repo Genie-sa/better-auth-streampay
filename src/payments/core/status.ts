@@ -21,11 +21,7 @@ export const isCanonicalStatus = (s: string): s is CanonicalStatus => {
 	return false;
 };
 export const APPROVED_STATUSES: ReadonlySet<CanonicalStatus> = new Set(["approved", "authorised"]);
-/**
- * Statuses conventionally treated as final for the order lifecycle. They are not all sinks:
- * `fully_refunded` describes the captured portion, so any remaining authorisation can still be
- * captured, and `fully_refunded` and `closed` can still receive refunds.
- */
+/** Final for the order lifecycle, but not sinks: `fully_refunded` and `closed` can still take refunds. */
 export const TERMINAL_STATUSES: ReadonlySet<CanonicalStatus> = new Set([
 	"declined",
 	"expired",
@@ -34,24 +30,6 @@ export const TERMINAL_STATUSES: ReadonlySet<CanonicalStatus> = new Set([
 	"voided",
 	"closed",
 ]);
-/** True once an order can accept no further captures. */
-export function isTerminalStatus(status: string): boolean {
-	return isCanonicalStatus(status) && TERMINAL_STATUSES.has(status);
-}
-const AUTHORISED_STATES: ReadonlySet<string> = new Set([
-	"authorised",
-	"updated",
-	"partially_captured",
-	"fully_captured",
-	"partially_refunded",
-	"fully_refunded",
-	"voided",
-	"closed",
-]);
-/** True once the buyer's payment has been authorised, whatever has happened to it since. */
-export function isAuthorisedState(status: string): boolean {
-	return AUTHORISED_STATES.has(status);
-}
 export interface PartialFullDerivationContext {
 	totalAmountMinor: number | null;
 	cumulativeMinor?: number | null;
@@ -68,13 +46,12 @@ export function deriveRefundedStatus(ctx: PartialFullDerivationContext): Canonic
 	}
 	return ctx.cumulativeMinor >= ctx.totalAmountMinor ? "fully_refunded" : "partially_refunded";
 }
-export interface OrderBalances {
+interface OrderBalances {
 	amountMinor: number;
 	captured: number;
 	refunded: number;
 	canceled: number;
 }
-/** Status implied by a provider's native status once verified balances are applied. */
 export function statusFromBalances(
 	native: CanonicalStatus,
 	balances: OrderBalances,
@@ -140,8 +117,8 @@ const STATUS_TRANSITIONS: Readonly<Record<CanonicalStatus, ReadonlySet<Canonical
 	]),
 	fully_captured: new Set(["partially_refunded", "fully_refunded", "voided", "closed"]),
 	partially_refunded: new Set(["fully_refunded", "closed"]),
-	// Verified money outranks a failure status: a retried invoice or a payment completed at the
-	// expiry boundary must still read as paid.
+	// Verified money outranks a failure status: a retried invoice or a payment completed at expiry
+	// still reads as paid.
 	declined: new Set([
 		"authorised",
 		"partially_captured",

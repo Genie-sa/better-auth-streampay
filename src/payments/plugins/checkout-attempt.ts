@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { GenericEndpointContext } from "better-auth";
 import { APIError } from "better-auth/api";
+import { errorMessage } from "../core/errors";
 import type { CanonicalStatus } from "../core/status";
 import type { PaymentOrderState } from "../core/types";
 import type { PaymentEngine } from "../plugin-types";
@@ -23,34 +24,29 @@ export {
 	type SavedCheckoutResult,
 } from "./journals";
 
-export const CLAIM_MS = 5 * 60 * 1000;
+const CLAIM_MS = 5 * 60 * 1000;
 
 function conflict(message: string): never {
 	throw new APIError("CONFLICT", { code: "CHECKOUT_CONFLICT", message });
 }
 
-export function readCheckoutAttempt(row: OrderRecord, hash: string): CheckoutAttempt {
+function readCheckoutAttempt(row: OrderRecord, hash: string): CheckoutAttempt {
 	const attempt = parseCheckoutAttempt(row.checkoutAttempt);
 	if (!attempt) conflict("This order reference already belongs to another checkout");
 	if (attempt.hash !== hash) conflict("Checkout reference was already used with different input");
 	return attempt;
 }
 
-/**
- * Where a checkout request stands. An order reference has exactly one provider checkout, so every
- * request after the first answers about that checkout and never creates another.
- */
+/** An order reference has exactly one provider checkout, so every later request answers about it. */
 export type ReservedCheckout =
-	/** A new reservation owns the provider call. */
 	| { kind: "created"; row: OrderRecord; attempt: CheckoutAttempt }
-	/** The checkout is recorded and its integration hook has run: answer from a fresh read. */
+	/** Recorded and its hook has run: answer from a fresh read. */
 	| { kind: "replay"; row: OrderRecord; attempt: CheckoutAttempt }
-	/** The checkout is recorded but its integration hook is owed: this request now owns it. */
+	/** Recorded but its hook is owed: this request now owns it. */
 	| { kind: "resume"; row: OrderRecord; attempt: CheckoutAttempt }
-	/** The provider call's outcome is unknown and its owner is gone. */
 	| { kind: "uncertain"; row: OrderRecord; attempt: CheckoutAttempt };
 
-export type CheckoutReservationData = Pick<
+type CheckoutReservationData = Pick<
 	OrderRecord,
 	"userId" | "provider" | "orderReferenceId" | "amountMinor" | "currency"
 > & {
@@ -59,8 +55,7 @@ export type CheckoutReservationData = Pick<
 	returnTokenHash: string;
 };
 
-/** The identity of the checkout, fixed before the provider is called. */
-export interface CheckoutSeed {
+interface CheckoutSeed {
 	requestKey: string;
 	tokenNonce: string;
 }
@@ -74,12 +69,7 @@ function sameOwner(row: OrderRecord, data: CheckoutReservationData): boolean {
 	);
 }
 
-/**
- * Persists the checkout intent (owner, reference, expected amount and currency, validated redirect
- * destinations, input fingerprint, request key and return token) before any provider call, or
- * classifies the existing one. The order reference is unique in the database, so two requests whose
- * initial reads both miss still produce exactly one reservation.
- */
+/** Persists the intent before any provider call. The unique reference makes racing requests reserve once. */
 export async function reserveCheckoutOrder(
 	ctx: GenericEndpointContext,
 	data: CheckoutReservationData,
@@ -121,7 +111,7 @@ export async function reserveCheckoutOrder(
 		existing = inserted.row;
 		if (!existing) conflict("Checkout creation is already in progress for this reference");
 	}
-	// A foreign owner learns nothing about the order beyond the reference being taken.
+	// A foreign owner learns nothing beyond the reference being taken.
 	if (!sameOwner(existing, data))
 		conflict("This order reference already belongs to another checkout");
 	const attempt = readCheckoutAttempt(existing, hash);
@@ -135,7 +125,6 @@ export async function reserveCheckoutOrder(
 	return claimHook(ctx, existing, attempt, hash);
 }
 
-/** Takes the claim to run the checkout's integration hook, or reports that it already ran. */
 async function claimHook(
 	ctx: GenericEndpointContext,
 	existing: OrderRecord,
@@ -163,35 +152,16 @@ async function claimHook(
 	};
 }
 
-/**
- * The provider checkout an order follows, from its create response or from recovery. Its hosted
- * page is not part of it: that is a bearer link, handed to the payer and never stored.
- */
-export interface RecordedCheckout {
+/** Its hosted page is not part of it: that is a bearer link and is never stored. */
+interface RecordedCheckout {
 	result: SavedCheckoutResult;
-	/** Create-time status facts, applied through the same reducer and outbox as later reads. */
 	facts?: OrderFact[];
-	/**
-	 * The order the create response (or its same-key replay) showed (`PaymentCheckoutResult.order`,
-	 * round 15): checked against the order it binds and booked in the binding write, with its
-	 * discovery marker when it is incomplete, or a block when its money does not add up.
-	 */
 	observed?: PaymentOrderState | undefined;
-	/**
-	 * The plan taken from the row before the create request (or the recovery's search) was sent (round
-	 * 24, engine blocker 2): the binding write commits the response's evidence under it, so a capture a
-	 * webhook confirmed or a decision settled meanwhile is never restored by an older response.
-	 */
+	/** Taken before the create or search, so an older response never restores later settlements. */
 	plan: EvidencePlan;
 }
 
-/**
- * Records the provider checkout under the request's claim. The guarded write is the create-result
- * compare-and-set: the same claim and request key, and no other provider order bound meanwhile.
- * Create-time status (a decline) goes through the one guarded commit under the pre-create plan
- * (round 24), so it owes the same callbacks as a later read, and so does the order the create
- * response showed (`RecordedCheckout.observed`).
- */
+/** Compare-and-set on the same claim and request key, with no other provider order bound meanwhile. */
 export async function recordCheckoutResult(
 	ctx: GenericEndpointContext,
 	engine: PaymentEngine,
@@ -218,8 +188,6 @@ export async function recordCheckoutResult(
 				"gcc-payments: the provider answered with another checkout than the one already bound",
 			);
 		const bound: OrderRecord = { ...current, providerOrderId: result.providerOrderId };
-		// What the create response showed lands in the binding write itself (round 15): a replay of a
-		// checkout that has moved on can carry captured and refunded money a later read may lag.
 		const reduced = {
 			patch:
 				recorded.observed !== undefined
@@ -237,7 +205,7 @@ export async function recordCheckoutResult(
 			processingToken: token,
 			processingUntil: Date.now() + CLAIM_MS,
 		};
-		// The earlier deadline wins, as on every later read (`earlierExpiry`).
+		// The earlier deadline wins, as on every later read.
 		const pending = reduced.patch?.expiresAt;
 		const expiresAt = earlierExpiry(
 			pending instanceof Date ? pending : current.expiresAt,
@@ -255,7 +223,6 @@ export async function recordCheckoutResult(
 	return { row: mutatedRow(mutation), attempt };
 }
 
-/** Takes the processing claim of a checkout whose create outcome was lost, to recover it. */
 export async function claimUncertainCheckout(
 	ctx: GenericEndpointContext,
 	row: OrderRecord,
@@ -275,11 +242,7 @@ export async function claimUncertainCheckout(
 	return { row: mutatedRow(mutation), attempt: claimed };
 }
 
-/**
- * Runs the checkout's integration hook under its claim, renewed while the hook runs and fenced by
- * the claim token, so a retry of the checkout never starts a second invocation while a slow but
- * healthy one is still running.
- */
+/** The claim is renewed while the hook runs, so a retry never runs a slow hook twice. */
 export function whileHoldingCheckoutClaim<T>(
 	ctx: GenericEndpointContext,
 	row: OrderRecord,
@@ -300,12 +263,11 @@ export function whileHoldingCheckoutClaim<T>(
 		CLAIM_MS / 3,
 		(error) =>
 			ctx.context.logger.warn(
-				`gcc-payments: could not renew the checkout hook claim: ${error instanceof Error ? error.message : error}`,
+				`gcc-payments: could not renew the checkout hook claim: ${errorMessage(error)}`,
 			),
 	);
 }
 
-/** Marks the checkout's hook as delivered, ending the claim. */
 export async function finishHook(
 	ctx: GenericEndpointContext,
 	row: OrderRecord,
@@ -325,7 +287,6 @@ export async function finishHook(
 	return mutatedRow(mutation);
 }
 
-/** Ends a claim without finishing the checkout, so the next request can take it over. */
 export async function releaseCheckoutClaim(
 	ctx: GenericEndpointContext,
 	row: OrderRecord,
@@ -341,11 +302,7 @@ export async function releaseCheckoutClaim(
 	});
 }
 
-/**
- * Deletes a reservation the provider refused before creating anything, freeing the reference. Only
- * the initial create may call it: a refused replay proves nothing about the original request,
- * which may have created a checkout.
- */
+/** Only the initial create may call it: a refused replay proves nothing about the original. */
 export async function discardRejectedCheckout(
 	ctx: GenericEndpointContext,
 	row: OrderRecord,
@@ -369,7 +326,7 @@ export async function discardRejectedCheckout(
 	});
 }
 
-/** The status facts a create response carries: a checkout can be declined at create (Tap). */
+/** A checkout can be declined at create (Tap). */
 export function createTimeFacts(status: CanonicalStatus): OrderFact[] {
 	switch (status) {
 		case "declined":

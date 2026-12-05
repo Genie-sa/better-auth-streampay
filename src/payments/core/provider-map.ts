@@ -1,19 +1,12 @@
 import type { PaymentProvider } from "./provider";
 
-/**
- * The provider map declaration, kept free of Better Auth so `./payments/server-client` can use it
- * in scripts that do not install Better Auth.
- */
+/** Kept free of Better Auth so `./payments/server-client` works in scripts that do not install it. */
 export type MatchingProviderIds<Providers extends Record<string, PaymentProvider>> = {
 	[Id in keyof Providers]: Providers[Id] extends PaymentProvider<Id & string>
 		? Providers[Id]
 		: never;
 };
 
-/**
- * Checks each map key against its provider's `id`, and that each declared capability has its
- * method. Both the plugin and `createPaymentClient` run it at construction.
- */
 export function assertProviderMap(
 	providers: Record<string, PaymentProvider>,
 	label = "gcc-payments",

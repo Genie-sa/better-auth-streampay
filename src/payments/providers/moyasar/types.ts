@@ -1,12 +1,3 @@
-/**
- * Public shapes of the Moyasar objects and requests the adapter uses.
- *
- * Declared as plain interfaces, not inferred from the zod schemas, so the published declarations
- * compile against zod 3 and 4 alike. The client's method signatures tie each interface to its
- * schema at build time. The schemas strip fields they do not name, so these list every field the
- * parsed objects carry.
- */
-
 type Nullish<T> = T | null | undefined;
 
 /** Moyasar metadata is a flat string map, or `null` when none was set. */
@@ -52,7 +43,6 @@ export interface MoyasarInvoice {
 	amount: number;
 	currency: string;
 	description?: Nullish<string>;
-	/** The hosted payment page. */
 	url: string;
 	callback_url?: Nullish<string>;
 	success_url?: Nullish<string>;
@@ -61,7 +51,7 @@ export interface MoyasarInvoice {
 	created_at: string;
 	updated_at?: Nullish<string>;
 	metadata?: Nullish<MoyasarMetadata>;
-	/** Every payment attempt, newest first. Present on create, fetch and cancel; absent on list items. */
+	/** Every payment attempt, newest first; absent on list items. */
 	payments?: MoyasarPayment[] | undefined;
 }
 
@@ -97,8 +87,6 @@ export interface MoyasarWebhookList {
 	webhooks: MoyasarWebhook[];
 	meta?: MoyasarPaginationMeta | undefined;
 }
-
-// Requests --------------------------------------------------------------------------------------
 
 export interface MoyasarCreateInvoiceRequest {
 	/** Minor units, at least 100. */

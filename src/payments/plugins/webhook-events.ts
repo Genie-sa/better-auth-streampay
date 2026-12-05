@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { GenericEndpointContext } from "better-auth";
+import { errorMessage } from "../core/errors";
 import type { PaymentWebhookEvent, PaymentWebhookEventKind } from "../core/types";
 import { whileRenewing } from "./lease";
 import { insertUnique, WEBHOOK_EVENT_MODEL } from "./order-store";
@@ -26,7 +27,7 @@ export interface StoredWebhookEvent {
 	lastError?: string | null;
 }
 
-export type RecordWebhookEventResult =
+type RecordWebhookEventResult =
 	| { outcome: "inserted" | "reprocess" | "duplicate"; row: StoredWebhookEvent }
 	| { outcome: "infra-error"; error: unknown };
 
@@ -36,10 +37,7 @@ function firstOrderEvent(events: readonly PaymentWebhookEvent[]): PaymentWebhook
 	return events.find((event) => "orderId" in event && event.orderId) ?? events[0];
 }
 
-/**
- * Most significant first. One delivery can carry several events (Moyasar's `payment_refunded`
- * maps to captured + refunded), and the inbox row should be labelled by the one it is about.
- */
+/** Most significant first: one delivery can carry several events (Moyasar's `payment_refunded`). */
 const KIND_PRIORITY: readonly PaymentWebhookEventKind[] = [
 	"refunded",
 	"voided",
@@ -66,14 +64,11 @@ function storageDedupKey(provider: string, deliveryId: string): string {
 	return JSON.stringify([provider, deliveryId]);
 }
 
-/** The provider's delivery ID, as `verifyWebhook` returned it, from a stored row. */
 export function storedDeliveryId(row: Pick<StoredWebhookEvent, "dedupKey">): string {
 	try {
 		const parsed: unknown = JSON.parse(row.dedupKey);
 		if (Array.isArray(parsed) && typeof parsed[1] === "string") return parsed[1];
-	} catch {
-		// Rows are always written by storageDedupKey; fall through for anything else.
-	}
+	} catch {}
 	return row.dedupKey;
 }
 
@@ -95,25 +90,16 @@ function classify(row: StoredWebhookEvent): RecordWebhookEventResult {
 		: { outcome: "reprocess", row };
 }
 
-/**
- * Records a verified delivery once per provider delivery ID, before anything acts on it. The
- * dedupe key is unique in the database, so concurrent deliveries of the same event produce one row;
- * the losers process (or acknowledge) the winner's row and its stored payload.
- */
+/** The dedupe key is unique, so concurrent deliveries of one event produce one row. */
 export async function recordWebhookEvent(
 	ctx: GenericEndpointContext,
 	input: {
 		provider: string;
 		deliveryId: string;
-		/** The provider's own event name, when the adapter reports one. */
 		eventType?: string;
 		events: readonly PaymentWebhookEvent[];
 		payload: Record<string, unknown>;
-		/**
-		 * The adapter resolves the delivery's order from an authoritative read
-		 * (`resolveWebhookTarget`): the payload's own pointers may be unsigned, so the indexed target
-		 * stays empty until that resolution fills it.
-		 */
+		/** Pointers may be unsigned, so the indexed target stays empty until resolution fills it. */
 		resolvesTarget?: boolean;
 	},
 ): Promise<RecordWebhookEventResult> {
@@ -149,17 +135,13 @@ export async function recordWebhookEvent(
 		throw new Error("gcc-payments: webhook delivery key is held by an unreadable row");
 	} catch (createError) {
 		ctx.context.logger.error(
-			`gcc-payments: failed to record webhook delivery ${input.deliveryId}: ${createError instanceof Error ? createError.message : createError}`,
+			`gcc-payments: failed to record webhook delivery ${input.deliveryId}: ${errorMessage(createError)}`,
 		);
 		return { outcome: "infra-error", error: createError };
 	}
 }
 
-/**
- * Takes the processing lease; null when another worker holds a live one. The guarded update checks
- * the stored lease, not this worker's copy of it: a holder renews its lease under the same token, so
- * a copy read before a renewal can show a deadline that has passed while the stored one has not.
- */
+/** Checks the stored lease, not this worker's copy, which can be stale: holders renew under one token. */
 export async function claimWebhookEvent(
 	ctx: GenericEndpointContext,
 	row: StoredWebhookEvent,
@@ -191,37 +173,23 @@ export async function claimWebhookEvent(
 	});
 }
 
-/**
- * The fenced write that says a worker no longer holds a delivery's processing claim: another worker
- * took the expired lease over (or the row was finished). The holder stops: it writes nothing more for
- * the delivery and never enters merchant code (round 17, engine important 2).
- */
-export class WebhookClaimLostError extends Error {
+/** Another worker took the expired lease over. The holder stops and never enters merchant code. */
+class WebhookClaimLostError extends Error {
 	constructor() {
 		super("gcc-payments: webhook processing lease was lost");
 		this.name = "WebhookClaimLostError";
 	}
 }
 
-/** Whether `error` is a lost processing claim (`WebhookClaimLostError`). */
 export function isWebhookClaimLost(error: unknown): boolean {
 	return error instanceof WebhookClaimLostError;
 }
 
-/** Extends the delivery's processing lease, fenced by its token; throws `WebhookClaimLostError`. */
-export function renewWebhookClaim(
-	ctx: GenericEndpointContext,
-	row: StoredWebhookEvent,
-): Promise<void> {
+function renewWebhookClaim(ctx: GenericEndpointContext, row: StoredWebhookEvent): Promise<void> {
 	return updateClaimed(ctx, row, { processingUntil: new Date(Date.now() + PROCESSING_LEASE_MS) });
 }
 
-/**
- * Runs the engine's work on a delivery (target resolution, reconciliation, callback delivery) while
- * its processing lease is renewed (round 17, engine important 2), so a slow provider read does not
- * let the lease lapse under a healthy worker. A failed renewal is logged; the fenced check before
- * merchant code (`whileHoldingWebhookClaim`) catches a claim that was lost meanwhile.
- */
+/** A failed renewal is logged; the fenced check before merchant code catches a lost claim. */
 export function whileWorkingOnWebhookClaim<T>(
 	ctx: GenericEndpointContext,
 	row: StoredWebhookEvent,
@@ -233,21 +201,12 @@ export function whileWorkingOnWebhookClaim<T>(
 		PROCESSING_LEASE_MS / 3,
 		(error) =>
 			ctx.context.logger.warn(
-				`gcc-payments: could not renew the webhook processing lease: ${error instanceof Error ? error.message : error}`,
+				`gcc-payments: could not renew the webhook processing lease: ${errorMessage(error)}`,
 			),
 	);
 }
 
-/**
- * Runs merchant code (`onPayload`) under the delivery's processing lease. The lease is first renewed
- * by a write fenced by its token (round 17, engine important 2): a worker whose lease lapsed during
- * the work before the hook, and was taken over by another worker, gets `WebhookClaimLostError` and
- * never enters the hook. The lease is then renewed while the hook runs, so a retry of the same
- * delivery does not start a second invocation while a slow but healthy one keeps renewing. A renewal
- * that fails while the hook runs (storage unavailable) is logged and the hook keeps running; once its
- * lease lapses another worker may take the delivery over, so delivery stays at-least-once (the
- * delivery ID lets merchant code deduplicate).
- */
+/** A fenced renewal before the hook stops a lapsed worker; renewal during it stops a second run. */
 export async function whileHoldingWebhookClaim<T>(
 	ctx: GenericEndpointContext,
 	row: StoredWebhookEvent,
@@ -295,17 +254,13 @@ export async function markWebhookEventFailed(
 ): Promise<void> {
 	await updateClaimed(ctx, row, {
 		status: "failed",
-		lastError: (error instanceof Error ? error.message : String(error)).slice(0, 1000),
+		lastError: errorMessage(error).slice(0, 1000),
 		processingToken: null,
 		processingUntil: null,
 	});
 }
 
-/**
- * Replaces the order pointers recorded from the payload with the ones an authoritative read
- * resolved (`resolveWebhookTarget`). A payload pointer the provider does not sign (Tap's refund
- * `charge_id`) is a hint only; the row should name the order the delivery was processed against.
- */
+/** A payload pointer the provider does not sign (Tap's refund `charge_id`) is a hint only. */
 export async function saveWebhookEventTarget(
 	ctx: GenericEndpointContext,
 	row: StoredWebhookEvent,
@@ -316,7 +271,6 @@ export async function saveWebhookEventTarget(
 	row.providerOrderReferenceId = target.providerOrderReferenceId;
 }
 
-/** Saves per-delivery progress and renews the lease under a fresh token. */
 export async function saveWebhookDeliveryState(
 	ctx: GenericEndpointContext,
 	row: StoredWebhookEvent,

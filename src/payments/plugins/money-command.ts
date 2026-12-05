@@ -2,22 +2,18 @@ import { randomUUID } from "node:crypto";
 import type { GenericEndpointContext } from "better-auth";
 import { APIError } from "better-auth/api";
 import {
+	errorMessage,
 	isDefinitiveRejection,
 	observedOrderOf,
 	PAYMENT_ERROR_CODES,
 	type PaymentErrorCode,
 	PaymentProviderError,
 } from "../core/errors";
-import { ledgerKey } from "../core/ledger";
-import type { PaymentProvider } from "../core/provider";
-import type { PaymentMoneyOperation, PaymentOrderState, PaymentRefundLookup } from "../core/types";
+import type { PaymentOrderState } from "../core/types";
 import {
-	attributionRules,
 	confirmedKeysOf,
 	heldRefundIds,
 	keyCarriers,
-	matchClaim,
-	matchOperations,
 	namingConflict,
 	ownersOf,
 	type RefundClaim,
@@ -27,10 +23,8 @@ import {
 import { commandInputHash } from "./command-input";
 import {
 	isDiscrepancyBlock,
-	observationEvidence,
 	orderBlock,
 	providerDiscrepancy,
-	snapshotEvidence,
 	standingDiscrepancy,
 } from "./discrepancy";
 import {
@@ -53,48 +47,17 @@ import {
 	type Ledger,
 	type RefundEntry,
 	readLedger,
-	recordFact,
 	refundView,
 	writeLedger,
 } from "./ledger";
-import {
-	checkObservation,
-	discoveryDue,
-	type LookupObservation,
-	type ObservedPatch,
-	snapshotDescribes,
-	snapshotProblem,
-} from "./observation";
-import type { OrderRecord, ReducerProvider } from "./order";
-import { mutateOrder, type OrderWhere } from "./order-store";
-import { isDiscrepancy, keyObserved, requestProblem, validOperation } from "./validate";
+import type { ObservedPatch } from "./observation";
+import { type OrderRecord, sameIds } from "./order";
+import { mutateOrder, ORDER_MODEL, type OrderWhere } from "./order-store";
+import { isDiscrepancy } from "./validate";
 
-export {
-	commandRefundRequest,
-	type RefundClaim,
-	refundResponse,
-	refundStateOf,
-} from "./attribution";
-export type { JournalOperation, PendingCommand } from "./journals";
-export {
-	checkObservation,
-	factsPatch,
-	type LookupObservation,
-	lookupDiscovery,
-	snapshotDiscovery,
-} from "./observation";
-
-/**
- * Re-derives the order with a changed journal, in the same write: a command's claim on refund money
- * moves what a void can book, so releasing one may book the rest of a reversal and owe its callback.
- */
+// Releasing a command's claim on refund money may book the rest of a reversal and owe its callback.
 export type Rederive = (order: OrderRecord) => Record<string, unknown> | undefined;
 
-/**
- * The journal write for `journal`, with whatever re-deriving the order changes beside it. With
- * `ledger` (round 29: an operator's ownership decision), the ledger is written in the same write and
- * the order is re-derived from it.
- */
 function journalWrite(
 	order: OrderRecord,
 	journal: readonly JournalEntry[],
@@ -116,47 +79,21 @@ function journalWrite(
 export const DISPATCH_LEASE_MS = 60_000;
 const LEASE_RENEW_MS = DISPATCH_LEASE_MS / 3;
 
-export { dispatchMayBeActive, IN_FLIGHT_GRACE_MS } from "./journals";
-
 export interface MoneyCommandSpec<Checked> {
 	where: OrderWhere;
 	operation: JournalOperation;
 	reference: string;
 	/** The canonical input. It must include the target provider order: it is part of the identity. */
 	input: unknown;
-	/**
-	 * What the command acts on and the key the provider sees, persisted in the reserving write,
-	 * before dispatch, so a retry or the sweeper can recover a command whose response was lost.
-	 */
+	/** Persisted in the reserving write, before dispatch, so a retry or the sweeper can recover a lost response. */
 	target: Omit<CommandTarget, "operation" | "reference" | "reservedAt">;
-	/** Validates a new reservation against the latest order inside the reserving write. */
 	check?: (order: OrderRecord) => Checked;
-	/** Re-derives the order when a refused first dispatch releases the command's claim. */
 	rederive?: Rederive;
-	/**
-	 * Books an order the provider observed while performing a failed dispatch
-	 * (`PaymentProviderError.order`, round 14) on the row of the write that records the failure's
-	 * outcome: the release of a refused first dispatch (the row then has the command removed), or a
-	 * write of its own when the command stays pending. Returns that write's patch (re-deriving the
-	 * order like `rederive`) and the rejection to record when the observation could not be booked.
-	 */
 	observe?: (order: OrderRecord, observed: PaymentOrderState) => ObservedPatch;
-	/**
-	 * Records the block a typed provider discrepancy raised while dispatching (round 23, engine
-	 * important 10): through the one guarded commit, under the plan the command took before its provider
-	 * call, so its proven captures book in the same write. Required (round 24): there is no direct block
-	 * write.
-	 */
 	block: (error: Error) => Promise<void>;
-	/**
-	 * The 409 code a retry of this command answers while an earlier dispatch may still be in flight
-	 * (`VOID_OUTCOME_UNKNOWN`, `CANCEL_OUTCOME_UNKNOWN`): its outcome is unknown, not in conflict
-	 * with another command. Default `MONEY_COMMAND_CONFLICT`.
-	 */
 	unknownCode?: OutcomeUnknownCode;
 }
 
-/** The operation-specific 409 codes for a command whose outcome is not known yet. */
 export type OutcomeUnknownCode = Extract<
 	PaymentErrorCode,
 	"REFUND_OUTCOME_UNKNOWN" | "VOID_OUTCOME_UNKNOWN" | "CANCEL_OUTCOME_UNKNOWN"
@@ -164,37 +101,14 @@ export type OutcomeUnknownCode = Extract<
 
 export interface Settlement<Response> {
 	response: Response;
-	/**
-	 * What the command's outcome records, computed against the order with the command already
-	 * completed, so the same write settles whatever else the outcome proves. It runs on every path,
-	 * also when another worker completed the command first (P-A): a verified reply is a fact.
-	 */
+	/** Runs on every path, also when another worker completed the command first: a verified reply is a fact. */
 	record?: Rederive;
-	/**
-	 * Set when the freshly loaded order says the outcome is not this command's to take (P-D): the
-	 * facts are still recorded (without attributing them), the command stays pending with its
-	 * reservation, and the request answers 409 `MONEY_COMMAND_CONFLICT` with this reason.
-	 */
+	/** The outcome is not this command's to take: facts are recorded unattributed and the command stays pending. */
 	conflict?: string;
-	/**
-	 * Set when the outcome is evidence of money but not of attribution (P-B: a lookup that ties the
-	 * operations to the command by merchant reference alone). The facts are recorded and the reducer
-	 * decides in the same write, from the whole ledger, whether the command completes (keeping a
-	 * binding it checks on every later write); if it does not, the command stays pending with its
-	 * reservation and the request answers 409 `MONEY_COMMAND_CONFLICT` with this reason.
-	 */
+	/** Evidence of money but not of attribution: the reducer decides from the whole ledger whether it completes. */
 	derive?: string;
-	/**
-	 * The saved result of a command another worker completed first, refreshed from the ledger once
-	 * this reply is merged: the ledger's precedence decides what a retry replays.
-	 */
 	refresh?: (saved: Record<string, unknown>, order: OrderRecord) => Record<string, unknown>;
-	/**
-	 * The outcome is the provider's direct answer to this command's own request. When a read already
-	 * completed the command provisionally, by merchant reference alone (a `binding`), this answer
-	 * supersedes it in the same write: the command's result becomes this response, and the
-	 * provisional operations are no longer the command's (judgment 4 of round 8).
-	 */
+	/** The provider's direct answer to this request supersedes a provisional reference-only completion. */
 	supersede?: true;
 }
 
@@ -208,29 +122,16 @@ export interface SendOptions {
 export interface MoneyCommand<Checked> {
 	/** `pending` means an earlier dispatch's outcome is unknown: verify it before anything else. */
 	readonly state: "reserved" | "pending";
-	/** The journal entry this request observed; a dispatch claim replaces its token. */
 	readonly entry: PendingCommand;
 	readonly checked: Checked | undefined;
-	/**
-	 * Sends the provider request under the command's dispatch lease. A reserved command sends once,
-	 * and a definitively rejected first dispatch frees the reference. A pending command sends again
-	 * only when the operation is idempotent, after claiming the dispatch in a guarded write.
-	 */
+	/** A definitively rejected first dispatch frees the reference; a pending command re-sends only when idempotent. */
 	send<Result>(request: () => Promise<Result>, options?: SendOptions): Promise<Result>;
-	/**
-	 * Completes the command in the same versioned write as its order change and resolves to its saved
-	 * response, which is another worker's when that worker completed the command first.
-	 */
 	settle<Response extends object>(
 		settlement: (order: OrderRecord) => Settlement<Response>,
 	): Promise<Response>;
 }
 
-/**
- * A 409 naming the unresolved command, so an operator can resolve it by its ID. `code` is
- * `MONEY_COMMAND_CONFLICT` unless the command's own outcome is what is unknown.
- */
-export function commandConflict(
+function commandConflict(
 	message: string,
 	commandId?: string,
 	code: "MONEY_COMMAND_CONFLICT" | OutcomeUnknownCode = "MONEY_COMMAND_CONFLICT",
@@ -249,14 +150,11 @@ function conflict(message: string, commandId?: string): never {
 	throw commandConflict(message, commandId);
 }
 
-/**
- * Runs a durable money command: one reservation per reference and input, a saved result replayed
- * on retry, and no provider request while any command on the order is unresolved.
- */
+// One reservation per reference and input, a saved result replayed on retry, and no provider request while
+// any command on the order is unresolved.
 export async function runMoneyCommand<Response, Checked = undefined>(
 	ctx: GenericEndpointContext,
 	spec: MoneyCommandSpec<Checked> & {
-		/** Maps the result saved by an earlier completed request to this request's response. */
 		replay: (saved: Record<string, unknown>) => Response;
 	},
 	execute: (command: MoneyCommand<Checked>) => Promise<Response>,
@@ -264,7 +162,6 @@ export async function runMoneyCommand<Response, Checked = undefined>(
 	const reserved = await reserve(ctx, spec);
 	if (reserved.kind === "completed") return spec.replay(reserved.result);
 	let entry = reserved.entry;
-	// A reservation holds the dispatch lease from its reserving write; a claim takes it later.
 	let owned = reserved.kind === "reserved";
 	let sent = false;
 	try {
@@ -281,9 +178,7 @@ export async function runMoneyCommand<Response, Checked = undefined>(
 						throw new Error(
 							"gcc-payments: a command whose outcome is uncertain must be verified, not resent",
 						);
-					// A re-send may be the first effective dispatch: the command's own checks run again
-					// against the latest order inside the guarded claim (round 11 B1), so a refund booked
-					// since, or money a provider read reported spent, stops it.
+					// A re-send may be the first effective dispatch: the command's checks run again inside the guarded claim.
 					const check = spec.check;
 					const claim = await claimDispatch(
 						ctx,
@@ -291,16 +186,13 @@ export async function runMoneyCommand<Response, Checked = undefined>(
 						entry,
 						check ? { revalidate: (order) => void check(order) } : {},
 					);
-					// The retry's own command may still be landing: its outcome is unknown, not in
-					// conflict with another command.
 					if (claim.kind === "busy")
 						throw commandConflict(claim.reason, entry.id, spec.unknownCode);
 					if (claim.kind === "refused") {
 						if (isDiscrepancyBlock(claim.error)) throw claim.error;
-						// Nothing was sent; the earlier dispatch may still have landed, so the command stays
-						// pending for a provider read or an operator.
+						// Nothing was sent, but the earlier dispatch may still have landed: the command stays pending.
 						throw commandConflict(
-							`the latest order no longer supports sending it again (${claim.error instanceof Error ? claim.error.message : String(claim.error)}); it stays pending until a provider read or an operator resolves it`,
+							`the latest order no longer supports sending it again (${errorMessage(claim.error)}); it stays pending until a provider read or an operator resolves it`,
 							entry.id,
 							spec.unknownCode,
 						);
@@ -312,20 +204,12 @@ export async function runMoneyCommand<Response, Checked = undefined>(
 				try {
 					return await sendUnderLease(ctx, spec.where, entry, request);
 				} catch (error) {
-					// P8: the provider answered with money that does not add up (a preflight read, or the
-					// mutation's own reply). The block is persisted before anything else, so no other
-					// dispatch acts on the disputed balance; a refusal before dispatch still releases
-					// this command below, since nothing was sent.
+					// The block is persisted first, so no other dispatch acts on the disputed balance.
 					if (isDiscrepancy(error)) await spec.block(error);
-					// What the adapter read while failing (round 14) is booked in the write that records
-					// the outcome: the release below, or a write of its own while the command stays
-					// pending. Releasing or keeping the reservation never waits on it, and a block the
-					// observation raises lands in that same write (round 15).
 					const observed = spec.observe ? observedOrderOf(error) : undefined;
 					const observe = spec.observe;
 					let booked = false;
 					if (first && isDefinitiveRejection(error) && !options.recoverable?.(error)) {
-						// Releasing the claim may book the rest of a reversal: re-derive in the same write.
 						const rederive: Rederive | undefined =
 							observed && observe ? (order) => observe(order, observed).patch : spec.rederive;
 						booked = await removeCommand(ctx, spec.where, entry, rederive);
@@ -343,27 +227,18 @@ export async function runMoneyCommand<Response, Checked = undefined>(
 			},
 		});
 	} finally {
-		// Whatever happened, a dispatch this request owned has ended; the in-flight grace runs from now.
+		// A dispatch this request owned has ended; the in-flight grace runs from now.
 		if (owned) await endDispatch(ctx, spec.where, entry);
 	}
 }
 
 export type DispatchClaim =
 	| { kind: "claimed"; entry: PendingCommand }
-	/** Another worker owns or recently owned the dispatch. */
 	| { kind: "busy"; reason: string }
-	/** The latest order no longer supports a first effective send. Nothing was written. */
 	| { kind: "refused"; error: unknown };
 
-/**
- * Takes the right to send a pending command again: the entry must still carry the token this worker
- * observed, and no dispatch may be live or within its in-flight grace (P1, for idempotent voids and
- * cancels as much as for refunds: a request that may still be on the wire is never sent twice). The
- * write replaces the token and takes the lease, so of several concurrent workers exactly one sends,
- * and evidence read for an older dispatch can never resolve this one. `revalidate` runs the
- * command's checks against the latest order without the command's own lock, for a send that may be
- * the first effective one; when they fail nothing is written.
- */
+// No dispatch may be live or within its in-flight grace: a request that may still be on the wire is never
+// sent twice. The write replaces the token, so exactly one worker sends.
 export async function claimDispatch(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -388,11 +263,8 @@ export async function claimDispatch(
 			};
 			return null;
 		}
-		// P8: a re-send may be the first effective dispatch, so a standing discrepancy refuses every
-		// refund or void re-send here, in the guarded write, whatever the caller checked before. It is
-		// checked before the in-flight grace, so a blocked command answers with the block either way.
-		// A cancel moves no money and may be sent again after its grace whatever the block, but inside
-		// the grace it answers with the block too, as its first verification did (round 12, F9-2).
+		// A standing discrepancy refuses every re-send, checked before the in-flight grace. A cancel moves no money
+		// and may be re-sent after its grace whatever the block.
 		const active = dispatchMayBeActive(existing, now);
 		const blocked =
 			existing.operation === "refund" || existing.operation === "void"
@@ -439,13 +311,6 @@ export async function claimDispatch(
 	return claim;
 }
 
-/**
- * Rewrites the entry this worker owns (same key, hash and token); false when it no longer owns it.
- * `provisional`: also a command a read completed while this dispatch was running (it keeps the
- * dispatch token, `CompletedCommand.token`: a provisional result, or round 31 a result saved by
- * evidence and its reopened hold), for the lease updates that keep operator decisions waiting while
- * the request may still be on the wire.
- */
 async function updateOwned(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -482,10 +347,7 @@ async function updateOwned(
 	return updated;
 }
 
-/**
- * Runs one provider call while renewing the command's dispatch lease, fenced by its token: a lease
- * that another worker took over (after this one stalled past it) is never extended again.
- */
+// A lease another worker took over is never extended again.
 export async function sendUnderLease<Result>(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -508,12 +370,11 @@ export async function sendUnderLease<Result>(
 		LEASE_RENEW_MS,
 		(error) =>
 			ctx.context.logger.warn(
-				`gcc-payments: could not renew the dispatch lease of command ${entry.id}: ${error instanceof Error ? error.message : error}`,
+				`gcc-payments: could not renew the dispatch lease of command ${entry.id}: ${errorMessage(error)}`,
 			),
 	);
 }
 
-/** Ends this worker's dispatch: the lease now expires, and the in-flight grace starts. */
 export async function endDispatch(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -532,15 +393,12 @@ export async function endDispatch(
 		);
 	} catch (error) {
 		ctx.context.logger.error(
-			`gcc-payments: could not end the dispatch of command ${entry.id}: ${error instanceof Error ? error.message : error}`,
+			`gcc-payments: could not end the dispatch of command ${entry.id}: ${errorMessage(error)}`,
 		);
 	}
 }
 
-/**
- * Drops a pending command this worker owns, releasing what it held. Only a definitively refused
- * first dispatch does this (P2a): no earlier request exists that could still land.
- */
+// Only a definitively refused first dispatch does this: no earlier request exists that could still land.
 async function removeCommand(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -559,17 +417,12 @@ async function removeCommand(
 		);
 	} catch (error) {
 		ctx.context.logger.error(
-			`gcc-payments: could not release command ${entry.id}: ${error instanceof Error ? error.message : error}`,
+			`gcc-payments: could not release command ${entry.id}: ${errorMessage(error)}`,
 		);
 		return false;
 	}
 }
 
-/**
- * Books an observed order in a write of its own (round 14), for a failed dispatch whose command
- * stays pending; a block the observation raises lands in the same write. A failed write is logged,
- * and the order stays due for its own read.
- */
 async function applyObserved(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -580,22 +433,17 @@ async function applyObserved(
 		await mutateOrder<OrderRecord>(ctx, where, (order) => observe(order, observed).patch ?? null);
 	} catch (error) {
 		ctx.context.logger.warn(
-			`gcc-payments: could not book the order the provider observed: ${error instanceof Error ? error.message : error}`,
+			`gcc-payments: could not book the order the provider observed: ${errorMessage(error)}`,
 		);
 	}
 }
 
-/**
- * Command `key` as `patch` saves it, when that write leaves it holding (`awaiting`): a settlement's
- * own write reopened it (round 32). Undefined otherwise.
- */
 function holdAfter(patch: Record<string, unknown>, key: string): CompletedCommand | undefined {
 	if (typeof patch.moneyCommands !== "string") return undefined;
 	const saved = readCommands(patch.moneyCommands).find((candidate) => candidate.key === key);
 	return saved?.state === "completed" && saved.awaiting !== undefined ? saved : undefined;
 }
 
-/** Whether an error is the 409 `MONEY_COMMAND_CONFLICT` a settlement or claim raises. */
 export function isCommandConflict(error: unknown): error is APIError {
 	return (
 		error instanceof APIError &&
@@ -605,14 +453,27 @@ export function isCommandConflict(error: unknown): error is APIError {
 	);
 }
 
-/**
- * Completes a pending command in the same versioned write as its order change. The outcome's facts
- * are recorded on every path (P-A): when another worker completed the command first, they are
- * merged under the same version guard and the request answers with the saved result, refreshed
- * from the ledger. When the freshly loaded order gives the outcome's native IDs to another command
- * (P-D), the facts are recorded unattributed, the command keeps its reservation, and this throws a
- * 409 `MONEY_COMMAND_CONFLICT` naming it.
- */
+/** The saved result when the stored order records the command completed, found by its ID or its key and hash. */
+export async function completedResult(
+	ctx: GenericEndpointContext,
+	where: OrderWhere,
+	entry: Pick<PendingCommand, "id" | "key" | "hash">,
+	by: "id" | "key",
+): Promise<Record<string, unknown> | undefined> {
+	const row = await ctx.context.adapter.findOne<OrderRecord>({
+		model: ORDER_MODEL,
+		where: where(),
+	});
+	const saved = row
+		? readCommands(row.moneyCommands).find((candidate) =>
+				by === "id" ? candidate.id === entry.id : candidate.key === entry.key,
+			)
+		: undefined;
+	return saved?.state === "completed" && (by === "id" || saved.hash === entry.hash)
+		? saved.result
+		: undefined;
+}
+
 export async function settleCommand<Response extends object>(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -622,7 +483,6 @@ export async function settleCommand<Response extends object>(
 	let response: Response | undefined;
 	let conflictReason: string | undefined;
 	let failure: Error | undefined;
-	/** The completed entry with a refreshed result, and the target a short result keeps (round 31). */
 	const withResult = (candidate: CompletedCommand, result: Record<string, unknown>) => {
 		const { failedTarget: _stale, ...rest } = candidate;
 		const failedTarget = candidate.awaiting ? undefined : failedRefundTarget(entry, result);
@@ -637,7 +497,6 @@ export async function settleCommand<Response extends object>(
 		const existing = journal[index];
 		if (existing?.state === "completed" && existing.hash === entry.hash) {
 			const settled = settlement(order);
-			// The command's own reply replaces a provisional, reference-only result (judgment 4).
 			if (
 				settled.supersede &&
 				settled.conflict === undefined &&
@@ -645,13 +504,11 @@ export async function settleCommand<Response extends object>(
 				existing.awaiting === undefined
 			) {
 				response = settled.response;
-				// The binding is the command's target: a reply that says failed keeps it (round 30).
 				journal[index] = completedEntry(
 					{ ...existing, operation: "refund", ...existing.binding },
 					settled.response as Record<string, unknown>,
 				);
 				const patch = journalWrite(order, journal, settled.record);
-				// Round 32 (engine important 1): a write that reopened the command answers with its hold.
 				const reopened = holdAfter(patch, entry.key);
 				if (reopened) response = reopened.result as Response;
 				return patch;
@@ -661,9 +518,7 @@ export async function settleCommand<Response extends object>(
 			const merged = readCommands(after.moneyCommands);
 			const saved = merged.find((candidate) => candidate.key === entry.key);
 			const current = saved?.state === "completed" ? saved.result : existing.result;
-			// Round 31 (engine important 1): a hold's result is `settleHold`'s, from the hold and the
-			// ledger (a reopened hold says pending until its parts settle). A late reply or lookup answer
-			// never refreshes it from the IDs the result happens to name.
+			// A hold's result comes from the hold and the ledger, never refreshed from the IDs a late answer names.
 			const held =
 				existing.awaiting !== undefined ||
 				(saved?.state === "completed" && saved.awaiting !== undefined);
@@ -679,9 +534,7 @@ export async function settleCommand<Response extends object>(
 			return { updatedAt: new Date(), ...patch, moneyCommands: JSON.stringify(next) };
 		}
 		const settled = settlement(order);
-		// The journal no longer lets this worker complete the command (another worker took over the
-		// dispatch, or the reservation is gone). The reply is still the provider's answer to this
-		// command's request, so its facts are recorded before the request fails (P-A).
+		// The reply is still the provider's answer to this request, so its facts are recorded before it fails.
 		if (!existing || existing.hash !== entry.hash || existing.state !== "pending")
 			failure = new Error("gcc-payments: money command reservation changed");
 		else if (existing.token !== entry.token)
@@ -701,18 +554,12 @@ export async function settleCommand<Response extends object>(
 		response = settled.response;
 		journal[index] = completedEntry(existing, settled.response as Record<string, unknown>);
 		const patch = journalWrite(order, journal, settled.record);
-		// Round 32 (engine important 1): the same write may reopen the command it completes (a failure
-		// beside a live part under its confirmed key). The reopened hold's result is `settleHold`'s, so
-		// the answer is that result and the answer's own word is never refreshed over it.
 		const reopened = holdAfter(patch, entry.key);
 		if (reopened) {
 			response = reopened.result as Response;
 			return patch;
 		}
-		// The result shows the refund as this very write books it (round 22, engine important 8): when
-		// the same write froze the operation (the reply's success beside an attached failure), the caller
-		// sees the frozen state a callback consumer sees, never the reply's own word. The saved result is
-		// the same.
+		// When the same write froze the operation, the caller sees the frozen state, never the reply's own word.
 		if (settled.refresh && typeof patch.moneyCommands === "string") {
 			const after = { ...order, ...patch } as OrderRecord;
 			const refreshed = settled.refresh(settled.response as Record<string, unknown>, after);
@@ -741,301 +588,6 @@ export function reportsAlready(states: readonly string[]) {
 }
 export const reportsAlreadyVoided = reportsAlready(["voided", "reversed"]);
 export const reportsAlreadyCanceled = reportsAlready(["canceled", "cancelled", "expired"]);
-
-export type RefundLookupOutcome =
-	| ({ kind: "found"; operations: PaymentMoneyOperation[] } & LookupObservation)
-	| ({ kind: "absent" } & LookupObservation)
-	| ({
-			kind: "inconclusive";
-			reason: string;
-	  } & LookupObservation);
-
-/** What identifies one refund request to the provider. */
-export interface RefundIdentity {
-	providerOrderId: string;
-	requestKey: string;
-	reference?: string | undefined;
-	amountMinor: number;
-	currency: string;
-}
-
-/**
- * Asks the provider's `findRefund` for one request by its identity. A match the shared validator
- * rejects for this request (another currency, another recorded request key or merchant reference, a
- * failure of neither 0 nor the requested amount) or a live match of another amount is
- * `inconclusive`. `absent` only says a re-send would not duplicate anything; it never proves the
- * request failed. The order the search read (`PaymentRefundLookup.order`) comes back checked
- * (`checkObservation`) on every answer.
- */
-export async function findRefundByIdentity(
-	ctx: GenericEndpointContext,
-	provider: Pick<PaymentProvider, "findRefund"> & ReducerProvider,
-	identity: RefundIdentity,
-	order?: OrderRecord,
-): Promise<RefundLookupOutcome> {
-	return inconclusiveAttachment(await findRefundOnce(ctx, provider, identity, order));
-}
-
-/**
- * Round 28 (adapter blocker 1, engine guard): an inconclusive lookup completes no command, not even
- * through the order it attached. A lookup answers `inconclusive` precisely because it could not
- * single out the request's refund (a disputed booking, a scan gap, a match that does not fit), so a key
- * its attachment states is at most observed, whatever attribution the adapter gave it: the money is
- * booked under its native ID, any dispute stands, and a pending command with that key stays for a
- * later confirmed read, a found lookup or an operator.
- */
-function inconclusiveAttachment(outcome: RefundLookupOutcome): RefundLookupOutcome {
-	if (outcome.kind !== "inconclusive" || !outcome.snapshot?.operations) return outcome;
-	const operations = outcome.snapshot.operations;
-	if (
-		!operations.some(
-			(operation) =>
-				operation.kind === "refunded" &&
-				operation.requestKey !== undefined &&
-				operation.requestKeyAttribution !== "observed",
-		)
-	)
-		return outcome;
-	return {
-		...outcome,
-		snapshot: {
-			...outcome.snapshot,
-			operations: operations.map((operation) =>
-				operation.kind === "refunded" && operation.requestKey !== undefined
-					? { ...operation, requestKeyAttribution: "observed" as const }
-					: operation,
-			),
-		},
-	};
-}
-
-async function findRefundOnce(
-	ctx: GenericEndpointContext,
-	provider: Pick<PaymentProvider, "findRefund"> & ReducerProvider,
-	identity: RefundIdentity,
-	order?: OrderRecord,
-): Promise<RefundLookupOutcome> {
-	const { providerOrderId, requestKey, amountMinor, currency } = identity;
-	if (!provider.findRefund)
-		return { kind: "inconclusive", reason: "the provider cannot look refunds up by identity" };
-	let lookup: PaymentRefundLookup;
-	try {
-		lookup = await provider.findRefund(
-			providerOrderId,
-			{
-				idempotencyKey: requestKey,
-				...(identity.reference !== undefined ? { merchantRefundId: identity.reference } : {}),
-				amountMinor,
-				currency: currency as PaymentMoneyOperation["currency"],
-			},
-			{ logger: ctx.context.logger },
-		);
-	} catch (error) {
-		// A lookup that failed may still carry the order its search read (`PaymentProviderError.order`,
-		// round 15): checked and returned like a returned observation, whatever the failure was, and
-		// the failure keeps its own classification (inconclusive; a typed discrepancy blocks).
-		const attached = observeLookup(
-			ctx,
-			provider,
-			providerOrderId,
-			order,
-			currency,
-			observedOrderOf(error),
-		);
-		return {
-			...attached,
-			kind: "inconclusive",
-			reason: `refund lookup failed: ${error instanceof Error ? error.message : error}`,
-			...(isDiscrepancy(error) ? { discrepancy: error } : {}),
-		};
-	}
-	// The order the search read is checked on its own, before the match: a match that fails
-	// validation downgrades the answer, never the observation (round 14, important 6).
-	const observation = observeLookup(ctx, provider, providerOrderId, order, currency, lookup.order);
-	// An answer derived from an order that is not this order's checkout (round 20, engine blocker 9)
-	// establishes neither a match nor an absence.
-	if (observation.foreign)
-		return {
-			kind: "inconclusive",
-			reason: "the lookup answered from an order that is not this order's checkout",
-			...observation,
-		};
-	if (lookup.status === "found") {
-		const operation = lookup.operation;
-		let problem: string | undefined;
-		try {
-			validOperation({ currency }, operation);
-			problem =
-				requestProblem(operation, {
-					requestKey,
-					reference: identity.reference,
-					amountMinor,
-					currency,
-				}) ??
-				((operation.state ?? "succeeded") !== "failed" && operation.amountMinor !== amountMinor
-					? "a live match reports another amount"
-					: keyObserved(operation)
-						? "the match states the request key without confirming it"
-						: undefined);
-		} catch (error) {
-			problem = `the match is malformed (${error instanceof Error ? error.message : error})`;
-		}
-		if (problem)
-			return {
-				kind: "inconclusive",
-				reason: `the provider's match does not fit the request: ${problem}`,
-				...observation,
-			};
-		return { kind: "found", operations: [operation], ...observation };
-	}
-	if (lookup.status === "absent")
-		// An observation that does not add up makes the answer inconclusive: a block comes first.
-		return observation.discrepancy
-			? {
-					kind: "inconclusive",
-					reason: "the order the lookup read does not add up",
-					...observation,
-				}
-			: { kind: "absent", ...observation };
-	return { kind: "inconclusive", reason: lookup.reason, ...observation };
-}
-
-/**
- * An order a refund lookup observed, checked (`checkObservation`); a check that throws drops it with
- * a warning, and the caller keeps discovery due.
- */
-function observeLookup(
-	ctx: GenericEndpointContext,
-	provider: ReducerProvider,
-	providerOrderId: string,
-	order: OrderRecord | undefined,
-	currency: string,
-	observed: PaymentOrderState | undefined,
-): LookupObservation {
-	try {
-		return checkObservation(ctx, provider, { providerOrderId }, order, currency, observed);
-	} catch (error) {
-		ctx.context.logger.warn(
-			`gcc-payments: ${provider.id} refund lookup returned an order the engine cannot check (${error instanceof Error ? error.message : error}); it is ignored`,
-		);
-		return {};
-	}
-}
-
-/**
- * The order's ledger with a snapshot's refund operations recorded in it, so attribution counts every
- * candidate the order has seen as well as the ones this read shows.
- */
-function ledgerWithSnapshot(
-	provider: ReducerProvider,
-	order: OrderRecord | undefined,
-	currency: string,
-	remote: PaymentOrderState,
-): Ledger {
-	const ledger = order ? cloneLedger(readLedger(order.appliedOperations)) : { entries: {} };
-	for (const operation of remote.operations ?? []) {
-		if (operation.kind !== "refunded") continue;
-		validOperation({ currency }, operation);
-		const state = operation.state ?? "succeeded";
-		if (operation.amountMinor === 0 && state !== "failed") continue;
-		recordFact(ledger, ledgerKey(provider, operation), {
-			kind: "refund",
-			id: operation.id,
-			amountMinor: operation.amountMinor,
-			state,
-			...(operation.requestKey !== undefined ? { requestKey: operation.requestKey } : {}),
-			...(keyObserved(operation) ? { keyObserved: true as const } : {}),
-			...(operation.reference !== undefined ? { reference: operation.reference } : {}),
-		});
-	}
-	return ledger;
-}
-
-/**
- * Establishes what a refund whose outcome is unknown actually did, from identity evidence only: the
- * provider's lookup by request key and merchant reference (`findRefund`), or refund operations the
- * provider recorded under the command's identity in a snapshot of the command's own provider order,
- * matched against everything the order has seen (P5). The snapshot passes the reconciliation's own
- * checks first: one the reconciliation would reject is no evidence. Amounts alone never prove
- * anything, so anything less certain is `inconclusive`. Every answer carries the checked order the
- * lookup read (`LookupObservation`): the write that records the outcome applies it (round 13 A), and
- * a recovery that considers a re-send applies it first (`recoverRefundCommand`, round 12 B1). A
- * lookup writes nothing itself.
- */
-export async function lookupRefundCommand(
-	ctx: GenericEndpointContext,
-	provider: PaymentProvider,
-	claim: RefundClaim & { id?: string },
-	order?: OrderRecord,
-): Promise<RefundLookupOutcome> {
-	return inconclusiveAttachment(await lookupOnce(ctx, provider, claim, order));
-}
-
-async function lookupOnce(
-	ctx: GenericEndpointContext,
-	provider: PaymentProvider,
-	claim: RefundClaim & { id?: string },
-	order?: OrderRecord,
-): Promise<RefundLookupOutcome> {
-	const { providerOrderId, requestKey, amountMinor, currency } = claim;
-	if (!providerOrderId || !requestKey || amountMinor === undefined || !currency)
-		return { kind: "inconclusive", reason: "the command predates recorded request identities" };
-	if (provider.findRefund)
-		return findRefundByIdentity(
-			ctx,
-			provider,
-			{ providerOrderId, requestKey, reference: claim.reference, amountMinor, currency },
-			order,
-		);
-	let remote: PaymentOrderState;
-	/** The snapshot once it passed the reconciliation's checks: evidence whatever fails after. */
-	let checked: PaymentOrderState | undefined;
-	try {
-		remote = await provider.fetchOrder(providerOrderId, { logger: ctx.context.logger });
-		if (!snapshotDescribes(claim, remote, order))
-			return { kind: "inconclusive", reason: "the provider snapshot describes another order" };
-		const problem = snapshotProblem(provider, order, currency, remote);
-		if (problem !== undefined)
-			return {
-				kind: "inconclusive",
-				reason: `the provider snapshot is inconsistent (${problem instanceof Error ? problem.message : String(problem)})`,
-				...(isDiscrepancy(problem)
-					? {
-							discrepancy: problem,
-							evidence: order
-								? snapshotEvidence(order, remote, discoveryDue().incompleteRead)
-								: { ...observationEvidence(remote), ...discoveryDue() },
-						}
-					: {}),
-			};
-		checked = remote;
-		const ledger = ledgerWithSnapshot(provider, order, currency, remote);
-		const self = claim.id ?? "";
-		const owners = ownersOf(order ? readCommands(order.moneyCommands) : [], ledger);
-		const match = matchClaim(claim, ledger, owners, self, false, attributionRules(provider));
-		// The match and the snapshot it came from: the recovery write applies both (round 13 A).
-		if (match)
-			return { kind: "found", operations: matchOperations(match, currency), snapshot: remote };
-	} catch (error) {
-		// The fallback read failed, but what it attached (round 15) is still an observation: checked
-		// and returned, while the failure keeps its classification. A snapshot that was read and then
-		// failed attribution is returned as read.
-		const attached: LookupObservation = checked
-			? { snapshot: checked }
-			: observeLookup(ctx, provider, providerOrderId, order, currency, observedOrderOf(error));
-		return {
-			...attached,
-			kind: "inconclusive",
-			reason: `order read failed: ${error instanceof Error ? error.message : error}`,
-			...(isDiscrepancy(error) ? { discrepancy: error } : {}),
-		};
-	}
-	return {
-		kind: "inconclusive",
-		reason: "no provider record identifies this refund yet",
-		snapshot: remote,
-	};
-}
 
 type Reserved<Checked> =
 	| { kind: "reserved" | "pending"; entry: PendingCommand; checked?: Checked }
@@ -1093,47 +645,19 @@ async function reserve<Checked>(
 	return reserved;
 }
 
-/** What an operator verified on the provider dashboard about a command's dispatch. */
 export type OperatorOutcome = "applied" | "not_applied";
 
-/**
- * `released` and `completed` changed the journal; `updated` means an outstanding operator hold now
- * waits for the native refund ID given; `unchanged` means the journal already said this.
- */
+/** `released` or `completed` changed the journal, `updated` a hold now waits for the given refund ID. */
 export type OperatorResolution = "released" | "completed" | "updated" | "unchanged";
 
 export interface OperatorDecision {
-	/** The command's reservation ID (`commands[].id` on the admin order). */
 	commandId: string;
 	outcome: OperatorOutcome;
-	/**
-	 * The native refunds the operator found, for a refund the provider recorded without its identity:
-	 * one ID, or the parts of a refund the provider split. Empty or absent: none named.
-	 */
 	refundIds?: readonly string[] | undefined;
-	/**
-	 * With `not_applied` (round 28, engine blocker 2): live refunds that carry the command's request key
-	 * only as observed, which the operator verified are not the command's (a dashboard refund a copy
-	 * labelled with the key). Each must be such an observed-only carrier on the row the release writes;
-	 * a confirmed carrier is never disowned. The refunds stay booked under their native IDs; the released
-	 * record keeps the IDs for audit.
-	 */
 	disownRefundIds?: readonly string[] | undefined;
-	/** The result an applied command completes with, replayed to retries of the command. */
 	appliedResult: (entry: PendingCommand) => Record<string, unknown>;
-	/**
-	 * Re-derives the order with the resolved journal in the same write: a release frees the claim a
-	 * void may now book, and a hold whose operation the ledger already records clears at once.
-	 */
 	rederive: Rederive;
-	/** The authenticated admin user, for an ownership decision's audit (round 29). */
 	actor?: string | undefined;
-	/**
-	 * Round 31 (engine important 4): with `not_applied`, the refund IDs the command's hold names that
-	 * the order has not recorded and whose own provider read, made for this decision, showed no money
-	 * (the adapter answered that it does not exist, `refundNotFound`; it was refused as another order's
-	 * refund; or the provider reported nothing under it).
-	 */
 	unshownRefundIds?: readonly string[] | undefined;
 }
 
@@ -1141,29 +665,16 @@ export interface OperatorResolutionResult {
 	command: OperatorResolution;
 	operation: JournalOperation;
 	reference: string;
-	/** The observed-only refunds a release disowned (round 28), as the released record keeps them. */
 	disownedRefundIds?: string[];
-	/**
-	 * Round 29 (engine blockers 3 and 4): the competing confirmed request keys this decision overruled
-	 * on the refunds it named, recorded as an ownership decision (`order.refundOwnership`). Absent when
-	 * the named refunds carried no other request's confirmed key.
-	 */
 	overruledKeys?: string[];
 }
 
-/** A refund entry of `ledger` under native ID `refundId`. */
 function refundEntryOf(ledger: Ledger, refundId: string): RefundEntry | undefined {
 	return Object.values(ledger.entries).find(
 		(entry): entry is RefundEntry => entry.kind === "refunded" && entry.id === refundId,
 	);
 }
 
-/**
- * The request key a command was sent with (round 29): its own, its hold's or its provisional
- * binding's, or (round 31, engine important 2) the target of a result saved as failed or short
- * (`failedTarget`), so an ownership decision for that command carries its key and can reopen and
- * settle it; for another verified result, the evidence attribution its refunds were recorded with.
- */
 function commandRequestKey(entry: JournalEntry, ledger: Ledger, refundIds: readonly string[]) {
 	if (entry.state === "pending") return entry.requestKey;
 	if (entry.state !== "completed") return undefined;
@@ -1177,14 +688,6 @@ function commandRequestKey(entry: JournalEntry, ledger: Ledger, refundIds: reado
 	return undefined;
 }
 
-/**
- * Records an operator's ownership decision on native refunds (round 29, engine blockers 3 and 4):
- * each recorded refund's entry takes the owner (`RefundEntry.owner`: the command and its request key,
- * or none), and the ledger keeps an audit record with the confirmed keys the decision overruled.
- * With `contestedOnly`, the decision is recorded only when a named refund carries another request's
- * confirmed key (an ordinary naming needs no decision). Answers the overruled keys, or undefined
- * when nothing was recorded.
- */
 function decideOwnership(
 	ledger: Ledger,
 	refundIds: readonly string[],
@@ -1238,7 +741,6 @@ function notFound(): never {
 	});
 }
 
-/** The operation and reference a journal entry stands for. */
 function commandIdentity(entry: JournalEntry): { operation: JournalOperation; reference: string } {
 	if (entry.state === "released" || entry.state === "pending") {
 		if (entry.operation && entry.reference !== undefined)
@@ -1248,11 +750,6 @@ function commandIdentity(entry: JournalEntry): { operation: JournalOperation; re
 	return { operation, reference };
 }
 
-/**
- * Checks a native refund ID an operator names for a command against what the order verified: a
- * native ID belongs to at most one command or hold, and a live record under it for another request
- * or another amount contradicts the operator. Both are `MONEY_COMMAND_CONFLICT`.
- */
 function assertNameable(
 	journal: readonly JournalEntry[],
 	order: OrderRecord,
@@ -1267,25 +764,12 @@ function assertNameable(
 	if (problem) conflict(`${named} cannot be this command's refund: ${problem}`, self.id);
 }
 
-/** The hold fields for the native refunds an operator named: one `refundId`, or `refundIds`. */
 function namedRefunds(refundIds: readonly string[]): Pick<OperatorHold, "refundId" | "refundIds"> {
 	if (refundIds.length === 1 && refundIds[0] !== undefined) return { refundId: refundIds[0] };
 	return refundIds.length > 1 ? { refundIds: [...refundIds] } : {};
 }
 
-function sameIds(a: readonly string[], b: readonly string[]): boolean {
-	const left = new Set(a);
-	return left.size === new Set(b).size && b.every((id) => left.has(id));
-}
-
-/**
- * Refuses an operator's `not_applied` that a live refund under the command's key contradicts
- * (`keyCarriers`), checked against the row the same write commits. A carrier whose key every read only
- * observed (round 28, engine blocker 2) is released only when the operator disowns that very refund
- * (`disowned`), after verifying it is not this command's; a confirmed carrier is never released, even
- * beside reports of other keys (round 28, engine blocker 1). Every disowned ID must be such an
- * observed-only carrier, so the audit names exactly the associations the operator overrode.
- */
+// A confirmed key carrier is never released; an observed-only one only when the operator disowns it.
 function assertNoKeyCarrier(
 	order: OrderRecord,
 	claim: RefundClaim,
@@ -1314,10 +798,6 @@ function assertNoKeyCarrier(
 		);
 }
 
-/**
- * The released record of a command an operator released, with the refunds they disowned and (round
- * 32, engine nit 1) the unrecorded refunds its hold named that their own reads showed without money.
- */
 function releasedRecord(
 	entry: JournalEntry,
 	commandId: string,
@@ -1347,7 +827,6 @@ function releasedRecord(
 	};
 }
 
-/** The target an applied command keeps waiting for, with the native refunds the operator named. */
 function operatorHold(entry: PendingCommand, refundIds: readonly string[]): OperatorHold {
 	const {
 		key: _key,
@@ -1361,17 +840,7 @@ function operatorHold(entry: PendingCommand, refundIds: readonly string[]): Oper
 	return { ...target, ...namedRefunds(refundIds) };
 }
 
-/**
- * Resolves a stuck money command on an operator's word, after they verified its outcome on the
- * provider dashboard, by its reservation ID: a newer command that reuses the reference is never
- * touched. `not_applied` replaces a pending command with a released record, freeing its reference
- * and what it held. `applied` completes it with `appliedResult`, keeping its reference consumed and,
- * until a provider read records the operation, its target in an operator hold: a refund's amount
- * stays reserved and the order stays scheduled. The same write re-derives the order, so a hold
- * whose operation the ledger already records clears at once, with its verified native ID in the
- * result. Never while a dispatch may still be running or in flight. Repeating a resolution answers
- * from the recorded one.
- */
+// By reservation ID: a newer command that reuses the reference is never touched.
 export async function resolveByOperator(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -1388,11 +857,7 @@ export async function resolveByOperator(
 		const answer = (command: OperatorResolution) => {
 			resolved = { command, ...identity, ...(overruled ? { overruledKeys: overruled } : {}) };
 		};
-		/**
-		 * Round 29 (engine blockers 3 and 4): naming refunds that carry another request's confirmed key
-		 * is an ownership decision. It is recorded on the ledger in the same write, so every other
-		 * claim stops counting those refunds as carriers and no automatic path assigns them elsewhere.
-		 */
+		// Naming refunds another request's confirmed key carries is an ownership decision, recorded in this write.
 		const ledger = cloneLedger(readLedger(order.appliedOperations));
 		const own = (refundIds: readonly string[], requestKey: string | undefined) => {
 			overruled = decideOwnership(
@@ -1422,22 +887,12 @@ export async function resolveByOperator(
 			return null;
 		}
 		if (entry.state === "completed") {
-			// A result a merchant reference alone tied to the command (P-B) is provisional: the
-			// operator's verified word can confirm it, correct it or deny it (judgment 5 of round 8).
 			const provisional = entry.awaiting === undefined ? entry.binding : undefined;
-			// A hold that is not the operator's verified word of money, released like a pending command
-			// once no live refund carries the command's key (`releasableHold`): one the engine reopened
-			// that names no refund (round 30), or one whose every named refund moved no money, recorded
-			// as failed (round 30, engine blocker 1) or, round 31 (engine important 4), unrecorded and
-			// shown without money by its own read just now (`unshownRefundIds`).
 			const releasable =
 				entry.awaiting && releasableHold(entry.awaiting, ledger, new Set(decision.unshownRefundIds))
 					? entry.awaiting
 					: undefined;
-			// Its own request may still be on the wire: a dashboard check cannot see what has not
-			// landed yet, so no decision is taken while its dispatch may be active (round 10 I6). Round
-			// 31 (engine important 1): the same for any result a read saved during the dispatch (one
-			// saved as failed, its reopened hold), which keeps the dispatch fields for this.
+			// A dashboard check cannot see what has not landed yet: no decision while the dispatch may be active.
 			if (dispatchMayBeActive(entry))
 				conflict("A dispatch of this command may still be in flight; retry shortly", entry.id);
 			if (decision.outcome === "not_applied") {
@@ -1449,9 +904,6 @@ export async function resolveByOperator(
 							: "This command already has a verified result; it cannot be released",
 						entry.id,
 					);
-				// The request never landed: consistent with the evidence only while no live refund the
-				// order recorded carries the command's request key, unless the operator disowned an
-				// observed-only one (round 28).
 				assertNoKeyCarrier(order, target, entry.id, disowned);
 				const unshown = new Set(decision.unshownRefundIds);
 				journal[index] = releasedRecord(
@@ -1481,10 +933,6 @@ export async function resolveByOperator(
 					...namedRefunds(named),
 					...(!confirms && rejected.length > 0 ? { rejectedRefundIds: rejected } : {}),
 				};
-				// Confirming every operation of the provisional match makes it the operator's word: it
-				// becomes a hold on those IDs, which the same write binds. Naming other IDs corrects it:
-				// the verified refunds are checked for ownership, identity and amount, and the hold
-				// keeps the command's amount reserved until the ledger records them for it.
 				if (!confirms) assertNameable(journal, order, entry, hold, named);
 				const decided = own(named, provisional.requestKey);
 				journal[index] = {
@@ -1511,10 +959,6 @@ export async function resolveByOperator(
 				const recorded = resultRefundIds(entry.result);
 				const failed = entry.failedTarget;
 				if (!named.every((id) => recorded.includes(id)) && failed) {
-					// Round 30 (engine important 2): a failure the engine saved from a key report is
-					// corrected by the operator's named refunds (a split whose failed part was read first):
-					// the command becomes a hold on them, which reserves its amount again and settles once
-					// the ledger records them for it. The named refunds are checked like any correction.
 					const hold: OperatorHold = { operation: "refund", ...failed, ...namedRefunds(named) };
 					assertNameable(journal, order, entry, hold, named);
 					const decided = own(named, failed.requestKey);
@@ -1539,9 +983,6 @@ export async function resolveByOperator(
 						"This command's refund is already recorded; a refund ID cannot change it",
 						entry.id,
 					);
-				// Round 29 (engine blocker 4): naming its own recorded refund again, while a report
-				// confirmed another request's key on it, is the operator's ownership decision: the refund is
-				// this command's, and the other claim stops counting it.
 				if (!own(named, commandRequestKey(entry, ledger, named))) return null;
 				answer("updated");
 				return write(true);
@@ -1551,8 +992,7 @@ export async function resolveByOperator(
 				answer("updated");
 				return write(true);
 			}
-			// An outstanding hold can learn, or correct, the provider's refund IDs. Nothing moves here:
-			// the hold clears only when the ledger records those refunds for this command.
+			// Nothing moves here: the hold clears only when the ledger records those refunds for this command.
 			assertNameable(journal, order, entry, entry.awaiting, named);
 			const decided = own(named, entry.awaiting.requestKey);
 			const {
@@ -1578,9 +1018,6 @@ export async function resolveByOperator(
 		if (dispatchMayBeActive(entry))
 			conflict("A dispatch of this command may still be in flight; retry shortly", entry.id);
 		if (decision.outcome === "not_applied") {
-			// The same check as for a provisional result: a live refund under the command's key (even
-			// one too small to settle the command) contradicts the denial (round 9 important 6), unless
-			// the operator disowned an observed-only one (round 28, engine blocker 2).
 			if (identity.operation === "refund") assertNoKeyCarrier(order, entry, entry.id, disowned);
 			journal[index] = releasedRecord(
 				entry,
@@ -1624,11 +1061,8 @@ export async function resolveByOperator(
 	return done;
 }
 
-/** What an operator decided about who owns native refunds (`resolveRefundOwner`, round 29). */
 export interface RefundOwnerDecision {
-	/** The recorded native refunds the decision is about. */
 	refundIds: readonly string[];
-	/** The refund command that owns them (`commands[].id`), or null: they belong to no command. */
 	commandId: string | null;
 	actor: string;
 	reason?: string | undefined;
@@ -1636,21 +1070,10 @@ export interface RefundOwnerDecision {
 }
 
 export interface RefundOwnerResult {
-	/** False when the ledger already recorded the same decision. */
 	decided: boolean;
 	overruledKeys: string[];
 }
 
-/**
- * Records an operator's ownership decision on recorded native refunds (round 29, engine blockers 3
- * and 4, residual q3): they belong to one refund command, or to no command. The decision outranks
- * every key report and automatic attribution, on every claim (`attribution.ts`): the winner may take
- * them (the same write re-derives the order, so a pending winner whose amount they carry completes),
- * and every other claim stops counting them as carriers, so a losing command can be released once its
- * other live carriers are checked (`resolve-command` `not_applied`). Refused (409) when a refund is
- * not recorded, when the command is not a live refund command, or when another command's verified
- * result or hold names a refund. Audited in `order.refundOwnership`.
- */
 export async function resolveRefundOwner(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -1680,11 +1103,7 @@ export async function resolveRefundOwner(
 				});
 			if (winner.state === "released")
 				conflict("This command was released; it cannot own a refund", winner.id);
-			// Round 30 (engine important 3): a pending winner completes in this write when the refunds
-			// carry its amount, and a provisional one is corrected by it. Its own request may still be on
-			// the wire, so no decision is taken while its dispatch may be active (as `resolve-command`).
-			// Round 31 (engine important 1): the same for a result a read saved during the dispatch (it
-			// keeps the dispatch fields), which a decision can reopen and settle.
+			// Its own request may still be on the wire: no decision while its dispatch may be active.
 			if (dispatchMayBeActive(winner))
 				conflict("A dispatch of this command may still be in flight; retry shortly", winner.id);
 			requestKey = commandRequestKey(winner, ledger, ids);

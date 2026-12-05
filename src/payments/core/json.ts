@@ -1,7 +1,8 @@
 import { z } from "zod";
-export const jsonObjectSchema = z.record(z.string(), z.unknown());
-export type JsonObject = z.infer<typeof jsonObjectSchema>;
-export type JsonObjectParseResult =
+
+const jsonObjectSchema = z.record(z.string(), z.unknown());
+type JsonObject = z.infer<typeof jsonObjectSchema>;
+type JsonObjectParseResult =
 	| {
 			ok: true;
 			data: JsonObject;

@@ -1,6 +1,6 @@
 import { APIError } from "better-auth/api";
 import { z } from "zod";
-import { PAYMENT_ERROR_CODES } from "../core/errors";
+import { PAYMENT_ERROR_CODES, type PaymentErrorCode } from "../core/errors";
 import {
 	DECIMAL_PATTERN,
 	moneyParseMessage,
@@ -13,14 +13,12 @@ import { PAYMENT_METHODS } from "../core/types";
 import { type AbsoluteUrl, isAbsoluteUrl } from "../core/url";
 import type { PaymentOptions } from "../plugin-types";
 
-/** `T` with every `undefined`-accepting key made optional, as `exactOptionalPropertyTypes` expects. */
-export type Defined<T> = {
+type Defined<T> = {
 	[K in keyof T as undefined extends T[K] ? never : K]: T[K];
 } & {
 	[K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined>;
 };
 
-/** Drops `undefined` fields so parsed input can flow into contract types with optional keys. */
 export function compact<T extends object>(value: T): Defined<T> {
 	return Object.fromEntries(
 		Object.entries(value).filter(([, item]) => item !== undefined),
@@ -39,13 +37,12 @@ export const moneySchema = z
 		currency: z.enum(PAYMENT_CURRENCIES),
 	})
 	.superRefine((money, ctx) => {
-		// The format refinement above already failed: one issue is enough, and a second would only
-		// repeat it.
+		// The format refinement already failed: one issue is enough.
 		if (!DECIMAL_PATTERN.test(money.amount)) return;
 		try {
 			parseAmount(money);
 		} catch (error) {
-			// Fixed wording by parse code, never the refused value (live sandbox round 10, F10-2).
+			// Fixed wording by parse code, never the refused value.
 			ctx.addIssue({
 				code: "custom",
 				path: ["amount"],
@@ -57,10 +54,7 @@ export const moneySchema = z
 		}
 	});
 
-/**
- * A merchant identifier (an order reference, a refund reference). Surrounding whitespace is refused
- * rather than trimmed: a provider that trims would map two distinct local values to one.
- */
+/** Surrounding whitespace is refused: a provider that trims would map two local values to one. */
 export function merchantIdentifier(maxLength: number) {
 	return z
 		.string()
@@ -104,16 +98,14 @@ function boundedJson<S extends z.ZodTypeAny>(schema: S, field: string): S {
 	}) as unknown as S;
 }
 
-/** Flat string metadata within the limits both providers accept (Tap: key < 250, value < 1000). */
+/** Within the limits both providers accept (Tap: key < 250, value < 1000). */
 export const metadataSchema = boundedJson(
 	z.record(z.string().min(1).max(249), z.string().max(999)),
 	"metadata",
 );
 
-/** Opaque merchant input the browser may send for `resolveCheckout` to interpret (a cart ID, a plan). */
 export const checkoutDataSchema = boundedJson(z.record(z.string(), z.unknown()), "additionalData");
 
-/** Query strings carry numbers as text; the server API may pass numbers. */
 export interface PaginationQueryInput {
 	limit?: number | string | undefined;
 	offset?: number | string | undefined;
@@ -124,10 +116,7 @@ export interface PaginationQuery {
 	offset?: number | undefined;
 }
 
-/**
- * Each coerced number is typed as a plain number schema, which Zod 3 and Zod 4 both accept. The
- * endpoints' `PublicSchema` annotations declare the `number | string` input.
- */
+/** Typed as a plain number schema, which Zod 3 and Zod 4 both accept. */
 export const paginationQuery = {
 	limit: (z.coerce.number() as unknown as z.ZodNumber).int().min(1).max(100).optional(),
 	offset: (z.coerce.number() as unknown as z.ZodNumber)
@@ -137,7 +126,6 @@ export const paginationQuery = {
 		.optional(),
 };
 
-/** `?refresh=true` re-reads the provider before answering; the server API may pass a boolean. */
 export interface RefreshQueryInput {
 	refresh?: "true" | "false" | boolean | undefined;
 }
@@ -158,6 +146,13 @@ export const refreshQuerySchema: PublicSchema<
 	})
 	.optional();
 
+export function badRequest(code: PaymentErrorCode, message?: string): APIError {
+	return new APIError("BAD_REQUEST", {
+		code,
+		message: message ?? PAYMENT_ERROR_CODES[code].message,
+	});
+}
+
 export function invalidUrl(label: string): APIError {
 	return new APIError("BAD_REQUEST", {
 		message: `${PAYMENT_ERROR_CODES.INVALID_URL.message}: ${label}`,
@@ -165,7 +160,6 @@ export function invalidUrl(label: string): APIError {
 	});
 }
 
-/** Where providers send notifications: `notificationUrlBuilder`, or the plugin's webhook route. */
 export function defaultNotificationUrl(
 	options: Pick<PaymentOptions, "notificationUrlBuilder">,
 	providerId: string,

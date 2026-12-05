@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { GenericEndpointContext } from "better-auth";
+import { errorMessage } from "../core/errors";
 import { isPaymentCurrency } from "../core/money";
 import type { CanonicalStatus } from "../core/status";
 import type { PaymentWebhookEvent } from "../core/types";
@@ -33,20 +34,9 @@ export interface PaymentCallbackOrder {
 	/** The provider order (Moyasar invoice, Tap charge) the fact happened on. */
 	orderId: string;
 	orderReferenceId: string;
-	/**
-	 * The order's booked money once the write that owed this callback committed: captured, refunded
-	 * and voided, in minor units. Authoritative: reconcile against these, not against sums of
-	 * `event.amountMinor`. Callbacks run in order, so the last one delivered carries the latest
-	 * totals the engine announced.
-	 */
+	/** Booked money after this callback's write. Authoritative, unlike `event.amountMinor`. */
 	totals: CallbackTotals;
-	/**
-	 * Set on an `onCaptured` that corrects an earlier announcement (round 21): an operator decided a
-	 * disputed capture below what the order had booked (`resolve-capture`), or amended a decision
-	 * downward (`amend-capture`, round 25). `event.amountMinor` is then negative (the change), and
-	 * `totals` carry the corrected amounts. Adjust your books to `totals`; nothing was refunded or
-	 * voided. An upward amendment is an ordinary movement: no `correction`, a positive change.
-	 */
+	/** Set on an `onCaptured` that lowers an earlier announcement after an operator decision. */
 	correction?: true;
 }
 
@@ -62,26 +52,10 @@ export interface StatusChangeContext extends PaymentCallbackOrder {
 
 type Handler<Context> = (ctx: Context) => Promise<void> | void;
 
-/**
- * Merchant callbacks. Each is owed once per verified change, whichever path learned it first
- * (webhook, return redirect, order refresh, admin command or sweeper), and delivered at least once:
- * again if an earlier delivery threw, or if the process died after the handler ran. Dedupe on
- * `callbackId`, which never collides across operations or deliveries. Every callback carries the
- * order's booked `totals`, which are authoritative; `event.amountMinor` is the informational delta:
- * a later callback for the same capture or refund reports only what was added since the last one,
- * and a `voided` callback reports the change in the order's booked void total.
- */
+/** Merchant callbacks, owed once per verified change and delivered at least once. Dedupe on `callbackId`. */
 export interface PaymentCallbacks {
 	onAuthorized?: Handler<PaymentEventContext<"authorized">>;
-	/**
-	 * The order's booked capture changed. Usually new money: `event.amountMinor` is what was added.
-	 * With `correction: true`, an operator decided a disputed capture below what the order had
-	 * announced (`resolve-capture`) or amended a decision downward (`amend-capture`):
-	 * `event.amountMinor` is negative and `totals` carry the corrected capture. An upward amendment
-	 * arrives as an ordinary movement, without `correction`. Apply `totals` to your books either way, but don't treat a correction as a payment:
-	 * guard fulfillment, entitlements and receipts with `if (!correction)`. Nothing was refunded or
-	 * voided. Each `callbackId` names one change, so deduplicating on it never drops one.
-	 */
+	/** The booked capture changed. Guard fulfillment with `if (!correction)`. */
 	onCaptured?: Handler<PaymentEventContext<"captured">>;
 	/** A refund settled. Pending refunds fire `onRefundPending` first. */
 	onRefunded?: Handler<PaymentEventContext<"refunded">>;
@@ -89,15 +63,7 @@ export interface PaymentCallbacks {
 	onRefundPending?: Handler<PaymentEventContext<"refunded">>;
 	/** A pending or unknown refund failed; its reserved money is refundable again. */
 	onRefundFailed?: Handler<PaymentEventContext<"refunded">>;
-	/**
-	 * The order's booked void total changed. A void that overlaps an open refund or an operator's
-	 * reservation books only what the payment still holds; once that refund fails or the reservation
-	 * is released it books more, and `onVoided` fires again. `event.amountMinor` is the signed change
-	 * since the previous `onVoided` (negative when a later report reduced what the reversals book: an
-	 * explicit amount below what a status-only report booked, or a refund recorded after a reversal it
-	 * overlaps); `event.voidId` names the reversal that books most of the total. Use
-	 * `totals.voidedAmountMinor` as the truth. Each delivery has a distinct `callbackId`.
-	 */
+	/** The booked void total changed. `event.amountMinor` is the signed change; trust `totals`. */
 	onVoided?: Handler<PaymentEventContext<"voided">>;
 	onCanceled?: Handler<PaymentEventContext<"canceled">>;
 	onExpired?: Handler<PaymentEventContext<"expired">>;
@@ -118,7 +84,6 @@ const HANDLERS = {
 	statusChange: "onStatusChange",
 } as const satisfies Record<CallbackType, keyof PaymentCallbacks>;
 
-/** Only configured callbacks are owed, so an order with no listener carries no outbox. */
 export function owesCallback(callbacks: PaymentCallbacks | undefined, type: CallbackType): boolean {
 	return typeof callbacks?.[HANDLERS[type]] === "function";
 }
@@ -201,7 +166,6 @@ async function invoke(
 	}
 	const event = eventOf(order, callback);
 	if (!event) return;
-	// The switch narrows each handler to the event kind it was declared for.
 	switch (event.kind) {
 		case "authorized":
 			await callbacks.onAuthorized?.({ ...common, event });
@@ -236,22 +200,12 @@ async function invoke(
 	}
 }
 
-/**
- * `idle`: nothing was owed. `delivered`: the queue drained. `busy`: another worker holds the lease
- * (the queue is due again when that lease expires, so it is picked up if that worker dies). `deferred`: the
- * queue is backing off after a failure and is not due yet. `failed`: a handler threw; the callback
- * stays owed and is rescheduled with backoff.
- */
 export type DeliveryOutcome = "idle" | "delivered" | "busy" | "deferred" | "failed";
 
-/** A running handler renews the lease this often, so a slow but healthy one is never run twice. */
+/** Renewed this often, so a slow but healthy handler is never run twice. */
 const LEASE_RENEW_MS = CALLBACK_LEASE_MS / 3;
 
-/**
- * The outbox under a fresh lease. Its due time moves to the lease's expiry, so the drain query
- * skips a queue another worker is delivering (it would only answer `busy`) and picks it up again
- * only if that worker dies.
- */
+/** The due time moves to the lease's expiry, so the drain skips a queue another worker holds. */
 function leased(outbox: CallbackOutbox, token: string): Record<string, unknown> {
 	const until = Date.now() + CALLBACK_LEASE_MS;
 	return {
@@ -260,13 +214,7 @@ function leased(outbox: CallbackOutbox, token: string): Record<string, unknown> 
 	};
 }
 
-/**
- * Runs the order's owed callbacks in order under a short lease, removing each one in its own
- * guarded write once it returns. A throwing handler keeps it (and the ones after it) owed and
- * schedules the next delivery through `callbacksDueAt`, so delivery is at-least-once, never
- * skipped, and never needs another trigger on the order. A queue in backoff is left alone until it
- * is due, whichever path asks.
- */
+/** At-least-once: a throwing handler keeps it and later callbacks owed and schedules a retry. */
 export async function deliverOwedCallbacks(
 	ctx: GenericEndpointContext,
 	engine: PaymentEngine,
@@ -283,7 +231,6 @@ export async function deliverOwedCallbacks(
 			state = "busy";
 			return null;
 		}
-		// Atomically either release an empty (or unhandled) queue or claim it.
 		if (owed.length === 0 || !callbacks) {
 			state = "idle";
 			if (!callbacks && owed.length > 0) return null;
@@ -332,17 +279,14 @@ export async function deliverOwedCallbacks(
 	}
 	if (failed) {
 		ctx.context.logger.error(
-			`gcc-payments: a merchant callback for order ${order.id} failed and stays owed: ${failure instanceof Error ? failure.message : failure}`,
+			`gcc-payments: a merchant callback for order ${order.id} failed and stays owed: ${errorMessage(failure)}`,
 		);
 		return "failed";
 	}
 	return "delivered";
 }
 
-/**
- * Runs one handler while extending the delivery lease, fenced by its token: a lease that another
- * worker took over (after this one stalled past it) is never extended again.
- */
+/** A lease another worker took over is never extended again. */
 function whileHoldingLease<T>(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -360,7 +304,7 @@ function whileHoldingLease<T>(
 		LEASE_RENEW_MS,
 		(error) =>
 			ctx.context.logger.warn(
-				`gcc-payments: could not renew the callback lease: ${error instanceof Error ? error.message : error}`,
+				`gcc-payments: could not renew the callback lease: ${errorMessage(error)}`,
 			),
 	);
 }
@@ -378,7 +322,6 @@ async function releaseLease(
 			if (!failed)
 				return {
 					callbacks: writeCallbacks({ owed: outbox.owed }),
-					// Callbacks appended while this worker delivered are due at once.
 					callbacksDueAt: outbox.owed.length > 0 ? new Date() : null,
 				};
 			const failures = (outbox.failures ?? 0) + 1;
@@ -390,22 +333,18 @@ async function releaseLease(
 		});
 	} catch (error) {
 		ctx.context.logger.error(
-			`gcc-payments: could not release the callback lease: ${error instanceof Error ? error.message : error}`,
+			`gcc-payments: could not release the callback lease: ${errorMessage(error)}`,
 		);
 	}
 }
 
-export interface DrainCallbacksResult {
+interface DrainCallbacksResult {
 	orders: number;
 	delivered: number;
 	failed: number;
 }
 
-/**
- * Delivers callbacks that are due, without any provider read. Due rows are selected by
- * `callbacksDueAt` before the limit is applied, oldest first, so a failing order backs off and
- * never starves the others.
- */
+/** Due rows are filtered before the limit, oldest first, so a failing order never starves others. */
 export async function drainDueCallbacks(
 	ctx: GenericEndpointContext,
 	engine: PaymentEngine,
@@ -434,7 +373,7 @@ export async function drainDueCallbacks(
 		} catch (error) {
 			result.failed++;
 			ctx.context.logger.error(
-				`gcc-payments: callback delivery for order ${row.id} failed: ${error instanceof Error ? error.message : error}`,
+				`gcc-payments: callback delivery for order ${row.id} failed: ${errorMessage(error)}`,
 			);
 		}
 	}

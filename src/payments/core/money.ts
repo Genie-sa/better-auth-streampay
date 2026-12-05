@@ -1,3 +1,4 @@
+import { errorMessage } from "./errors";
 import { brandInstance, isRecord, recogniseBrand } from "./guards";
 import type { PaymentMoney } from "./types";
 export const PAYMENT_CURRENCIES = [
@@ -34,12 +35,7 @@ export type PaymentMoneyParseErrorCode =
 	| "TOO_MANY_DECIMALS"
 	| "AMOUNT_TOO_LARGE";
 const MONEY_PARSE_ERROR_BRAND = Symbol.for("better-auth-gcc-payments.PaymentMoneyParseError");
-/**
- * The fixed message of each parse code. A message never quotes the value it refused: a caller can
- * pass anything as an amount or currency by mistake (a private URL, a token), and the message
- * reaches API responses, logs and provider errors (live sandbox round 10, F10-2). The value stays
- * on `PaymentMoneyParseError.input` for code that needs it.
- */
+/** Messages never quote the refused value: it may be a secret, and messages reach responses and logs. */
 const PARSE_MESSAGES: Readonly<Record<PaymentMoneyParseErrorCode, string>> = {
 	INVALID_FORMAT:
 		'Amount must be a canonical non-negative decimal string (e.g. "100.00"): no separators, sign, or scientific notation',
@@ -48,7 +44,6 @@ const PARSE_MESSAGES: Readonly<Record<PaymentMoneyParseErrorCode, string>> = {
 	AMOUNT_TOO_LARGE: "Amount in minor units exceeds the safe-integer range",
 };
 
-/** The fixed message of a parse code (`PARSE_MESSAGES`), with the code: `… (INVALID_FORMAT)`. */
 export function moneyParseMessage(code: PaymentMoneyParseErrorCode): string {
 	return `${PARSE_MESSAGES[code]} (${code})`;
 }
@@ -190,7 +185,7 @@ export function extractMinorAmount(
 	try {
 		return parseAmount({ amount, currency });
 	} catch (e) {
-		logger.warn(`gcc-payments: ${key} parse failed: ${e instanceof Error ? e.message : e}`);
+		logger.warn(`gcc-payments: ${key} parse failed: ${errorMessage(e)}`);
 		return null;
 	}
 }

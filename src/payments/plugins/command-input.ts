@@ -24,11 +24,7 @@ export function commandInputHash(value: unknown): string {
 
 export type IdempotencyScope = "checkout" | "refund" | "void" | "cancel";
 
-/**
- * The provider request key for one logical command. It folds in the order reference and the
- * canonical input fingerprint (which includes the command's target), so a retry of the same request
- * reuses it and a changed request never collides with an earlier one.
- */
+/** The provider request key for one logical command: a retry reuses it, a changed request never collides. */
 export function deriveIdempotencyKey(
 	scope: IdempotencyScope,
 	orderReferenceId: string,
@@ -38,19 +34,12 @@ export function deriveIdempotencyKey(
 }
 
 export interface ReturnToken {
-	/** The 128-bit token in the provider's return URL. Never stored. */
 	token: string;
-	/** What is stored to resolve the token. */
 	hash: string;
-	/** Random seed stored with the checkout; with the server secret it re-derives the token. */
 	nonce: string;
 }
 
-/**
- * Derives a 128-bit return token from the Better Auth secret and a per-checkout nonce. Only the
- * nonce and the token's hash are stored: a database read alone cannot produce the token, but the
- * engine can rebuild the exact return URL when it re-sends an uncertain create.
- */
+// Only the nonce and the token's hash are stored: a database read alone cannot produce the token.
 export function returnTokenFor(secret: string, nonce: string): ReturnToken {
 	const token = createHmac("sha256", secret)
 		.update(`gcc-payments:return-token:${nonce}`)
@@ -60,12 +49,10 @@ export function returnTokenFor(secret: string, nonce: string): ReturnToken {
 	return { token, hash: hashReturnToken(token), nonce };
 }
 
-/** A fresh return token for a new checkout. */
 export function createReturnToken(secret: string): ReturnToken {
 	return returnTokenFor(secret, randomBytes(16).toString("base64url"));
 }
 
-/** The provider request key of the order's checkout. */
 export function checkoutRequestKey(order: {
 	orderReferenceId: string;
 	checkoutAttempt?: string | null;

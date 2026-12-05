@@ -8,10 +8,7 @@ function matchesUniqueMarker(error: unknown): boolean {
 	return code === "P2002" || code === "23505" || code === "SQLITE_CONSTRAINT_UNIQUE";
 }
 
-/**
- * True when a write failed on a unique constraint, which means another writer won the race for the
- * same key. Drivers and ORMs wrap the violation at different depths of `cause`.
- */
+/** A lost unique-constraint race. Drivers and ORMs wrap the violation at different depths of `cause`. */
 export function isUniqueConstraintError(error: unknown): boolean {
 	let current: unknown = error;
 	for (let depth = 0; depth <= MAX_CAUSE_DEPTH; depth++) {

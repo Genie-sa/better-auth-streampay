@@ -1,33 +1,7 @@
-/**
- * The order's money ledger, persisted in `gccPaymentOrder.appliedOperations`: the latest known
- * state of every native provider operation, keyed by its native ID, plus the provider's latest
- * non-money status, whether it closed the payment, an unresolved discrepancy in its reports, and
- * what the merchant was told about reversals.
- *
- * A `PaymentMoneyOperation.id` names exactly one provider operation forever (the contract in
- * `core/types.ts`), so every report of an ID is evidence about that one operation. Recording a
- * report is a merge that is commutative, associative and idempotent: the same reports, delivered
- * in any order and any number of times, leave the same evidence. Balances, status and the
- * callbacks owed are derived from the ledger and the money commands (`deriveMoney`,
- * `deriveStatus`), never booked against what happened to be left when a report arrived.
- *
- * Several parts of the ledger are not provider evidence. A refund's `request` may be `inferred` from
- * a unique merchant reference (P5), which every write re-derives and withdraws once the reference
- * stops being unique; a refund's `money` (round 20) is its one money state: the settled floor, the
- * largest credible claim, and how the claim above the floor stands (disputed, resolved, decided by an
- * operator, omitted from a complete read, acknowledged as unshown); and `announced` /
- * `announcedVoid` record what callbacks were already owed. The discrepancy block is not evidence either: it is the
- * engine's refusal of a read, with the native IDs a later read must verify (P8).
- *
- * Only the current format is read. Rows written by pre-release builds (an older failure or
- * callback shape, a discrepancy block without a generation, a removed pre-release field that held
- * money, an audit entry without its actor) are refused as invalid stored data, never migrated:
- * nothing was released with them, a migration could not restore the identity-to-amount pairing they
- * lost, and dropping a field that held money would release it.
- *
- * This module is pure. It imports only the journal types, so the reducer, the scheduler and the
- * attribution rules can all use it without import cycles.
- */
+// The order's money ledger (`gccPaymentOrder.appliedOperations`). A native operation ID names one
+// provider operation forever, so recording a report is a commutative, associative, idempotent merge,
+// and balances, status and callbacks are derived from it. Only the current format is read: a
+// pre-release row is refused, since dropping a field that held money would release it.
 import { isRecord } from "../core/guards";
 import {
 	type CanonicalStatus,
@@ -38,52 +12,24 @@ import {
 import type { PaymentRefundState } from "../core/types";
 import type { JournalEntry } from "./journals";
 
-// ---------------------------------------------------------------------------------------------
-// Persisted shape
-
-/**
- * Who the provider says an operation belongs to. `undefined`: no report named it. `null`: reports
- * named different values, so the operation belongs to no request the engine can prove; it is never
- * treated as anonymous, and never as anyone's.
- */
+// `undefined`: no report named it. `null`: reports named different values, so the operation belongs to
+// no request the engine can prove (never anonymous, never anyone's).
 export interface Identity {
 	requestKey?: string | null;
 	reference?: string | null;
-	/**
-	 * Round 27: every report that stated `requestKey` only observed it
-	 * (`PaymentMoneyOperation.requestKeyAttribution: "observed"`). The key still names the operation's
-	 * request against every other and is merged like any key, but it completes no command and proves no
-	 * failure (`carriesKey`, `failureProves`). One confirmed report of the same key clears it. Only
-	 * beside a string `requestKey`; absent on every row written before round 27, which therefore reads
-	 * as confirmed, as those builds treated every key.
-	 */
+	// Every report of `requestKey` only observed it: the key still conflicts with others, but completes no
+	// command and proves no failure. One confirmed report clears it.
 	keyObserved?: true;
-	/**
-	 * Round 28 (engine blocker 1): every request key the reports stated, with its strength, once they
-	 * disagree (`requestKey` is then `null`). A disagreement never erases what was reported: a key a
-	 * read confirmed stays confirmed beside the keys others only observed, so the confirmed carrier
-	 * still refuses an operator's `not_applied` (`keyCarriers`), and ownership stays adjudicable. Exactly
-	 * one confirmed key among them is the owner the provider contract names (`confirmedOwnerKey`); with
-	 * none or several, only an operator decides (naming the refund for one of the claimants). Sorted by
-	 * key, distinct keys, only beside `requestKey: null`. Absent on rows written before round 28, whose
-	 * disagreement therefore names no key.
-	 */
+	// Every key with its strength once reports disagree (`requestKey: null`), so a confirmed carrier is
+	// never erased. Exactly one confirmed key is the owner; otherwise an operator decides.
 	requestKeys?: ReportedKey[];
 }
 
-/** One request key a report stated, and whether every report of it only observed it (round 28). */
 export interface ReportedKey {
 	key: string;
 	observed?: true;
 }
 
-/**
- * The single owner disagreeing key reports name (round 28, engine blocker 1): the one key a read
- * confirmed while the others were only observed. Per the provider contract a confirmed key positively
- * identifies its one owner and an observed one does not, so that key answers its command and the
- * observed ones count against every other request. Undefined when the keys agree (`requestKey` is the
- * key), or when none or several were confirmed (an operator adjudicates).
- */
 export function confirmedOwnerKey(identity: Identity): string | undefined {
 	if (identity.requestKey !== null || !identity.requestKeys || identity.requestKeys.length < 2)
 		return undefined;
@@ -91,17 +37,12 @@ export function confirmedOwnerKey(identity: Identity): string | undefined {
 	return confirmed.length === 1 ? confirmed[0]?.key : undefined;
 }
 
-/**
- * How strongly an identity's reports stated `key` (round 28): `confirmed` when a read confirmed it,
- * `observed` when every report of it only observed it, undefined when no report stated it.
- */
 export function keyStrength(identity: Identity, key: string): "confirmed" | "observed" | undefined {
 	for (const reported of reportedKeys(identity))
 		if (reported.key === key) return reported.observed ? "observed" : "confirmed";
 	return undefined;
 }
 
-/** Every key an identity's reports stated, with its strength (`Identity.requestKeys`). */
 export function reportedKeys(identity: Identity): ReportedKey[] {
 	if (identity.requestKeys) return identity.requestKeys;
 	if (typeof identity.requestKey !== "string") return [];
@@ -110,127 +51,50 @@ export function reportedKeys(identity: Identity): ReportedKey[] {
 	];
 }
 
-/** The engine request a refund operation is attributed to: the command's key and reference. */
 export interface RefundRequest {
-	/** The provider request key (`PaymentRefundArgs.idempotencyKey`). */
 	key: string;
-	/** The merchant reference sent (`merchantRefundId`). */
 	reference?: string;
-	/**
-	 * Set when the attribution rests on a merchant reference alone (P5): derived, not evidence. Every
-	 * write recomputes it from the whole ledger and removes it once the reference stops being unique.
-	 * It never counts as carrying the command's request key.
-	 */
+	// Derived from a unique merchant reference, not evidence: recomputed on every write, and it never
+	// counts as carrying the command's request key.
 	inferred?: true;
 }
 
 export interface CaptureEntry {
 	kind: "captured";
 	id: string;
-	/** The largest gross capture any report established (provider evidence; only grows). */
 	amountMinor: number;
-	/** Money already announced to the merchant (`onCaptured`). */
 	announced?: number;
-	/**
-	 * An operator's decision on a disputed capture (round 21, `resolve-capture`): the gross capture
-	 * the order books from now on, whatever larger amount the evidence holds, and the largest claim the
-	 * decision covered. A later report above `coveredMinor` contradicts it and disputes the capture
-	 * again. Not evidence.
-	 */
+	// Not evidence. A later report above `coveredMinor` contradicts it and disputes the capture again.
 	decision?: CaptureDecisionState;
-	/**
-	 * How many correction callbacks the capture owed: each decrease (a decision below what was
-	 * announced) takes the next number in its `…:corrected:<n>` callback ID.
-	 */
 	corrections?: number;
-	/**
-	 * The capture's plan revision (round 22, engine blocker 2): it moves on every change to the
-	 * capture's dispute state (`transitionCapture`: a dispute raised, widened, lowered or cleared by a
-	 * confirmation, an operator decision). Every read records the revision it planned against; capture
-	 * evidence a read collected under an older revision is dropped at commit (the next read replans).
-	 * Absent: 0.
-	 */
+	// Moves on every change to the capture's dispute state. Capture evidence read under an older revision
+	// is dropped at commit. Absent: 0.
 	revision?: number;
-	/**
-	 * The last clean two-source confirmation that cleared a dispute (round 22, engine blocker 2): the
-	 * amount both sources agreed on, the revision it set, and when.
-	 */
 	confirmation?: CaptureConfirmation;
-	/**
-	 * How many increases the capture owed after its first correction (round 22, engine blocker 3; round
-	 * 23 nit): each such increase takes the next number in its `…:moved:<n>` callback ID. Decreases are
-	 * counted by `corrections`. The two ID forms never collide, so a merchant who deduplicates by ID
-	 * never drops a real movement.
-	 */
+	// The `:moved:<n>` and `:corrected:<n>` ID forms never collide, so a merchant who deduplicates by ID
+	// never drops a real movement.
 	movements?: number;
 }
 
-/** A clean two-source confirmation of a disputed capture (`CaptureEntry.confirmation`). */
 export interface CaptureConfirmation {
 	amountMinor: number;
 	revision: number;
-	/** ISO 8601. */
 	confirmedAt: string;
 }
 
-/** An operator's decision as a capture entry keeps it (`CaptureEntry.decision`). */
 export interface CaptureDecisionState {
 	amountMinor: number;
 	coveredMinor: number;
-	/** The dispute generation it decided (`DisputedCapture.generation`). */
 	generation: string;
-	/**
-	 * The proven amount of the range the operator reviewed (round 22, engine important 2): with
-	 * `coveredMinor`, the evidence the decision consumed. A later conflict inside it is no material
-	 * change and never reopens the decision. Absent on a round-21 decision: its own amount stands for it.
-	 */
+	// A later conflict inside the reviewed range is no material change and never reopens the decision.
 	reviewedMinor?: number;
-	/**
-	 * The gross captures a decision rejecting evidence rejected (round 26, engine blocker 1; round 27,
-	 * engine blockers 3 and 4: every distinct value the dispute observed, `DisputedCapture.observedMinor`,
-	 * never two endpoints). Such a decision books only what the books need (the refund floor), and it
-	 * and every amendment after it cover exactly these values and the current booking: a repeat of any
-	 * of them stays final, and any other amount a provider reports later reaches the books or disputes
-	 * the capture again. Absent on any other decision, and on a rejection recorded before round 26
-	 * (`rejectionLineage` recovers those from the audit).
-	 */
+	// A rejection and every amendment after it cover exactly these values and the current booking. Any
+	// other amount a provider reports later reaches the books or disputes the capture again.
 	rejectedMinor?: number[];
 }
 
-/**
- * The values a rejection lineage covers for decision `decided` of capture `captureId` (round 27, engine
- * blocker 3), or undefined when the decision rests on evidence (a decision within the reviewed range,
- * and amendments of it). A rejection and every amendment after it keep `rejectedMinor`. A rejection a
- * build before round 26 recorded carries none and an old coverage limit: it is identified by its
- * audited decision ancestry (the decision that made this generation was `rejectedEvidence`), and since
- * the exact copies it rejected are not on record, only the two values the audit kept (the rejected
- * range's ends) count as rejected. Any other amount, a copy between them included, reopens.
- */
-export function rejectionLineage(
-	decided: CaptureDecisionState,
-	decisions: readonly CaptureDecision[] | undefined,
-	captureId: string,
-): readonly number[] | undefined {
-	if (decided.rejectedMinor !== undefined) return decided.rejectedMinor;
-	const origin = (decisions ?? [])
-		.filter(
-			(decision) =>
-				decision.captureId === captureId &&
-				decision.generation === decided.generation &&
-				decision.amends === undefined,
-		)
-		.at(-1);
-	if (!origin?.rejectedEvidence) return undefined;
-	return origin.rejectedMinor ?? [origin.provenMinor, origin.claimedMinor];
-}
-
-/**
- * Whether decision `decided` already covers a later report of `amountMinor` gross. A rejection lineage
- * (`rejected`, from `rejectionLineage`; round 27) covers exactly the values it rejected and the current
- * booking. A decision on evidence covers every amount up to the claim it covered (its reviewed range,
- * round 22). Anything else contradicts the decision and disputes the capture again (`transitionCapture`
- * `report`).
- */
+// A rejection lineage covers exactly the values it rejected and the current booking. A decision on
+// evidence covers every amount up to the claim it covered.
 export function decisionCoversReport(
 	decided: CaptureDecisionState,
 	rejected: readonly number[] | undefined,
@@ -241,13 +105,6 @@ export function decisionCoversReport(
 	return amountMinor <= decided.coveredMinor;
 }
 
-/**
- * Whether decision `decided` already covers a later conflict whose copies show `values` (round 22,
- * engine important 2; round 27, engine blocker 4: every copy, never only the two ends). A decision on
- * evidence covers the range it reviewed: a conflict inside it is no material change. A rejection
- * lineage covers only the values it rejected and the current booking: a repeat of any subset stays
- * final, while a conflict that shows any other amount is new evidence.
- */
 export function decisionCoversConflict(
 	decided: CaptureDecisionState,
 	rejected: readonly number[] | undefined,
@@ -262,49 +119,36 @@ export function decisionCoversConflict(
 	);
 }
 
-/** The distinct values in `values`, ascending (`DisputedCapture.observedMinor`). */
 export function distinctMinor(values: Iterable<number>): number[] {
 	return [...new Set(values)].sort((a, b) => a - b);
 }
 
-/** The plan revision of a capture entry (`CaptureEntry.revision`). */
 export function captureRevision(entry: LedgerEntry | undefined): number {
 	return entry?.kind === "captured" ? (entry.revision ?? 0) : 0;
 }
 
-/** The gross capture an entry books: the operator's decision when one stands, else its evidence. */
 export function bookedCaptureMinor(entry: CaptureEntry): number {
 	return entry.decision ? entry.decision.amountMinor : entry.amountMinor;
 }
 
-/** What live reports in one state said about a refund: the largest amount and the merged identity. */
 export interface RefundEvidence extends Identity {
 	amountMinor: number;
 }
 
 export interface OpenRefundEvidence extends RefundEvidence {
-	/**
-	 * `unknown` once any open report said unknown, `pending` while every open report said pending.
-	 * The join is order-independent and conservative: a refund some read could not classify stays
-	 * unknown (and is looked up by its request identity) until a terminal report arrives.
-	 */
+	// `unknown` once any open report said unknown: an order-independent, conservative join.
 	state: "pending" | "unknown";
 }
 
-/**
- * One failure report, kept whole: its amount with the identity that came with it. A failure
- * releases money only when one report is sufficient on its own, so the amount of one report is
- * never combined with the identity of another.
- */
+// A failure releases money only when one report suffices, so one report's amount is never combined
+// with another's identity.
 export interface FailureReport {
 	amountMinor: number;
 	requestKey?: string;
 	reference?: string;
-	/** The report only observed `requestKey` (`Identity.keyObserved`, round 27). */
 	keyObserved?: true;
 }
 
-/** What the merchant has been told about one refund. */
 export interface RefundAnnouncement {
 	pending?: true;
 	succeeded?: number;
@@ -316,198 +160,95 @@ export interface RefundEntry {
 	id: string;
 	open?: OpenRefundEvidence;
 	succeeded?: RefundEvidence;
-	/** Every distinct failure report, in canonical order. */
 	failed?: FailureReport[];
-	/**
-	 * The command this refund answers. Evidence when the provider answered that command's own
-	 * request with it, a lookup by the command's identity found it, it carries the command's key,
-	 * or an operator named it; `inferred` when a unique merchant reference alone ties it. `null`:
-	 * two commands were reported for it, a dispute that books the money once and is never anyone's
-	 * proof.
-	 */
+	// `inferred` when a unique merchant reference alone ties it. `null`: two commands were reported for it,
+	// a dispute that books the money once and is nobody's proof.
 	request?: RefundRequest | null;
-	/**
-	 * The refund's money state (round 20, `RefundMoney`): the settled floor, the largest credible
-	 * claim, and how the claim above the floor stands. Not provider evidence. Absent while the
-	 * provider's evidence alone decides the refund, which is the ordinary case: the first dispute,
-	 * operator decision, omission or acknowledgement creates it, and `refundView` reads it.
-	 */
+	// Not provider evidence. Absent while the provider's evidence alone decides the refund.
 	money?: RefundMoney;
 	announced?: RefundAnnouncement;
-	/**
-	 * Round 29 (engine blockers 3 and 4): an operator's ownership decision on this native refund, the
-	 * latest one (`Ledger.refundOwnership` keeps every decision for audit). It outranks every key report
-	 * and every automatic attribution: the refund belongs to the named command (`commandId`, with the
-	 * request key it was sent with) or, with `commandId: null`, to no command at all. Every claim reads
-	 * it (`attribution.ts`): the winner may take the refund, no other claim counts it as a carrier, and
-	 * no automatic path assigns it elsewhere. Not provider evidence: the key reports stay as reported.
-	 */
+	// An operator's latest ownership decision. It outranks every key report and automatic attribution.
 	owner?: RefundOwner;
 }
 
-/** The command an operator decided owns a native refund (`RefundEntry.owner`), or none. */
 export interface RefundOwner {
-	/** The owning command's reservation ID, or null: the refund belongs to no command. */
 	commandId: string | null;
-	/** The owning command's request key, when it has one. */
 	requestKey?: string;
-	/** ISO 8601. */
 	decidedAt: string;
 }
 
-/**
- * An operator's audited ownership decision (round 29, `resolve-command` `applied` overruling a
- * competing confirmed key, or `resolve-refund-owner`): the native refunds, the command they belong to
- * (or none), the request keys the decision overruled, who and when.
- */
 export interface RefundOwnershipDecision {
-	/** Unique per decision (a UUID). */
 	id: string;
 	actor: string;
-	/** ISO 8601. */
 	decidedAt: string;
 	refundIds: string[];
 	commandId: string | null;
 	requestKey?: string;
-	/** The other request keys that a report confirmed on these refunds, which the decision overruled. */
 	overruledKeys: string[];
-	/** The operator's stated reason, when one was given. */
 	reason?: string;
 }
 
-/** What an operator decision rested on (`RefundMoneyDecision.basis`, `RefundDecision.basis`). */
 export type RefundDecisionBasis = "partial" | "dispute" | "omitted";
 
-/**
- * The one money state of a refund ID (round 20, engine review: it replaces the separate dispute,
- * decision, contested-failure, omission and acknowledgement fields that each path patched in part).
- * Every path reads a refund through `refundView`, which applies this state to the provider's
- * evidence, and changes it in one place: the reducer (`reduceFacts`, with `transitionRefund` in `money-state.ts`, round 21) for
- * provider reads, attached orders, webhooks and `verify-refunds`, and the operator paths
- * (`resolve-refund`, and the acknowledgement of a lift) through the same helpers.
- *
- * Round 21 (freeze and decide): automatic paths handle only consistent evidence. The first
- * contradiction on the refund (`contradictsEvidence` in `money-state.ts`: opposite final states on
- * any path, copies inside one write included; a failure whose amount does not account for the claim;
- * evidence beyond what an operator decided) freezes it as a dispute, and only an operator decides it.
- *
- * - `floorMinor`: money durably settled, what the refund callbacks announced. It never decreases. It
- *   rises with a success consistent evidence books (outside a dispute, and never past an operator's
- *   decision), or with an operator decision. Never with a read during a dispute.
- * - `claimMinor`: the largest credible claim, at least the floor: the most any live report asked for
- *   or reported settled, a success first seen during a dispute included. What lies above the floor
- *   and above any decided claim is reserved while unresolved.
- * - `generation`: changes whenever the claim grows, the floor changes, a dispute is raised or
- *   decided. An operator decision names the generation it decided (`resolve-refund`); an omission is
- *   bound to the generation it saw.
- */
+// A refund's one money state. `floorMinor` (settled money) never decreases, and never rises from a read
+// during a dispute. `claimMinor` is the largest credible claim; what lies above the floor and any
+// decided claim is reserved while unresolved. `generation` changes whenever the claim grows, the
+// floor changes, or a dispute is raised or decided.
 export interface RefundMoney {
 	floorMinor: number;
 	claimMinor: number;
 	generation: string;
-	/**
-	 * The refund's evidence contradicted itself (round 21): the order is blocked for refunds and voids
-	 * (`orderBlock`), the floor stays settled and the rest of the claim above the decided claim is
-	 * reserved. Nothing is released, no terminal callback is owed and no success counts toward the
-	 * floor, whatever reads arrive; a read may only raise the claim (a new generation). Only an
-	 * operator decides it (`resolve-refund` naming this generation). A lift of a discrepancy block
-	 * never resolves it.
-	 */
+	// Frozen: nothing is released, no terminal callback is owed, and a read may only raise the claim. Only
+	// `resolve-refund` naming this generation decides it; a block lift never does.
 	disputed?: true;
-	/**
-	 * The claim an operator's decision covered (on a dispute or an omitted reservation). The floor
-	 * settles it and the rest of it is released. Evidence beyond it (a success above the floor, a claim
-	 * above it, a failure contradicting a settled floor) disputes the refund again; the decided part
-	 * stays decided, so only money claimed above it is reserved.
-	 */
+	// Evidence beyond the decided claim disputes the refund again. The decided part stays decided.
 	resolvedMinor?: number;
-	/** The latest operator decision on this refund (`RefundMoneyDecision`). */
 	decision?: RefundMoneyDecision;
-	/** A complete read planned with this open refund known no longer showed it (`RefundOmission`). */
 	omitted?: RefundOmission;
-	/** An operator acknowledged this settled refund as unshown (`RefundAcknowledgement`). */
 	acknowledged?: RefundAcknowledgement;
 }
 
-/**
- * An operator's decision on a refund (`resolve-refund`), as the money state applies it. `partial`
- * (P6): the provider treats a partial success as final; it releases the rest of the claim it covered
- * only while the recorded success is exactly `settledMinor`, and never moves the floor. `dispute` and
- * `omitted`: the operator states what a disputed or omitted refund settled; the floor becomes that
- * amount and the claim it covered is resolved. Repeating a decision for the same covered claim
- * changes nothing; a decision covering a larger claim extends it, audited (round 22: a `partial`
- * extension names the larger claim's generation; repeated without one it is a retry).
- */
+// `partial` (P6) releases the rest only while the recorded success is exactly `settledMinor`, and never
+// moves the floor. `dispute` and `omitted` set the floor to the stated amount.
 export interface RefundMoneyDecision {
 	settledMinor: number;
-	/** The claim the decision covered, in minor units. */
 	coveredMinor: number;
 	basis: RefundDecisionBasis;
-	/** The money generation the operator decided on. */
 	generation: string;
-	/** Earlier `partial` amounts this one corrected, oldest first. Kept for audit; release nothing. */
+	// Kept for audit. They release nothing.
 	superseded?: number[];
 }
 
-/**
- * A reconciliation pass complete as a whole (every read of it, round 21 blocker 7), planned with this
- * open refund known at this claim and generation, did not show it (round 19, important 2; round 20,
- * blocker 8). Releases nothing on its own: it lets an operator record that the confirmed claim settled
- * the floor (`resolve-refund`, basis `omitted`, naming this generation), and only while the claim and
- * generation are still the ones the read saw.
- */
+// Releases nothing on its own. An operator may settle the claim while the claim and generation are
+// still the ones the read saw.
 export interface RefundOmission {
-	/** ISO 8601. */
 	observedAt: string;
 	claimMinor: number;
 	generation: string;
 }
 
-/**
- * An operator's lift acknowledged this settled refund as unshown (F11-1): the lift
- * (`DiscrepancyResolution.id`) and the settled amount it covered, capped at the amount the hold
- * reviewed for this ID (round 20, blocker 7). Money booked above it is expected of complete reads
- * again.
- */
+// Capped at what the hold reviewed. Money booked above it is expected of complete reads again.
 export interface RefundAcknowledgement {
 	resolution: string;
 	amountMinor: number;
 }
 
-/**
- * An operator's audited `resolve-refund` decision (round 19): the call's `id`, who (`actor`), when,
- * the refund, the settled amount stated, the claim it covered (`requestedMinor`), its basis, and the
- * money generation of a disputed refund it settled. Not evidence: the money state's rules decide what
- * it releases.
- */
 export interface RefundDecision {
-	/** Unique per call (a UUID). */
 	id: string;
 	actor: string;
-	/** ISO 8601. */
 	decidedAt: string;
 	refundId: string;
 	settledMinor: number;
 	requestedMinor: number;
 	basis: RefundDecisionBasis;
-	/** With basis `dispute`: the dispute generation decided. */
 	dispute?: string;
-	/** With basis `omitted` (round 21): the omission's generation decided. */
 	omission?: string;
-	/** The earlier final amount this decision corrected. */
 	previousSettledMinor?: number;
 }
 
-/**
- * An operator's audited `resolve-capture` decision (round 21): the call's `id`, who, when, the
- * capture, the gross capture stated, the disputed range and generation it decided, and the amount the
- * order booked before (a decision below it is a `correction`: the order's captured total goes down,
- * and the capture callback it owes carries `correction: true`).
- */
 export interface CaptureDecision {
 	id: string;
 	actor: string;
-	/** ISO 8601. */
 	decidedAt: string;
 	captureId: string;
 	capturedMinor: number;
@@ -516,154 +257,68 @@ export interface CaptureDecision {
 	generation: string;
 	previousBookedMinor: number;
 	correction?: true;
-	/**
-	 * The decision rejected the provider's evidence (round 25, engine blocker 3): every copy claimed
-	 * more than the order can capture (`ceilingMinor`), or (round 26, engine blocker 3) settled refunds
-	 * alone needed more than any copy claimed. Since round 26 a rejection books exactly the refund floor;
-	 * a verified gross capture is a later amendment. `provenMinor` and `claimedMinor` keep the rejected
-	 * range.
-	 */
+	// A rejection books exactly the refund floor. A verified gross capture is a later amendment.
 	rejectedEvidence?: true;
-	/**
-	 * On a rejection (round 27, engine blocker 4): every distinct value it rejected
-	 * (`CaptureDecisionState.rejectedMinor`). Absent on rejections recorded before round 27, whose
-	 * rejected range's ends stand for it (`rejectionLineage`).
-	 */
 	rejectedMinor?: number[];
-	/** The decision this amendment superseded (`amend-capture`, round 25, engine important 6). */
 	amends?: string;
-	/** Why the operator amended the capture or rejected the evidence, as they stated it. */
 	reason?: string;
-	/** On an amendment or a rejection: what the order's refunds needed from the capture then. */
 	refundFloorMinor?: number;
-	/** On an amendment or a rejection: the most the capture could book beside the order's others. */
 	ceilingMinor?: number;
 }
 
 export interface VoidEntry {
 	kind: "voided";
 	id: string;
-	/** The reversal's explicit amount. Absent: only status-only reports, a reversal of the rest. */
 	amountMinor?: number;
 }
 
 export type LedgerEntry = CaptureEntry | RefundEntry | VoidEntry;
 
-/** What the merchant has been told about the order's reversals, as one booked total. */
 export interface VoidAnnouncement {
-	/** The booked void total the last `voided` callback reported. */
 	total: number;
-	/** How many `voided` callbacks the order owed so far; each callback ID carries its number. */
 	count: number;
 }
 
-/**
- * A provider read the engine rejected because its money did not add up (operations beyond the
- * capture, totals that contradict the operations, an adapter's typed discrepancy). While it stands
- * no refund or void is dispatched (P8).
- *
- * Clearing is bound to the block's identity, never to a clock. Every raise mints a new `generation`
- * and adds the native IDs the rejected observation needs explained (`refundIds`, `voidIds`). A
- * reconciliation clears the block only when it planned its reads from a row that already carried
- * this generation, verified every required ID in that pass, read nothing incomplete or
- * contradictory, and finds the same generation still standing at its guarded write
- * (`reduceFacts`, `clearsDiscrepancy`).
- */
+// A provider read rejected because its money did not add up. While it stands no refund or void is
+// dispatched (P8). Clearing is bound to the block's generation, never a clock.
 export interface Discrepancy {
 	reason: string;
-	/** When the block was last raised (ISO 8601). Informational: no clock decides when it clears. */
 	observedAt: string;
-	/**
-	 * Unique per raise. A read clears the block only if it planned against this generation and the
-	 * same generation still stands when it writes; a newer raise (or the first one) never matches a
-	 * read planned without it.
-	 */
+	// A read clears the block only if it planned against this generation and the same generation still
+	// stands when it writes.
 	generation: string;
-	/**
-	 * Refunds the rejected observations need explained: every refund that reported live money in
-	 * them (from the snapshot or from a refund's own read), and every refund whose own read threw the
-	 * discrepancy. A clearing pass reads each again on its own (or, for a provider that cannot read
-	 * refunds individually, finds it in a complete snapshot), so a lagging list never clears what an
-	 * earlier observation saw.
-	 */
+	// Each is read again on its own (or found in a complete snapshot), so a lagging list never clears what
+	// an earlier observation saw.
 	refundIds?: string[];
-	/**
-	 * Reversals the rejected observations reported. No provider reads a void on its own, so a
-	 * clearing pass must find each in a complete snapshot.
-	 */
+	// No provider reads a void on its own, so a clearing pass must find each in a complete snapshot.
 	voidIds?: string[];
-	/**
-	 * The money the rejected observations saw for each required refund, by native ID and by source
-	 * (the refund's own read, or a list entry or identity lookup). A required refund is covered only
-	 * by evidence that accounts for this money (`coversDiscrepancy`): a readable ID alone is not
-	 * enough, since an older version of the record may answer `unknown` with nothing in it. A refund
-	 * required without money (its own read threw the discrepancy) has no entry here.
-	 */
+	// A readable ID alone is not enough: an older version of the record may answer `unknown` with nothing.
 	refundEvidence?: Record<string, RetainedRefundEvidence>;
-	/**
-	 * The largest explicit amount the rejected observations reported for each required reversal
-	 * (round 11 I6). A clearing pass's complete snapshot must list the reversal with at least this
-	 * amount: an ID alone does not account for the money a rejected read saw.
-	 */
+	// An ID alone does not account for the money a rejected read saw.
 	voidEvidence?: Record<string, number>;
-	/**
-	 * Money provider reads reported refunded or voided beyond the operations they listed (round 13),
-	 * per kind (`UnexplainedHold`). Only an operator's lift clears a block that holds any (round 14):
-	 * a pass that covers everything else drops the other requirements and leaves this standing.
-	 */
+	// Only an operator's lift clears a block that holds any.
 	unexplained?: UnexplainedMoney;
-	/**
-	 * Settled refunds the ledger books that a complete order read no longer shows (F11-1,
-	 * `UnshownHold`). Like unexplained money, an ordinary clearing pass leaves it standing; it goes
-	 * when a complete read shows every refund it expected again, or with an operator's lift, which
-	 * acknowledges the refunds it names.
-	 */
+	// Goes when a complete read shows every expected refund again, or with an operator's lift.
 	unshown?: UnshownHold;
-	/**
-	 * Captures whose copies disagreed on the gross amount (round 20, engine blocker 1:
-	 * `PaymentProviderError.captures`), by native capture ID (`DisputedCapture`). Round 21 (freeze and
-	 * decide): while the capture stands here, no path books more of it than what every copy proved
-	 * (checked against the committing row), refundable money counts no more than that (a capture booked
-	 * higher before the dispute keeps its booking, but not its capacity), and capture callbacks never
-	 * announce more. It clears automatically only when a complete pass planned against the block
-	 * reports the capture corroborated by both of the provider's sources at exactly `provenMinor`
-	 * (`PaymentOrderState.corroboratedCaptures`) and the order books exactly that amount; otherwise an
-	 * operator states the gross capture (`resolve-capture`). A lift never clears it.
-	 */
+	// While disputed, nothing books more than every copy proved and refundable money counts no more than
+	// that. Clears on a two-source corroboration at exactly `provenMinor` or by `resolve-capture`, never
+	// by a lift.
 	captures?: Record<string, DisputedCapture>;
 }
 
-/**
- * A capture whose copies disagreed (`Discrepancy.captures`): the gross amount every copy supports
- * (`provenMinor`, the smallest) and the largest any copy claimed (`claimedMinor`).
- */
 export interface DisputedCapture {
 	provenMinor: number;
 	claimedMinor: number;
-	/**
-	 * Changes whenever the range widens (round 21), the observed values change, or what the order books
-	 * for the capture changes while it is disputed (round 27, engine blocker 2). `resolve-capture` names
-	 * it. Absent on a capture a round-20 block recorded: the block's own generation stands for it
-	 * (`captureGeneration`).
-	 */
 	generation?: string;
-	/**
-	 * Every distinct gross capture the dispute observed, ascending (round 27, engine blocker 4): each copy
-	 * of every typed conflict that joined it, and every report that arrived while it stood. Kept through
-	 * to the decision: a rejection rejects exactly these values. Absent on a dispute recorded before
-	 * round 27, which stands for its two ends (`observedOf`).
-	 */
 	observedMinor?: number[];
 }
 
-/** The distinct values dispute `capture` observed (`DisputedCapture.observedMinor`). */
 export function observedOf(
 	capture: Pick<DisputedCapture, "provenMinor" | "claimedMinor" | "observedMinor">,
 ): number[] {
 	return capture.observedMinor ?? distinctMinor([capture.provenMinor, capture.claimedMinor]);
 }
 
-/** The generation an operator decision on a disputed capture names (`DisputedCapture.generation`). */
 export function captureGeneration(
 	block: Pick<Discrepancy, "generation">,
 	capture: DisputedCapture,
@@ -671,217 +326,102 @@ export function captureGeneration(
 	return capture.generation ?? block.generation;
 }
 
-/**
- * Settled refunds the ledger books that a complete provider read did not show (live sandbox round 11,
- * F11-1): an ID the read omits, or shows with less settled money (a smaller success, a failure), and
- * the shortfall of the read's settled refunded total against what the ledger books.
- *
- * - `refundIds`: the settled refunds a complete read omitted or showed short, every raise joined.
- * - `shortfallMinor`: the largest shortfall a raising read showed: the settled refund money the
- *   ledger books for the refunds the read was expected to show, less the money the read accounted
- *   for (its settled refunds, and a booked success it still shows pending at the same amount, which a
- *   lagging read may do).
- * - `raisedAt`: when it was last raised. Informational.
- *
- * Booked facts are never retracted: overstated refunds only understate what may still be refunded.
- * The operator checks the provider (`verify-refunds` reports each ID's own read, a refund the provider
- * does not know as `unreadable`) and lifts the block (`resolve-discrepancy`); the lift acknowledges
- * the refunds it names (`RefundMoney.acknowledged`, capped at the amount the hold reviewed for each:
- * `amountsMinor`), so a later read that omits them at that amount raises nothing.
- */
+// Booked facts are never retracted: overstated refunds only understate what may still be refunded.
 export interface UnshownHold {
 	refundIds: string[];
 	shortfallMinor: number;
-	/** ISO 8601. */
 	raisedAt: string;
-	/**
-	 * The settled amount the raising reads expected of each named refund (round 20, blocker 7), the
-	 * largest of every raise: what an operator's lift reviewed for it. The lift acknowledges at most
-	 * this much; money a refund booked beyond it while the lift ran is expected of reads again.
-	 */
+	// The lift acknowledges at most this much per refund.
 	amountsMinor?: Record<string, number>;
 }
 
-/** Unexplained money a block holds (`Discrepancy.unexplained`), per kind. */
 export interface UnexplainedMoney {
 	refunds?: UnexplainedHold;
 	voids?: UnexplainedHold;
 }
 
-/**
- * One kind of money provider reads reported beyond the operations they listed (round 13). Raised by
- * every read whose totals reach the engine (an accepted snapshot in its own write, a rejected one in
- * the block's write, a typed error's `unexplained`), and only ever raised:
- *
- * - `requiredMinor`: the money of this kind the ledger had booked once the raising read's listed
- *   operations were applied, plus the amount that read could not explain: what the operator checks
- *   the provider's record against. A read cannot say which booked refund (if any) its unexplained
- *   total includes, so the hold assumes none. Capped at `Number.MAX_SAFE_INTEGER`, so an impossible
- *   report always persists (round 14).
- * - `unexplainedMinor`: the amount the raising read could not explain. Held against new refunds and
- *   voids while the block stands (`heldUnexplained`).
- * - `exceedsCeiling`: the exact requirement is more than the order can ever hold (above its amount,
- *   or beyond exact integer range): an impossible provider total.
- * - `raisedAt`: when `requiredMinor` last rose. Informational.
- *
- * No read clears it on its own (round 14): neither amounts nor creation times can tell which money a
- * later read explains, so only the operator's audited lift (`resolve-discrepancy`) does.
- */
+// `requiredMinor` is the booked money of this kind plus the unexplained amount: a read cannot say which
+// booked refund its total includes, so the hold assumes none. Capped at `Number.MAX_SAFE_INTEGER`, so an
+// impossible report still persists. No read clears it: only the operator's audited lift.
 export interface UnexplainedHold {
 	requiredMinor: number;
 	unexplainedMinor: number;
 	exceedsCeiling?: true;
-	/** ISO 8601. */
 	raisedAt: string;
 }
 
-/**
- * What one source reported for a required refund (P8), joined like the ledger joins reports: the
- * strongest report (a success over an open state, then the larger amount), and, beside a success,
- * the largest open request from the same source (round 11 B3). Both are kept independently, whatever
- * their amounts (round 13 B4): a success that later proves disputed (an operator settles the refund
- * below it) never erases the request it appeared to cover.
- */
+// The success and the open request are kept independently, so a success that later proves disputed
+// never erases the request it appeared to cover.
 export interface RetainedRefundMoney {
 	state: "succeeded" | "pending" | "unknown";
 	amountMinor: number;
-	/**
-	 * Only beside a `succeeded` state: the largest open report from this source, whatever its amount.
-	 * `unknown` once any open report from this source said unknown.
-	 */
 	open?: { state: "pending" | "unknown"; amountMinor: number };
 }
 
-/**
- * What a rejected observation saw for one required refund. `detail`: the provider's own record of
- * the refund (`fetchRefund`, or a command's reply). `list`: an order snapshot's entry or an identity
- * lookup (`findRefund`), which can lag the record in membership, state and amount.
- */
+// `list` (a snapshot entry or an identity lookup) can lag the refund's own record in membership, state
+// and amount.
 export interface RetainedRefundEvidence {
 	detail?: RetainedRefundMoney;
 	list?: RetainedRefundMoney;
-	/**
-	 * An operator's `resolve-refund` decision for a refund only this block knows (round 11 I5): the
-	 * provider treats it as final once it settled exactly this amount. Not evidence. The write that
-	 * clears the block carries it onto the refund's money state (`RefundMoney.decision`, basis
-	 * `partial`), where the ledger's exact-match rule decides whether it releases anything.
-	 */
+	// Not evidence. The write that clears the block carries it onto the refund's money state.
 	finalSettled?: number;
-	/** With `finalSettled`: the request the decision covered (round 19, `FinalDecisionScope`). */
 	finalSettledRequestedMinor?: number;
-	/** Earlier block-held decisions this one corrected, oldest first; carried for audit like it. */
 	supersededFinalSettled?: number[];
-	/**
-	 * With `finalSettled`: the extension token the decision was last made under (round 24, engine
-	 * blocker 3: `partialExtensionToken`). The write that clears the block records it as the landed
-	 * decision's generation, so an exact retry of that call still answers `unchanged`.
-	 */
+	// Recorded as the landed decision's generation, so an exact retry still answers `unchanged`.
 	finalSettledScope?: string;
 }
 
-/**
- * The order's provider discovery was incomplete (`PaymentOrderState.incomplete`): a refund the
- * provider records may be missing from the ledger, so the order stays scheduled (`needsReconcile`).
- * Not provider evidence, and it limits no spending (unexplained money is held by a discrepancy block,
- * `Discrepancy.unexplained`). Every write that records an incomplete observation records it, the
- * block's write for a rejected one included (round 13 B2), and so does a refund recovery whose lookup
- * did not return the order it searched (round 13 B1).
- *
- * One complete read is not enough to drop it (round 11 I1): a list that recovers from an outage can
- * still lag, and answer an empty final page before a new refund appears. The first complete pass
- * planned against the marker's generation records `confirmedAt`; a later complete pass planned
- * against the same generation, with this very `confirmedAt` on the row it planned from and a provider
- * read that started at least `DISCOVERY_CONFIRM_MS` after it, clears the marker (round 12 B2: the
- * start of the read, not the commit of the write, so a stale pass that commits late cannot). An
- * incomplete pass mints a new generation when it raises the marker or withdraws a confirmation, so a
- * complete read planned before it can neither confirm nor clear; otherwise it changes nothing, so
- * repeated incomplete reads write nothing and the sweeper backs off. A void or cancel command's
- * verifying read raises it too when its snapshot is incomplete (round 12 I2).
- */
+// Discovery was incomplete, so the order stays scheduled. It limits no spending. A recovering list can
+// still lag, so the first complete pass records `confirmedAt`, and a later one planned with it whose
+// read started at least `DISCOVERY_CONFIRM_MS` after clears it. An incomplete pass mints a new
+// generation only when it changes the marker, so repeated incomplete reads write nothing.
 export interface IncompleteRead {
 	generation: string;
-	/** When the marker was raised (ISO 8601). Informational. */
 	observedAt: string;
-	/** When a complete read planned against this generation first came back (ISO 8601). */
 	confirmedAt?: string;
 }
 
-/** What one required refund's clearing read said, beside what the block retained for it. */
 export interface ResolvedRefund {
 	id: string;
-	/** The money the block retained for the refund, by source (`RetainedRefundEvidence`). */
 	retained: Pick<RetainedRefundEvidence, "detail" | "list">;
-	/** The read the operator accepted instead: the refund's own read, or its complete-snapshot entry. */
 	read: { state: PaymentRefundState; amountMinor: number };
 }
 
-/** What one required reversal's clearing snapshot listed, beside the amount the block retained. */
 export interface ResolvedVoid {
 	id: string;
 	retainedMinor: number;
 	readMinor: number;
 }
 
-/** A required refund the capacity cap covered: its read reached the capacity, not the retained success. */
 export interface CappedRefund extends ResolvedRefund {
 	capacityMinor: number;
 }
 
-/** Unexplained money a clearing read did not account for, per kind: required against counted. */
 export interface UnexplainedShortfall {
 	requiredMinor: number;
 	countedMinor: number;
 }
 
-/**
- * An operator's audited resolution of a discrepancy block (`resolve-discrepancy`, rounds 12 and 13):
- * the call's own `id`, the authenticated admin (`actor`), the block's generation and reason, the
- * operator's reason, when, every required ID whose fresh read did not account for the money the block
- * retained (`refunds`, `voids`), the unexplained money it did not list (`unexplained`), and the
- * required refunds the capacity cap covered (`capped`). `covered`: the read covered everything by
- * ordinary proof, so nothing was waived. Not evidence: it records why a block whose reads were complete
- * and consistent was lifted. It moved no money on the operator's word: the same write booked the fresh
- * read, kept every open request the block retained, and applied the operator decisions it held.
- */
+// It moved no money on the operator's word.
 export interface DiscrepancyResolution {
-	/** Unique per call (a UUID), so concurrent callers can tell whose write landed. */
+	// Unique per call, so concurrent callers can tell whose write landed.
 	id: string;
 	generation: string;
 	blockReason: string;
 	reason: string;
-	/** The authenticated admin user's ID. */
 	actor: string;
-	/** ISO 8601. */
 	resolvedAt: string;
 	covered?: true;
 	refunds?: ResolvedRefund[];
 	voids?: ResolvedVoid[];
 	capped?: CappedRefund[];
 	unexplained?: { refunds?: UnexplainedShortfall; voids?: UnexplainedShortfall };
-	/** The adapter's reason when the operator's fresh read was bounded (`incompleteKind: "limit"`). */
 	partialRead?: string;
-	/**
-	 * The unshown-refund hold the lift acknowledged (F11-1, `Discrepancy.unshown`): the refunds it
-	 * named, now acknowledged on each refund's money state (`RefundMoney.acknowledged`), and its
-	 * shortfall.
-	 */
 	unshown?: { refundIds: string[]; shortfallMinor: number };
-	/**
-	 * Disputed captures the lift left standing (round 21): a lift never decides a capture, so the block
-	 * stays on them until `resolve-capture` (or a corroborated read) settles each.
-	 */
 	captures?: Record<string, DisputedCapture>;
 }
 
-/**
- * What one refund ID an operator's `verify-refunds` call named came to (round 17): `booked`, its own
- * provider read (`fetchRefund`) was checked against this order and recorded in the call's write, with
- * the state and amount it showed; `inconclusive` (round 18), the read passed the checks but showed no
- * money and no failure, so nothing was recorded (`state` and `amountMinor` say what it showed);
- * `unreadable`, the read failed (an adapter's refusal that is not about identity included);
- * `foreign`, the read answered for another refund, order, currency or merchant account (the engine's
- * checks or the adapter's identity refusal). Only `booked` moved anything into the ledger.
- */
+// Only `booked` moved anything into the ledger.
 export interface VerifiedRefund {
 	id: string;
 	outcome: "booked" | "inconclusive" | "unreadable" | "foreign";
@@ -889,50 +429,28 @@ export interface VerifiedRefund {
 	amountMinor?: number;
 }
 
-/**
- * An operator's audited `verify-refunds` call (round 17): the call's own `id`, the authenticated admin
- * (`actor`), when, the operator's optional reason, and each named refund's outcome. Not evidence on
- * its own: the provider's own reads it lists as `booked` are, and the same write recorded them as any
- * reconciliation would. It moved no money: nothing is dispatched.
- */
 export interface RefundVerification {
-	/** Unique per call (a UUID). */
 	id: string;
-	/** The authenticated admin user's ID. */
 	actor: string;
-	/** ISO 8601. */
 	verifiedAt: string;
 	reason?: string;
 	refunds: VerifiedRefund[];
 }
 
 export interface Ledger {
-	/** The provider's latest accepted non-money status (`authorised`, `declined`...). */
 	status?: CanonicalStatus;
-	/** The provider closed the payment. Durable: once reported, it holds whatever arrives later. */
+	// Durable: once reported, it holds whatever arrives later.
 	closed?: true;
-	/** By ledger key (`core/ledger.ts`): provider, kind and native ID. */
 	entries: Record<string, LedgerEntry>;
 	announcedVoid?: VoidAnnouncement;
 	discrepancy?: Discrepancy;
 	incompleteRead?: IncompleteRead;
-	/** Blocks an operator resolved (`DiscrepancyResolution`), oldest first. Append-only audit. */
 	discrepancyResolutions?: DiscrepancyResolution[];
-	/** Operators' `verify-refunds` calls (`RefundVerification`), oldest first. Append-only audit. */
 	refundVerifications?: RefundVerification[];
-	/** Operators' `resolve-refund` decisions (`RefundDecision`), oldest first. Append-only audit. */
 	refundDecisions?: RefundDecision[];
-	/** Operators' `resolve-capture` decisions (`CaptureDecision`), oldest first. Append-only audit. */
 	captureDecisions?: CaptureDecision[];
-	/**
-	 * Operators' refund ownership decisions (`RefundOwnershipDecision`, round 29), oldest first.
-	 * Append-only audit; each refund's latest decision is also on its entry (`RefundEntry.owner`).
-	 */
 	refundOwnership?: RefundOwnershipDecision[];
 }
-
-// ---------------------------------------------------------------------------------------------
-// Parsing
 
 function optionalIdentityField(value: unknown): boolean {
 	return value === undefined || value === null || (typeof value === "string" && value.length > 0);
@@ -947,10 +465,6 @@ function validIdentity(value: Record<string, unknown>): boolean {
 	);
 }
 
-/**
- * `Identity.requestKeys` (round 28): absent, or beside `requestKey: null`, a list of distinct
- * non-empty keys in ascending order, each with `observed` absent or `true`.
- */
 function validRequestKeys(value: Record<string, unknown>): boolean {
 	const keys = value.requestKeys;
 	if (keys === undefined) return true;
@@ -968,7 +482,6 @@ function validRequestKeys(value: Record<string, unknown>): boolean {
 	return true;
 }
 
-/** `Identity.keyObserved`: absent, or `true` beside a string request key (round 27). */
 function validKeyObserved(value: Record<string, unknown>): boolean {
 	return (
 		value.keyObserved === undefined ||
@@ -994,11 +507,6 @@ function validEvidence(value: unknown): boolean {
 	);
 }
 
-/**
- * The provider's own success report of a refund whose stored `succeeded` is the settled figure
- * (round 24, N13-4: `StoredRefundEntry.reported`). Only beside a money state, which is what can make
- * the two differ.
- */
 function validReported(value: unknown, state: unknown): boolean {
 	if (value === undefined) return true;
 	return (
@@ -1019,7 +527,6 @@ function validReport(value: unknown): boolean {
 	);
 }
 
-/** `RefundEntry.owner` (round 29): absent, or a command ID or null, an optional key and a time. */
 function validOwner(value: unknown): boolean {
 	return (
 		value === undefined ||
@@ -1030,7 +537,6 @@ function validOwner(value: unknown): boolean {
 	);
 }
 
-/** One `Ledger.refundOwnership` record (round 29). */
 function validOwnership(value: unknown): boolean {
 	return (
 		isRecord(value) &&
@@ -1066,7 +572,6 @@ function nonEmptyString(value: unknown): boolean {
 	return typeof value === "string" && value.length > 0;
 }
 
-/** An operator decision as the money state keeps it (`RefundMoneyDecision`). */
 function validMoneyDecision(value: unknown): boolean {
 	return (
 		value === undefined ||
@@ -1083,7 +588,6 @@ function validMoneyDecision(value: unknown): boolean {
 	);
 }
 
-/** A refund's money state (`RefundMoney`), as stored: the floor never above the claim. */
 function validRefundMoney(value: unknown): boolean {
 	if (value === undefined) return true;
 	if (!isRecord(value)) return false;
@@ -1096,8 +600,7 @@ function validRefundMoney(value: unknown): boolean {
 		(value.disputed === undefined || value.disputed === true) &&
 		optionalMoney(value.resolvedMinor) &&
 		validMoneyDecision(value.decision) &&
-		// Round 20's recorded contradiction is refused, never dropped: round 21 freezes such a refund as
-		// a dispute instead, and dropping the record could release what it held for review.
+		// Refused, never dropped: dropping a recorded contradiction could release what it held.
 		value.contradiction === undefined &&
 		(omitted === undefined ||
 			(isRecord(omitted) &&
@@ -1157,8 +660,7 @@ function validEntry(key: string, entry: unknown): boolean {
 				validRequest(entry.request) &&
 				validOwner(entry.owner) &&
 				validRefundMoney(entry.money) &&
-				// Round 19's separate dispute, decision, omission and acknowledgement fields are refused,
-				// never migrated (round 20 replaced them with `money`): dropping one could release money.
+				// Pre-release money fields are refused, never dropped: dropping one could release money.
 				entry.finalSettled === undefined &&
 				entry.finalSettledFor === undefined &&
 				entry.supersededFinalSettled === undefined &&
@@ -1243,8 +745,7 @@ function validIncompleteRead(value: unknown): boolean {
 			value.generation.length > 0 &&
 			typeof value.observedAt === "string" &&
 			(value.confirmedAt === undefined || typeof value.confirmedAt === "string") &&
-			// A pre-release marker kept spending amounts here: refused, never silently dropped
-			// (dropping them would release reserved money).
+			// A pre-release marker kept spending amounts here: refused, since dropping them would release money.
 			value.unexplainedRefundedMinor === undefined &&
 			value.unexplainedVoidedMinor === undefined)
 	);
@@ -1273,7 +774,6 @@ function validUnexplained(value: unknown): boolean {
 	);
 }
 
-/** A list of distinct-or-not non-empty refund IDs (possibly empty). */
 function refundIdList(value: unknown): boolean {
 	return Array.isArray(value) && value.every((id) => typeof id === "string" && id.length > 0);
 }
@@ -1292,7 +792,6 @@ function validUnshown(value: unknown): boolean {
 	);
 }
 
-/** A block's disputed captures (`Discrepancy.captures`): the proven amount never above the claim. */
 function validCaptures(value: unknown): boolean {
 	return (
 		value === undefined ||
@@ -1311,7 +810,6 @@ function validCaptures(value: unknown): boolean {
 	);
 }
 
-/** An operator's audited capture decision (`CaptureDecision`). */
 function validCaptureDecision(value: unknown): boolean {
 	return (
 		isRecord(value) &&
@@ -1492,8 +990,7 @@ function validLedger(parsed: Record<string, unknown>): boolean {
 				validUnshown(discrepancy.unshown) &&
 				validCaptures(discrepancy.captures))) &&
 		validIncompleteRead(incompleteRead) &&
-		// A pre-release spending bound is refused, never dropped: dropping it would release the money
-		// it held (round 13 moved unexplained money onto the discrepancy block).
+		// A pre-release spending bound is refused, since dropping it would release the money it held.
 		parsed.spendingBound === undefined &&
 		(discrepancyResolutions === undefined ||
 			(Array.isArray(discrepancyResolutions) &&
@@ -1519,11 +1016,7 @@ function validLedger(parsed: Record<string, unknown>): boolean {
 	);
 }
 
-/**
- * Reads the ledger. A ledger the engine cannot read must stop money from moving, never be treated
- * as empty, so any other shape throws, including a row a pre-release build wrote (see the module
- * header).
- */
+// Any other shape throws: a ledger the engine cannot read must stop money from moving.
 export function readLedger(value?: string | null): Ledger {
 	if (!value) return { entries: {} };
 	const parsed: unknown = JSON.parse(value);
@@ -1537,21 +1030,12 @@ export function readLedger(value?: string | null): Ledger {
 	return ledger;
 }
 
-/**
- * A refund entry as stored (round 24, N13-4): `succeeded` is what the order books settled for the
- * refund (`refundView`), so a tool that sums the stored entries' `succeeded` agrees with the order's
- * columns. When the provider's own success report differs (a frozen dispute holds its floor below
- * a reported success; an operator's decision settled other than the provider reported), the report
- * itself is kept under `reported` (`reported: {}` when the provider reported no success). Reading
- * the ledger restores the report as the entry's `succeeded`, so every rule sees the provider's
- * evidence exactly as before. Rows written before round 24 carry the report in `succeeded` and no
- * `reported`; they read the same and take this shape on their next write.
- */
+// The stored `succeeded` is the settled figure, so summing stored entries agrees with the order's
+// columns. A differing provider report is kept under `reported` and restored on read.
 interface StoredRefundEntry extends RefundEntry {
 	reported?: { succeeded?: RefundEvidence };
 }
 
-/** The provider's success report back in `succeeded` (`StoredRefundEntry`). */
 function restoreReported(entry: StoredRefundEntry): void {
 	const reported = entry.reported;
 	if (!reported) return;
@@ -1582,11 +1066,7 @@ function reportKey(report: FailureReport): string {
 	return JSON.stringify([report.amountMinor, report.requestKey ?? null, report.reference ?? null]);
 }
 
-/**
- * Failure reports deduplicated and in canonical order, so equal evidence serializes identically. Two
- * reports of the same amount and identity are one report, confirmed when either confirmed its key
- * (round 27: a join, so order and repetition never matter).
- */
+// Two reports of the same amount and identity are one report, confirmed when either confirmed its key.
 function canonicalReports(reports: readonly FailureReport[]): FailureReport[] {
 	const unique = new Map<string, FailureReport>();
 	for (const report of reports) {
@@ -1608,7 +1088,6 @@ function canonicalReports(reports: readonly FailureReport[]): FailureReport[] {
 		.map(([, report]) => report);
 }
 
-/** A refund's money state with a fixed field order (`RefundMoney`). */
 function canonicalMoney(value: RefundMoney): RefundMoney {
 	const { decision, omitted, acknowledged } = value;
 	return {
@@ -1650,7 +1129,6 @@ function canonicalMoney(value: RefundMoney): RefundMoney {
 	};
 }
 
-/** Rebuilds each entry with a fixed field order, so equal ledgers serialize identically. */
 function canonical(entry: LedgerEntry): LedgerEntry {
 	switch (entry.kind) {
 		case "captured":
@@ -1695,8 +1173,6 @@ function canonical(entry: LedgerEntry): LedgerEntry {
 			};
 		case "refunded": {
 			const { open, succeeded, failed, request, announced } = entry;
-			// The stored `succeeded` is the settled figure; a differing provider report is kept beside it
-			// (round 24, N13-4: `StoredRefundEntry`).
 			const reportedMinor = succeeded?.amountMinor ?? 0;
 			const settled = entry.money ? settledMinor(refundView(entry)) : reportedMinor;
 			const stored: StoredRefundEntry = {
@@ -1995,7 +1471,6 @@ function canonicalResolution(resolution: DiscrepancyResolution): DiscrepancyReso
 	};
 }
 
-/** A block's unexplained money with a fixed field order; parts without a requirement are dropped. */
 function canonicalUnexplained(value: UnexplainedMoney | undefined): {
 	unexplained?: UnexplainedMoney;
 } {
@@ -2014,7 +1489,6 @@ function canonicalUnexplained(value: UnexplainedMoney | undefined): {
 	return { unexplained: { ...(refunds ? { refunds } : {}), ...(voids ? { voids } : {}) } };
 }
 
-/** Retained refund evidence with a fixed key and field order, so equal blocks serialize identically. */
 function canonicalRefundEvidence(evidence: Record<string, RetainedRefundEvidence> | undefined): {
 	refundEvidence?: Record<string, RetainedRefundEvidence>;
 } {
@@ -2049,7 +1523,6 @@ function canonicalRefundEvidence(evidence: Record<string, RetainedRefundEvidence
 	return Object.keys(refundEvidence).length > 0 ? { refundEvidence } : {};
 }
 
-/** An unshown hold's per-refund amounts by sorted ID (`UnshownHold.amountsMinor`). */
 function canonicalAmounts(amounts: Record<string, number> | undefined): {
 	amountsMinor?: Record<string, number>;
 } {
@@ -2063,7 +1536,6 @@ function canonicalAmounts(amounts: Record<string, number> | undefined): {
 	return { amountsMinor };
 }
 
-/** A block's disputed captures by sorted ID (`Discrepancy.captures`). */
 function canonicalCaptures(captures: Record<string, DisputedCapture> | undefined): {
 	captures?: Record<string, DisputedCapture>;
 } {
@@ -2085,7 +1557,6 @@ function canonicalCaptures(captures: Record<string, DisputedCapture> | undefined
 	return Object.keys(kept).length > 0 ? { captures: kept } : {};
 }
 
-/** Retained void amounts by sorted ID. */
 function canonicalVoidEvidence(evidence: Record<string, number> | undefined): {
 	voidEvidence?: Record<string, number>;
 } {
@@ -2099,27 +1570,14 @@ function canonicalVoidEvidence(evidence: Record<string, number> | undefined): {
 	return Object.keys(voidEvidence).length > 0 ? { voidEvidence } : {};
 }
 
-/**
- * Money one observation reported beyond the operations it listed (round 13), per kind, with the
- * reason the block will carry.
- */
 export interface UnexplainedReport {
 	refundedMinor: number;
 	voidedMinor: number;
 	reason: string;
 }
 
-/**
- * Raises or extends the block's unexplained-money hold (`UnexplainedHold`) with one report, given the
- * money the ledger books once the report's own listed operations are applied (`booked`). Per kind
- * with unexplained money, the requirement becomes the booked money plus the unexplained amount, and
- * only ever rises. A requirement beyond the order's amount (`ceiling`) or beyond exact integer range
- * is stored capped at `Number.MAX_SAFE_INTEGER` with `exceedsCeiling` (round 14, important 5), so an
- * impossible report always leaves a block the operator can resolve. When a part rises the block takes
- * this report's reason and a new generation (a pass planned before can never clear it), keeping every
- * ID and evidence it already required; a standing block is created if none stands. Returns whether
- * anything rose; otherwise the ledger is unchanged, so repeated identical reads write nothing.
- */
+// The requirement only rises. One beyond the order's amount or exact integer range is stored capped,
+// with `exceedsCeiling`. A rise mints a new generation, so a pass planned before can never clear it.
 export function raiseUnexplained(
 	ledger: Ledger,
 	booked: { refunded: number; voided: number },
@@ -2164,10 +1622,6 @@ export function cloneLedger(ledger: Ledger): Ledger {
 	return readLedger(writeLedger(ledger));
 }
 
-// ---------------------------------------------------------------------------------------------
-// Recording reports
-
-/** One provider report about one operation, already validated at its read boundary. */
 export type LedgerFact =
 	| { kind: "captured"; id: string; amountMinor: number }
 	| {
@@ -2176,15 +1630,12 @@ export type LedgerFact =
 			amountMinor: number;
 			state: PaymentRefundState;
 			requestKey?: string;
-			/** The report only observed `requestKey` (`Identity.keyObserved`, round 27). */
 			keyObserved?: true;
 			reference?: string;
-			/** The engine request this report was attributed to (a command's own reply). */
 			request?: RefundRequest;
 	  }
 	| { kind: "voided"; id: string; amountMinor?: number };
 
-/** Merges two reports of one identity field: equal values agree, different values conflict. */
 function mergeField(
 	a: string | null | undefined,
 	b: string | null | undefined,
@@ -2194,10 +1645,6 @@ function mergeField(
 	return null;
 }
 
-/**
- * The union of two key report sets (`Identity.requestKeys`): a key is confirmed once any report
- * confirmed it. Sorted by key, so equal evidence serializes identically.
- */
 function joinKeys(a: readonly ReportedKey[], b: readonly ReportedKey[]): ReportedKey[] {
 	const observed = new Map<string, boolean>();
 	for (const reported of [...a, ...b])
@@ -2207,14 +1654,7 @@ function joinKeys(a: readonly ReportedKey[], b: readonly ReportedKey[]): Reporte
 		.map(([key, only]) => ({ key, ...(only ? { observed: true as const } : {}) }));
 }
 
-/**
- * Merges two identities. References agree or conflict (`mergeField`). Request keys are the set every
- * report stated (round 28, engine blocker 1): one key is the identity's key, observed
- * (`Identity.keyObserved`, round 27) while no report confirmed it; two or more disagree, so the key is
- * `null` and every key is kept with its strength (`Identity.requestKeys`), never erased. A side
- * already `null` without a recorded key set (a row written before round 28) keeps the key `null`.
- * A join over sets, so the order and repetition of reports never change the result.
- */
+// Two or more distinct keys set the key to `null` and keep every key with its strength.
 export function mergeIdentity(a: Identity, b: Identity): Identity {
 	const reference = mergeField(a.reference, b.reference);
 	const keys = joinKeys(reportedKeys(a), reportedKeys(b));
@@ -2242,12 +1682,7 @@ function mergeEvidence(
 	};
 }
 
-/**
- * Merges an attribution that evidence reports. Equal keys agree. A derived (`inferred`) one gives
- * way to evidence. Two different commands reported for one operation are a dispute (`null`): the
- * money is booked once, and neither command may use the operation as proof, whichever arrived
- * first.
- */
+// Two different commands reported for one operation are a dispute (`null`), whichever arrived first.
 export function mergeRequest(
 	current: RefundRequest | null | undefined,
 	reported: RefundRequest,
@@ -2260,11 +1695,7 @@ export function mergeRequest(
 	return current.key === reported.key ? current : null;
 }
 
-/**
- * Records one report in the ledger. Every merge is a join: amounts take the largest report, an
- * explicit void amount wins over a status-only report, identities agree or conflict, and failure
- * reports are kept whole. So the order and repetition of reports never change the result.
- */
+// Every merge is a join, so the order and repetition of reports never change the result.
 export function recordFact(ledger: Ledger, key: string, fact: LedgerFact): void {
 	const existing = ledger.entries[key];
 	switch (fact.kind) {
@@ -2326,31 +1757,16 @@ export function recordFact(ledger: Ledger, key: string, fact: LedgerFact): void 
 	}
 }
 
-// ---------------------------------------------------------------------------------------------
-// Derived refund state
-
 export interface RefundView {
 	state: PaymentRefundState;
-	/** Settled (succeeded) or reserved (pending, unknown) money; 0 for a failure. */
 	amountMinor: number;
-	/**
-	 * The largest amount any live report gave (or, with none, any failure report), or the claim its
-	 * money state holds when larger: what the refund asked to move. For a live refund this is what it
-	 * settles, reserves or released in all.
-	 */
 	requestedMinor: number;
-	/**
-	 * Part of a refund that succeeded for less than it claims, still reserved: the provider may yet
-	 * report the rest settled (a more complete report), and nothing proved the rest failed (P-E).
-	 */
+	// Still reserved: nothing proved the rest failed (P-E).
 	remainderMinor: number;
-	/** What a failure or a resolution released: the whole request, or the unsettled rest of it. */
 	releasedMinor: number;
-	/** The identity the provider reported for the evidence that decides the state. */
 	identity: Identity;
 }
 
-/** The identity an attribution stands for: the command's key and reference; a dispute conflicts. */
 export function requestIdentity(request: RefundRequest | null | undefined): Identity {
 	if (request === undefined) return {};
 	if (request === null) return { requestKey: null };
@@ -2360,11 +1776,6 @@ export function requestIdentity(request: RefundRequest | null | undefined): Iden
 	};
 }
 
-/**
- * Whether two reports may describe the same request: their request keys agree when both carry one,
- * otherwise their references agree when both carry one. A conflicted (`null`) field agrees with
- * nothing.
- */
 export function sameRequest(a: Identity, b: Identity): boolean {
 	if (a.requestKey !== undefined && b.requestKey !== undefined)
 		return a.requestKey !== null && a.requestKey === b.requestKey;
@@ -2373,19 +1784,8 @@ export function sameRequest(a: Identity, b: Identity): boolean {
 	return true;
 }
 
-/**
- * A refund's state: its provider evidence (`evidenceView`) under its money state (`RefundMoney`,
- * round 20). Without a money state the evidence decides alone, as it always did: money outranks a
- * failure report, and a failure releases only when one report suffices on its own (consistent
- * evidence: a contradiction freezes the refund first, `money-state.ts`). With one:
- *
- * - disputed (round 21, frozen): the floor is settled and the rest of the claim above what an
- *   operator already decided is reserved, whatever terminal reports the entry holds;
- * - decided (`resolvedMinor`): the floor is settled and the rest of the decided claim is released;
- *   evidence beyond it disputes the refund again before it is read here;
- * - otherwise the evidence decides, with a `partial` decision's exact-match release (P6), and never
- *   below the floor.
- */
+// The provider evidence under the refund's money state. Disputed: the floor is settled and the claim
+// above any decided part is reserved. Decided: the rest of the decided claim is released.
 export function refundView(entry: RefundEntry): RefundView {
 	const state = entry.money;
 	if (!state) return evidenceView(entry);
@@ -2402,15 +1802,10 @@ export function refundView(entry: RefundEntry): RefundView {
 	return resolvedView(entry, state.floorMinor, claimMinor, resolved);
 }
 
-/** The most any live report (open or settled) of the refund claimed. */
 export function liveClaim(entry: Pick<RefundEntry, "open" | "succeeded">): number {
 	return Math.max(entry.open?.amountMinor ?? 0, entry.succeeded?.amountMinor ?? 0);
 }
 
-/**
- * A disputed claim (round 21, frozen): the floor settled, and the claim above both the floor and the
- * claim an earlier operator decision covered (`decided`) reserved; nothing released.
- */
 function disputedView(
 	entry: RefundEntry,
 	floor: number,
@@ -2441,12 +1836,7 @@ function disputedView(
 	};
 }
 
-/**
- * A decided claim (`RefundMoney.resolvedMinor`): the floor settled and the rest of the decided claim
- * released. Round 21: evidence beyond the decision disputes the refund again (`money-state.ts`), so a
- * claim above the decided one is only ever reserved, never released by a failure report here (a
- * failure first seen before the decision cannot release newer money).
- */
+// A claim above the decided one is only reserved, never released by a failure report here.
 function resolvedView(
 	entry: RefundEntry,
 	floor: number,
@@ -2485,7 +1875,6 @@ function resolvedView(
 	};
 }
 
-/** `view` never settling less than `floor` (`RefundMoney.floorMinor`): settled money never goes down. */
 function withFloor(view: RefundView, floor: number): RefundView {
 	const settled = view.state === "succeeded" ? view.amountMinor : 0;
 	if (settled >= floor) return view;
@@ -2503,13 +1892,6 @@ function withFloor(view: RefundView, floor: number): RefundView {
 	};
 }
 
-// ---------------------------------------------------------------------------------------------
-// The money state's helpers (round 20; its transitions live in `money-state.ts`, round 21)
-
-/**
- * The refund's money state, created from what it books now when it has none (round 20): the floor is
- * what it settles, the claim what it asks for in all, under a new generation.
- */
 export function ensureRefundMoney(entry: RefundEntry, mint: () => string): RefundMoney {
 	if (entry.money) return entry.money;
 	const view = refundView(entry);
@@ -2522,11 +1904,7 @@ export function ensureRefundMoney(entry: RefundEntry, mint: () => string): Refun
 	return entry.money;
 }
 
-/**
- * Drops a money state that carries nothing the evidence does not already say (round 20): no dispute,
- * resolution, decision, contradiction, omission or acknowledgement, and a floor the evidence books
- * anyway. The stored shape of an ordinary refund stays its evidence alone.
- */
+// The stored shape of an ordinary refund stays its evidence alone.
 export function pruneRefundMoney(entry: RefundEntry): void {
 	const state = entry.money;
 	if (!state) return;
@@ -2542,38 +1920,22 @@ export function pruneRefundMoney(entry: RefundEntry): void {
 	if (settledMinor(evidenceView(plain)) >= state.floorMinor) delete entry.money;
 }
 
-/** The settled money a refund view books. */
 export function settledMinor(view: Pick<RefundView, "state" | "amountMinor">): number {
 	return view.state === "succeeded" ? view.amountMinor : 0;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Plan identity (round 19, engine blockers 1 and 6, important 4; round 20, blockers 5 and 8)
-
-/**
- * One refund as the ledger a read planned against booked it: the identity a directive of that read
- * (a dispute resolution, an omission, an unshown-refund raise or clear) carries, so the guarded write
- * can tell whether newer state arrived after the read was planned.
- */
+// Lets the guarded write tell whether newer state arrived after the read was planned.
 export interface PlannedRefund {
-	/** Its state (`refundView`). */
 	state: PaymentRefundState;
-	/** The settled money it booked (0 unless the view is `succeeded`). */
 	settledMinor: number;
-	/** What it claimed in all (`RefundView.requestedMinor`). */
 	claimMinor: number;
-	/** Its money generation (`RefundMoney.generation`), when it had a money state. */
 	generation?: string;
-	/** Its claim was disputed (`RefundMoney.disputed`). */
 	disputed?: true;
-	/** The settled amount an operator acknowledged as unshown (`RefundAcknowledgement`), if any. */
 	acknowledgedMinor?: number;
 }
 
-/** Every refund a planned ledger records, by native ID (`PlannedRefund`). */
 export type RefundPlan = ReadonlyMap<string, PlannedRefund>;
 
-/** The plan identity of every refund `ledger` records. */
 export function refundPlan(ledger: Ledger): Map<string, PlannedRefund> {
 	const plan = new Map<string, PlannedRefund>();
 	for (const entry of Object.values(ledger.entries)) {
@@ -2596,70 +1958,38 @@ function plannedRefund(entry: RefundEntry): PlannedRefund {
 	};
 }
 
-/**
- * Whether a refund the planned ledger booked settled (`PlannedRefund.settledMinor`) is still expected
- * of a complete read: not acknowledged by an operator, or booked above what was acknowledged (round
- * 19, important 3: a cumulative refund ID that grew is checked again).
- */
+// A cumulative refund ID that grew past its acknowledgement is expected again.
 export function expectedOfRead(planned: PlannedRefund): boolean {
 	return planned.settledMinor > (planned.acknowledgedMinor ?? 0);
 }
 
-/** Whether an entry's unshown acknowledgement still covers everything it books settled. */
 export function acknowledgementCovers(entry: RefundEntry): boolean {
 	const acknowledged = entry.money?.acknowledged;
 	if (!acknowledged) return false;
 	return settledMinor(refundView(entry)) <= acknowledged.amountMinor;
 }
 
-/**
- * What a complete order read showed of the order's refunds (F11-1), for the reducer's unshown-refund
- * check (`unshownRefunds`). Only a reconciliation's own complete read reports it, with the plan
- * identity of the ledger it planned against (`planned`, round 19): the read was planned against those
- * refunds (the adapter had them as its `knownRefunds` hint), so a refund booked after the read started
- * is never expected of it, and a refund that grew after it started is expected only at the amount the
- * plan booked.
- */
+// A refund booked after the read started is never expected of it, and one that grew since is expected
+// only at the planned amount.
 export interface ShownRefunds {
-	/** Every refund operation the read listed, in any state. */
 	refunds: ReadonlyArray<{ id: string; state: PaymentRefundState; amountMinor: number }>;
-	/** The read's settled refunded total. */
 	refundedMinor: number;
-	/** Every refund the planned ledger recorded (`refundPlan`). */
 	planned: RefundPlan;
-	/** The provider order the read describes, for the hold's reason. */
 	providerOrderId: string;
-	/**
-	 * Every read of the pass was complete (round 21, blocker 7: no gap, no bound, no failed read, no
-	 * discrepancy anywhere in it, not just in the order read). Only such a read marks an omission or
-	 * drops a standing unshown-refund hold; any complete order read may raise one.
-	 */
+	// Only a whole pass marks an omission or drops a standing unshown hold.
 	whole?: true;
 }
 
-/** The settled refunds complete reads did not show, and their shortfall (`UnshownHold`). */
 export interface UnshownReport {
 	refundIds: string[];
 	shortfallMinor: number;
 }
 
-/**
- * Which settled refunds complete reads did not show (F11-1), or undefined when no read reports what
- * it showed. Judged against the plan the reads carry (round 19, important 4), or against `plan` when
- * given (the guarded write checks the ledger it found too, before it drops a standing hold). A refund
- * the plan booked settled (`PlannedRefund.settledMinor`) and still expects (`expectedOfRead`), not
- * acknowledged since in `ledger` or in the same write, is short when no read shows that settled money:
- * it omits the refund, or shows a smaller success, a failure, or an open state below the planned
- * amount. A read that still shows the planned amount pending is lagging, not short (states may lag
- * toward pending). An acknowledged part (`UnshownAcknowledgement`) counts as shown. `shortfallMinor` is
- * the larger of the per-refund shortfall and the amount by which the expected settled money exceeds
- * the largest settled total a read reported (with the lagging refunds counted as shown). An empty
- * report (no ID, no shortfall) means the reads showed every refund they were expected to.
- */
+// A read that still shows the planned amount pending is lagging, not short. An empty report means
+// every expected refund was shown.
 export function unshownRefunds(
 	ledger: Ledger,
 	reads: readonly ShownRefunds[],
-	/** Refunds acknowledged in the same write (an operator's lift), treated as acknowledged. */
 	acknowledged: ReadonlySet<string> = new Set(),
 	plan?: RefundPlan,
 ): UnshownReport | undefined {
@@ -2711,7 +2041,6 @@ export function unshownRefunds(
 	return { refundIds: refundIds.sort(), shortfallMinor: Math.max(perRefund, aggregate) };
 }
 
-/** The identity a refund's live reports and its attributed request stand for together. */
 export function liveIdentityOf(entry: RefundEntry): Identity {
 	const { open, succeeded } = entry;
 	return mergeIdentity(
@@ -2723,16 +2052,11 @@ export function liveIdentityOf(entry: RefundEntry): Identity {
 	);
 }
 
-/**
- * A refund's state from its evidence alone (`refundView` without the money state), with an operator's
- * `partial` decision (P6) when one applies: it releases the unsettled rest only while the recorded
- * success is exactly the amount the operator verified, and only up to the claim it covered.
- */
 export function evidenceView(entry: RefundEntry, partial?: RefundMoneyDecision): RefundView {
 	const { open, succeeded, failed } = entry;
 	const live = open || succeeded;
-	// What was asked for: the live reports' amount. A failure report never raises it, so a failure
-	// larger than the open refund is not evidence about it.
+	// A failure report never raises what was asked for, so a failure larger than the open refund is not
+	// evidence about it.
 	const requestedMinor = live
 		? Math.max(open?.amountMinor ?? 0, succeeded?.amountMinor ?? 0)
 		: Math.max(0, ...(failed ?? []).map((report) => report.amountMinor));
@@ -2745,9 +2069,8 @@ export function evidenceView(entry: RefundEntry, partial?: RefundMoneyDecision):
 				(rest > 0 && report.amountMinor === rest)) &&
 			sameRequest(report, liveIdentity),
 	);
-	// An operator's word that the partial success is final releases the rest only while the recorded
-	// success is exactly the amount they verified (P6), and only up to the request the decision covered
-	// (round 19, engine blocker 3): a later, larger request keeps the uncovered part reserved.
+	// The operator's word releases the rest only while the recorded success is exactly what they verified
+	// (P6), and only up to the request the decision covered.
 	const decided = partial?.settledMinor;
 	const covered = Math.min(requestedMinor, partial?.coveredMinor ?? 0);
 	if (succeeded) {
@@ -2791,24 +2114,15 @@ export function isOpenRefund(view: Pick<RefundView, "state">): boolean {
 	return view.state === "pending" || view.state === "unknown";
 }
 
-/** Whether a refund still reserves money a read could settle: open, or a partial success's rest. */
 export function hasOpenMoney(view: Pick<RefundView, "state" | "remainderMinor">): boolean {
 	return isOpenRefund(view) || view.remainderMinor > 0;
 }
 
-/** Whether a refund settles or reserves money (anything but a failure). */
 export function isLiveRefund(view: Pick<RefundView, "state">): boolean {
 	return view.state !== "failed";
 }
 
-// ---------------------------------------------------------------------------------------------
-// Derived balances and status
-
-/**
- * Refund money engine commands claim: unresolved refund commands, operator refund holds, and
- * completed refund commands whose attribution by merchant reference is no longer unique (`unproven`,
- * recomputed on every write), which are reserved again beside the money their operations book.
- */
+// Completed commands whose reference attribution is no longer unique (`unproven`) are reserved again.
 export function claimedRefundMinor(journal: readonly JournalEntry[]): number {
 	let claimed = 0;
 	for (const entry of journal) {
@@ -2824,45 +2138,20 @@ export function claimedRefundMinor(journal: readonly JournalEntry[]): number {
 
 export interface Money {
 	captured: number;
-	/**
-	 * Booked capture a standing capture dispute does not prove (round 21, `Discrepancy.captures`): per
-	 * disputed capture, what the order books above `provenMinor` (booked before the dispute was known).
-	 * It stays booked, but is not refundable while the dispute stands.
-	 */
+	// Stays booked, but is not refundable while the dispute stands.
 	unprovenCaptured: number;
-	/** Succeeded refunds. */
 	refunded: number;
-	/** Refunds the provider reports pending or unknown, and the unproven rest of partial successes. */
 	pendingRefund: number;
-	/** Reversals booked: what the voids asked for, up to what the payment still held. */
 	voided: number;
-	/** An authorisation released by a void, beyond what was captured. */
 	canceled: number;
-	/** Refund money engine commands claim (`claimedRefundMinor`). */
 	claimed: number;
-	/** What the voids ask to reverse; `Infinity` for a reversal reported only through status. */
 	voidRequested: number;
-	/** The money booked to each void, by ledger key. */
 	voidShares: Map<string, number>;
-	/** The provider reported a reversal. */
 	reversed: boolean;
 }
 
-/**
- * The order's money from its ledger and commands. Succeeded refunds, open refunds and engine claims
- * count first; voids are booked up to what remains, explicit amounts in ledger-key order. A
- * status-only void reverses the rest, unless an explicit void amount is known, which wins. While
- * an open refund or a claim keeps part of a void unbooked, that reservation keeps the order
- * scheduled; once it fails or is released, the void books the rest with no new report.
- */
-/**
- * Refund money reserved for refunds the provider still shows open (pending or unknown) that no
- * operator decision can release today (round 27, engine blocker 6). `resolve-refund` releases a
- * disputed refund, an omitted one (a complete pass no longer showed it at its claim), and the unsettled
- * rest of a partial success; it never releases an open refund the provider still shows open and
- * nothing disputes. Only the provider's settlement or failure moves that money, so a capture decision
- * treats it like settled refunds (`captureFixedFloor`).
- */
+// Open refunds no operator decision can release today: only the provider's settlement or failure
+// moves that money.
 export function providerHeldRefundMinor(ledger: Ledger): number {
 	let held = 0;
 	for (const entry of Object.values(ledger.entries)) {
@@ -2933,8 +2222,8 @@ export function deriveMoney(
 		refunded,
 		pendingRefund,
 		voided,
-		// A reversal releases whatever was never captured. It implies the payment was authorised, so
-		// this does not wait for an authorised status report, which may arrive late or never.
+		// A reversal releases whatever was never captured. It implies the payment was authorised, so this does
+		// not wait for an authorised status report, which may arrive late or never.
 		canceled: reversed ? Math.max(0, order.amountMinor - captured) : 0,
 		claimed,
 		voidRequested,
@@ -2943,11 +2232,8 @@ export function deriveMoney(
 	};
 }
 
-/**
- * The money an unexplained-money requirement counts as booked (round 13): succeeded refunds, and the
- * reversals booked from explicit amounts. A reversal booked from a `voided` status alone books
- * whatever remains, so counting it would put the requirement beyond reach; it is left out.
- */
+// A reversal booked from a `voided` status alone books whatever remains, so counting it would put the
+// requirement out of reach.
 export function bookedForRequirement(
 	ledger: Ledger,
 	money: Pick<Money, "refunded" | "voidShares">,
@@ -2960,7 +2246,6 @@ export function bookedForRequirement(
 	return { refunded: money.refunded, voided };
 }
 
-/** Statuses money never implies: the provider reports them, and the ledger keeps the latest. */
 const PROVIDER_STATUSES: ReadonlySet<string> = new Set([
 	"new",
 	"approved",
@@ -2976,12 +2261,8 @@ export function isProviderStatus(status: string): boolean {
 	return PROVIDER_STATUSES.has(status);
 }
 
-/**
- * The order's status: a pure function of its facts, whatever order they arrived in. Precedence,
- * first match wins: a reversal makes it `voided`, whatever was refunded beside it; a provider
- * `closed` report (durable) makes it `closed`; then refunds, then captures decide; with no money
- * the provider's latest status stands.
- */
+// Precedence: a reversal, then a durable `closed`, then refunds, then captures, then the provider's
+// latest status.
 export function deriveStatus(
 	order: { amountMinor: number; status: string },
 	ledger: Ledger,
@@ -3002,18 +2283,8 @@ export function deriveStatus(
 	return ledger.status ?? (isProviderStatus(order.status) ? order.status : "new");
 }
 
-// ---------------------------------------------------------------------------------------------
-// Callback IDs
-
-/**
- * A callback ID for a money operation: `<provider>:<kind>:<native ID>[:<event>][:<n>]`, every
- * variable segment percent-encoded, so no segment contains `:`. For a capture or a refund the first
- * announcement of a booking has no last segment and each follow-up carries the cumulative total it
- * brings the booking to, which only grows. A `voided` callback reports the order's booked void
- * total, which can fall as well as rise, so its follow-ups carry their sequence number instead.
- * Either way every ID is unique. Order callbacks (`orderCallbackId`) have their own shape, and no
- * native ID or order reference can make one collide with another.
- */
+// Capture and refund follow-ups carry the cumulative total, which only grows. `voided` follow-ups carry
+// a sequence number, since the void total can fall. Segments are percent-encoded, so no IDs collide.
 export function operationCallbackId(
 	providerId: string,
 	kind: LedgerEntry["kind"],
@@ -3030,11 +2301,6 @@ export function operationCallbackId(
 	].join(":");
 }
 
-/**
- * `<provider>:<order reference>:v<version>:<status|"status">`, for the status callbacks one order
- * version owes. Its last segment is a word, never an amount or a refund event, so it cannot equal
- * an operation's callback ID.
- */
 export function orderCallbackId(
 	providerId: string,
 	orderReferenceId: string,

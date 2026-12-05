@@ -1,14 +1,8 @@
-/**
- * Public shapes of the Tap Payments v2 objects and requests the adapter uses.
- *
- * Declared as plain interfaces, not inferred from the zod schemas, so the published declarations
- * compile against zod 3 and 4 alike. The client's method signatures tie each interface to its
- * schema at build time. Response objects keep an index signature because Tap adds fields often.
- */
+// Plain interfaces, not z.infer, so the published declarations compile against zod 3 and 4.
 
 /** Tap sends amounts as JSON numbers in major units; numeric strings are accepted defensively. */
 export type TapAmount = number | string;
-/** Millisecond timestamps arrive as strings (`transaction.created`, refund `created`) or numbers. */
+/** Millisecond timestamps, sent as strings or numbers. */
 export type TapTimestamp = number | string;
 export type TapCode = number | string;
 
@@ -132,8 +126,6 @@ export interface TapAuthorizeList extends TapListEnvelope {
 	authorizes: TapCharge[];
 }
 
-// Requests --------------------------------------------------------------------------------------
-
 export interface TapPhone {
 	country_code: string;
 	number: string;
@@ -177,10 +169,7 @@ export interface TapCreateAuthorizeRequest extends TapCreateChargeRequest {
 	auto?: { type: "VOID" | "CAPTURE" | "AUTO"; time: number };
 }
 
-/**
- * A capture body: a charge whose `source.id` is the `auth_…` ID, which `TapClient.captureAuthorize`
- * sets. Tap answers it immediately, with no hosted page, so `redirect` is optional.
- */
+/** A capture body: a charge whose `source.id` is the `auth_…` ID; `redirect` is optional. */
 export interface TapCaptureChargeRequest
 	extends Omit<TapCreateChargeRequest, "source" | "redirect"> {
 	redirect?: TapUrl;

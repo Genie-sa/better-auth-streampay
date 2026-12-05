@@ -51,20 +51,13 @@ export const gccPaymentsSchema = {
 			redirectUrls: { type: "string", required: false, input: false, returned: false },
 			/** Allowlisted support summary of the last provider snapshot. Never a raw provider object. */
 			providerSummary: { type: "string", required: false, input: false, returned: false },
-			/** The order's one provider checkout: request identity, create result and hook claim. */
 			checkoutAttempt: { type: "string", required: false, input: false, returned: false },
 			moneyCommands: { type: "string", required: false, input: false, returned: false },
-			/**
-			 * The money ledger: the latest known state of every provider operation, by native ID. The
-			 * balance and status columns are derived from it and the money commands.
-			 */
+			/** The money ledger by native operation ID. The balance and status columns derive from it. */
 			appliedOperations: { type: "string", required: false, input: false, returned: false },
 			callbacks: { type: "string", required: false, input: false, returned: false },
-			/** When merchant callbacks are owed and due; null when none are. */
 			callbacksDueAt: { type: "date", required: false, input: false, index: true },
-			/** When the order next needs a provider re-read; null when nothing can change it. */
 			nextReconcileAt: { type: "date", required: false, input: false, index: true },
-			/** Consecutive sweeper re-reads that changed nothing or failed, for backoff. */
 			reconcileAttempts: { type: "number", required: true, defaultValue: 0, input: false },
 			version: { type: "number", required: true, defaultValue: 0, input: false },
 			createdAt: { type: "date", required: true, input: false, index: true },

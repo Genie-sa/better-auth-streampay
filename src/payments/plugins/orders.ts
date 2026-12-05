@@ -1,7 +1,7 @@
 import type { GenericEndpointContext, Where } from "better-auth";
 import { APIError, createAuthEndpoint, sessionMiddleware } from "better-auth/api";
 import { z } from "zod";
-import { PAYMENT_ERROR_CODES } from "../core/errors";
+import { errorMessage, PAYMENT_ERROR_CODES } from "../core/errors";
 import type { PaymentProvider } from "../core/provider";
 import type { PublicSchema } from "../core/schema";
 import type { PaymentOrderState } from "../core/types";
@@ -18,8 +18,6 @@ import {
 	refreshQuerySchema,
 } from "./shared";
 
-export { publicRemote } from "./public-order";
-
 function notFound(): APIError {
 	return new APIError("NOT_FOUND", {
 		message: PAYMENT_ERROR_CODES.ORDER_NOT_FOUND.message,
@@ -27,10 +25,7 @@ function notFound(): APIError {
 	});
 }
 
-/**
- * Re-reads the provider for an order and applies the answer. Read paths never fail because the
- * provider is down: they fall back to stored state.
- */
+/** Re-reads the provider for an order and applies the answer, falling back to stored state on failure. */
 export async function refreshOrder(
 	ctx: GenericEndpointContext,
 	engine: PaymentEngine,
@@ -45,8 +40,7 @@ export async function refreshOrder(
 	}
 	try {
 		const reconciled = await reconcileOrder(ctx, engine, provider, order, order.providerOrderId);
-		// Round 27 (engine blocker 1): a pending command whose key the read only observed is confirmed by
-		// the sweep's own lookup before it settles; the read alone never completes it.
+		// A pending command whose key the read only observed is confirmed by the lookup before it settles.
 		const confirmed = await confirmObservedCommands(
 			ctx,
 			{ engine, provider, options },
@@ -57,7 +51,7 @@ export async function refreshOrder(
 		return { order: confirmed, remote: reconciled.remote };
 	} catch (error) {
 		ctx.context.logger.warn(
-			`gcc-payments: refresh of order ${order.id} failed; serving stored state: ${error instanceof Error ? error.message : error}`,
+			`gcc-payments: refresh of order ${order.id} failed; serving stored state: ${errorMessage(error)}`,
 		);
 		await deliverCallbacksQuietly(ctx, engine, order);
 		return { order };

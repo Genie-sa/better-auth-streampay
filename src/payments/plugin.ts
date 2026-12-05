@@ -79,8 +79,8 @@ export const gccPayments = <
 				max: 30,
 				pathMatcher: (path: string) => path.startsWith("/gcc-payments/admin/"),
 			},
-			// Webhooks arrive from a handful of provider IPs and are authenticated; a per-IP limit
-			// would only drop legitimate bursts, so this rule lifts Better Auth's default for them.
+			// Webhooks are authenticated and come from a few provider IPs, so a per-IP limit would only
+			// drop bursts.
 			{
 				window: 60,
 				max: Number.MAX_SAFE_INTEGER,

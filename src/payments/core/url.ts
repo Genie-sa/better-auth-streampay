@@ -1,8 +1,3 @@
-/**
- * Absolute URL type and check, with no dependency: the provider contract and
- * `./payments/server-client` name `AbsoluteUrl`, and their declarations must not import Zod. The
- * Zod schemas built on it live in `url-schema.ts`.
- */
 export type AbsoluteUrl = `http://${string}` | `https://${string}`;
 
 export function isAbsoluteUrl(value: string): value is AbsoluteUrl {

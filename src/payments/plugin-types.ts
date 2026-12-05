@@ -24,21 +24,14 @@ export interface PaymentOptions<
 	out Subs extends readonly PaymentSubPlugin[] = readonly PaymentSubPlugin[],
 > {
 	providers: Providers;
-	/**
-	 * Builds the payer details sent to the provider. Defaults to the Better Auth user's name and
-	 * email. Fields the browser sends in `customer` override the mapped ones.
-	 */
+	/** Builds the payer details sent to the provider. Defaults to the user's name and email. */
 	mapUserToCustomer?: MapUserToCustomer;
 	/** Where providers send notifications. Defaults to `${baseURL}/gcc-payments/webhooks/:provider`. */
 	notificationUrlBuilder?: (provider: string, baseURL: string) => string;
 	use: Subs;
 }
 
-/**
- * State the sub-plugins share at runtime. `webhooks()` registers the merchant callbacks here, so
- * every path that reconciles an order (webhook, return redirect, order refresh, admin command,
- * sweeper) records and delivers the same callbacks.
- */
+/** State the sub-plugins share at runtime, such as the merchant callbacks `webhooks()` registers. */
 export interface PaymentEngine {
 	callbacks: PaymentCallbacks | undefined;
 	onPayload?: (ctx: WebhookPayloadContext) => Promise<void> | void;

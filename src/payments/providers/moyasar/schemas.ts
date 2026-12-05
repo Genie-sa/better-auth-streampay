@@ -1,38 +1,18 @@
 import { z } from "zod";
 import { isAbsoluteUrl } from "../../core/url";
 
-/**
- * Zod schemas for the Moyasar API. Internal: the public types live in `./types`, so the published
- * declarations never depend on zod's own types. They are strict on the fields the adapter relies
- * on and tolerant of everything else (`z.object` strips unknown keys from the parsed value; the adapter
- * keeps the untouched response as `raw`). Only APIs shared by zod 3 and 4 are used, because zod is
- * a `^3 || ^4` peer dependency. Shapes were recorded from the test entity on 2026-12-02;
- * see `docs/providers/moyasar.md`.
- */
-
-/** Moyasar object IDs (invoices, payments, webhooks) are UUIDs. */
 export const MOYASAR_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * Whether `id` has the shape of a Moyasar object ID (`MOYASAR_ID_PATTERN`). Only such an ID becomes a
- * native operation ID or discrepancy evidence: a malformed response can put anything in `id` (a
- * private URL), and those IDs are stored and shown (review round 12, nit 3).
- */
+/** Only an ID of this shape is stored: a malformed response can put anything in `id`. */
 export function isMoyasarId(id: unknown): id is string {
 	return typeof id === "string" && MOYASAR_ID_PATTERN.test(id);
 }
 
 const minorAmount = z.number().int().nonnegative();
 const nullableString = z.string().nullable().optional();
-/** Moyasar metadata is a flat string map, or `null` when none was set. */
 const metadataSchema = z.record(z.string(), z.string()).nullable().optional();
 
-/**
- * Payment statuses the adapter knows. Anything newer is rejected explicitly, because an unknown
- * status could be money the adapter cannot see. `abandoned` and `canceled` are attempts the payer
- * left or cancelled on the hosted page (the `payment_abandoned` / `payment_canceled` events): no
- * money moved, and the invoice stays payable.
- */
+/** An unknown status is rejected: it could be money the adapter cannot see. */
 export const MOYASAR_PAYMENT_STATUSES = [
 	"initiated",
 	"paid",
@@ -48,11 +28,7 @@ export const MOYASAR_PAYMENT_STATUSES = [
 ] as const;
 export type MoyasarPaymentStatus = (typeof MOYASAR_PAYMENT_STATUSES)[number];
 
-/**
- * Invoice statuses. Sandbox-verified: `on_hold` also covers a card payment that is still in 3DS,
- * not only a pending SADAD bill, and an invoice stays `initiated` while its payment is merely
- * `authorized` or `captured` (manual capture), so the payment, not the invoice, carries the money.
- */
+/** `on_hold` also covers 3DS; a manually captured payment leaves its invoice `initiated`. */
 export const MOYASAR_INVOICE_STATUSES = [
 	"initiated",
 	"on_hold",
@@ -116,12 +92,6 @@ export const moyasarInvoiceSchema = z.object({
 	payments: z.array(moyasarPaymentSchema).optional(),
 });
 
-/**
- * The create response (`POST /v1/invoices`). A Moyasar invoice ID is a UUID; the create response's
- * ID is checked as one because the adapter writes it to its checkout log, and a malformed response
- * must not put whatever it holds there (review round 11, nit 1). Reads keep the plain check: their
- * IDs are compared with the requested one before anything else uses them.
- */
 export const moyasarCreatedInvoiceSchema = moyasarInvoiceSchema.extend({
 	id: z.string().regex(MOYASAR_ID_PATTERN),
 });
@@ -164,8 +134,6 @@ export const moyasarAvailableEventsSchema = z.object({
 });
 
 export const moyasarMessageSchema = z.object({ message: z.string().optional() });
-
-// Request bodies. Validated before dispatch, so a bad request is a definitive rejection.
 
 const metadataKey = z.string().min(1).max(40);
 const metadataValue = z.string().max(500);
@@ -211,18 +179,12 @@ export const moyasarCreateWebhookRequestSchema = z
 		http_method: z.enum(["post", "put", "patch"]),
 		url: absoluteUrl,
 		shared_secret: z.string().min(1),
-		/** Omit (or send `[]`) for a global webhook that receives every current and future event. */
+		/** Omit or send `[]` for a global webhook that gets every event. */
 		events: z.array(z.string().min(1)).optional(),
 	})
 	.strict();
 
-/**
- * A webhook verification code, the same rule inbound (the `webhook_verification` event) and
- * outbound (`POST /v1/webhooks/:id/verify`). Moyasar documents 6 digits, but it owns the format and
- * checks the code itself; a stricter local pattern could only reject a genuine code, and the
- * verification event is sent once and never retried. The delivery is already authenticated by the
- * shared secret, so only emptiness and a sane length are checked.
- */
+/** Moyasar owns the code format and never resends it, so only length is checked. */
 const verificationCodeSchema = z.string().min(1).max(64);
 
 export const moyasarVerifyWebhookRequestSchema = z
@@ -231,16 +193,12 @@ export const moyasarVerifyWebhookRequestSchema = z
 	})
 	.strict();
 
-/**
- * What an `invoice_canceled` / `invoice_expired` event needs from its invoice. The sanitized
- * payload the plugin stores and replays has no `url`, so the full invoice schema would refuse it.
- */
+/** The stored sanitized payload has no `url`, so the full invoice schema would refuse it. */
 export const moyasarInvoiceEventSchema = z.object({
 	id: z.string().min(1),
 	metadata: metadataSchema,
 });
 
-/** Envelope of every account webhook delivery: `{ id, type, created_at, secret_token, live, data }`. */
 export const moyasarWebhookEnvelopeSchema = z.object({
 	id: z.string().min(1),
 	type: z.string().min(1),

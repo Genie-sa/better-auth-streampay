@@ -1,7 +1,4 @@
-/**
- * `./payments/server-client`: direct provider calls for scripts and diagnostics. This entry imports
- * nothing from Better Auth, so a script can use it with only the providers installed.
- */
+/** Direct provider calls for scripts. It imports nothing from Better Auth, so it works without it. */
 import { PaymentPluginError } from "./core/errors";
 import type { PaymentProvider, ProviderContext, ProviderLogger } from "./core/provider";
 import { assertProviderMap } from "./core/provider-map";
@@ -23,7 +20,6 @@ import type {
 	PaymentVoidResult,
 } from "./core/types";
 
-// Usable without Better Auth: errors and their guards, money helpers and the provider map.
 export {
 	type CaptureConflict,
 	identityRefusal,
@@ -62,7 +58,6 @@ export type {
 	ProviderLogger,
 } from "./core/provider";
 export { PaymentProviders } from "./core/provider-map";
-// The operation contract, so a script can type what it sends and receives without the main entry.
 export type {
 	PaymentCancelCheckoutResult,
 	PaymentCaptureArgs,
@@ -96,14 +91,12 @@ export interface CreatePaymentClientOptions<Providers extends Record<string, Pay
 
 type ProviderId<P extends Record<string, PaymentProvider>> = keyof P & string;
 
-/** Operations every provider implements. */
 export interface PaymentRequiredOperations {
 	createCheckout: (input: PaymentCheckoutInput) => Promise<PaymentCheckoutResult>;
 	fetchOrder: (providerOrderId: string) => Promise<PaymentOrderState>;
 	refund: (providerOrderId: string, args: PaymentRefundArgs) => Promise<PaymentRefundResult>;
 }
 
-/** Operations a provider may leave out of its contract. */
 export interface PaymentOptionalOperations {
 	voidPayment: (
 		providerOrderId: string,
@@ -126,7 +119,6 @@ export interface PaymentOptionalOperations {
 
 type OptionalOperation = keyof PaymentOptionalOperations;
 
-/** The optional operations `Provider`'s type declares as always present. */
 type ImplementedOperations<Provider extends PaymentProvider> = {
 	[K in OptionalOperation]-?: K extends keyof Provider
 		? undefined extends Provider[K]
@@ -135,29 +127,17 @@ type ImplementedOperations<Provider extends PaymentProvider> = {
 		: never;
 }[OptionalOperation];
 
-/** What `Provider`'s own declaration of operation `K` resolves to. */
 type DeclaredResult<Provider extends PaymentProvider, K extends OptionalOperation> = Provider[K &
 	keyof Provider] extends (...args: never[]) => infer Result
 	? Result
 	: ReturnType<PaymentOptionalOperations[K]>;
 
-/**
- * Operation `K` as `Provider`'s type declares it: the client's parameters (no `ctx`) and the
- * provider's own result, so a provider that always returns a void result (Moyasar) is not widened to
- * `OptionalProviderResult`.
- */
+/** Keeps the provider's own result type, so Moyasar's void result is not widened. */
 type DeclaredOperation<Provider extends PaymentProvider, K extends OptionalOperation> = (
 	...args: Parameters<PaymentOptionalOperations[K]>
 ) => DeclaredResult<Provider, K>;
 
-/**
- * Direct calls to one provider, with no persistence, journal or reconciliation. Use it for scripts
- * and diagnostics; payments the plugin should track go through its endpoints. An optional
- * operation is present only when the provider implements it. When the provider's type declares it,
- * it is typed as present with the provider's own result (`client.moyasar.voidPayment(…)` resolves
- * to `PaymentVoidResult`); otherwise it is optional, with the contract's result
- * (`client.tap.voidPayment?.(…)` resolves to `PaymentVoidResult | void`).
- */
+/** Direct calls to one provider, with no persistence, journal or reconciliation. */
 export type PaymentProviderNamespace<Provider extends PaymentProvider = PaymentProvider> =
 	PaymentRequiredOperations & {
 		[K in ImplementedOperations<Provider>]: DeclaredOperation<Provider, K>;
@@ -170,10 +150,6 @@ export type PaymentProviderNamespace<Provider extends PaymentProvider = PaymentP
 
 type AllOperations = PaymentRequiredOperations & PaymentOptionalOperations;
 
-/**
- * Each operation by provider ID. An optional operation the provider does not implement throws
- * `PaymentPluginError` with `OPERATION_NOT_SUPPORTED` (`rejected: true`: nothing was sent).
- */
 type GenericOperations<Providers extends Record<string, PaymentProvider>> = {
 	[K in keyof AllOperations]: (
 		providerId: ProviderId<Providers>,
@@ -236,10 +212,7 @@ const OPERATIONS = [
 	"findCheckoutsByReference",
 ] as const satisfies readonly (keyof AllOperations)[];
 
-/**
- * Builds direct provider calls from the same provider map the plugin takes. Throws when a key does
- * not match its provider's `id`, or names one of the client's own methods.
- */
+/** Builds direct provider calls from the same provider map the plugin takes. */
 export function createPaymentClient<Providers extends Record<string, PaymentProvider>>(
 	opts: CreatePaymentClientOptions<Providers>,
 ): PaymentServerClient<Providers>;
@@ -267,7 +240,6 @@ export function createPaymentClient(
 	const generic: Record<string, unknown> = { provider: requireNamespace };
 	for (const operation of OPERATIONS)
 		generic[operation] = (id: string, ...args: unknown[]) => {
-			// An unconfigured provider throws at once; an unsupported operation rejects like a call.
 			const method = requireNamespace(id)[operation] as
 				| ((...a: unknown[]) => Promise<unknown>)
 				| undefined;

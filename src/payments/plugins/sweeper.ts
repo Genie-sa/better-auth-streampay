@@ -1,6 +1,7 @@
 import type { GenericEndpointContext } from "better-auth";
 import { createAuthEndpoint } from "better-auth/api";
 import { z } from "zod";
+import { errorMessage } from "../core/errors";
 import type { PaymentProvider } from "../core/provider";
 import type { PublicSchema } from "../core/schema";
 import type { PaymentEngine, PaymentOptions } from "../plugin-types";
@@ -17,10 +18,7 @@ export interface ReconcilePendingOptions {
 	limit?: number;
 	/** An order is re-read once its work has been due, untouched, for this long. */
 	staleAfterMinutes?: number;
-	/**
-	 * Open checkouts created longer ago than this are re-read only once a week (they are long dead
-	 * or need an operator). Refunds and unresolved commands are never slowed down.
-	 */
+	/** Open checkouts older than this are re-read weekly. Refunds and commands are never slowed. */
 	maxAgeDays?: number;
 }
 
@@ -28,18 +26,9 @@ export interface ReconcilePendingResult {
 	checked: number;
 	changed: number;
 	failed: Array<{ orderReferenceId: string; error: string }>;
-	/**
-	 * Money commands the run settled or left unresolved. An operator-confirmed command counts until
-	 * a provider read records its operation.
-	 */
+	/** Money commands the run settled or left unresolved. */
 	commands: { settled: number; unresolved: number };
-	/**
-	 * Completed refund commands the run left `unproven`: a merchant reference alone tied their
-	 * refund, and it no longer singles it out, so their amount is reserved again until an operator
-	 * confirms, corrects or denies the match (`admin.resolveCommand`), a refund carrying the
-	 * command's key or its own reply supersedes it, or the reference is unique again. Counted apart from `commands`, whose counts this does not change; each run counts every
-	 * such command on the orders it read, so the count stays visible while operator work waits.
-	 */
+	/** Commands tied only by a merchant reference that is no longer unique. */
 	unproven: number;
 	/** Callback delivery, which needs no provider read. */
 	callbacks: { orders: number; delivered: number; failed: number };
@@ -54,13 +43,7 @@ interface SweepDeps {
 	options: PaymentOptions;
 }
 
-/**
- * The scheduled pass. Neither provider guarantees a webhook when a checkout expires, a refund
- * settles or a lost command lands, so a job calls this regularly. It first delivers owed callbacks
- * (no provider read), then re-reads the orders whose `nextReconcileAt` is due, oldest first. Due
- * rows are filtered in the query, before the limit, and every attempt pushes the row's due time
- * forward (with backoff when nothing changed or the read failed), so no order starves another.
- */
+/** The scheduled pass: neither provider guarantees a webhook for every change. */
 export async function reconcilePending(
 	ctx: GenericEndpointContext,
 	deps: SweepDeps,
@@ -98,9 +81,8 @@ export async function reconcilePending(
 		result.checked++;
 		const changed = await sweepOrder(ctx, deps, provider, order, result);
 		if (changed) result.changed++;
-		// An aged open checkout is still read, once a week: the week is the delay between reads. The
-		// decision is taken against the row the parking write sees, so a command or refund that
-		// appeared meanwhile keeps the normal schedule.
+		// Decided against the row the parking write sees, so a command or refund that appeared
+		// meanwhile keeps the normal schedule.
 		await reschedule(ctx, order, (latest) =>
 			!changed && isAgedCheckout(latest, now, maxAgeMs)
 				? { parkUntil: now + PARK_MS }
@@ -114,11 +96,7 @@ export async function reconcilePending(
 	return result;
 }
 
-/**
- * One order's pass: the provider read, then recovery of refund commands and operator-confirmed
- * refunds from the latest row, then the callbacks. Each step runs even when an earlier one failed,
- * since they need different provider calls. Returns whether anything changed.
- */
+/** Each step runs even when an earlier one failed, since they need different provider calls. */
 async function sweepOrder(
 	ctx: GenericEndpointContext,
 	deps: SweepDeps,
@@ -130,7 +108,7 @@ async function sweepOrder(
 	const fail = (error: unknown) =>
 		result.failed.push({
 			orderReferenceId: order.orderReferenceId,
-			error: error instanceof Error ? error.message : String(error),
+			error: errorMessage(error),
 		});
 	let latest = order;
 	if (order.providerOrderId) {
@@ -153,7 +131,6 @@ async function sweepOrder(
 				})) ?? order;
 		}
 	}
-	// A verified read settles the commands and holds it proves in the reconcile write itself.
 	const before = moneyWork(order);
 	const after = moneyWork(latest);
 	for (const item of before)
@@ -192,7 +169,6 @@ async function sweepOrder(
 			fail(error);
 		}
 	}
-	// Unproven commands, from the row as the run leaves it: a recovery may have changed them.
 	const final = recovered
 		? ((await ctx.context.adapter.findOne<OrderRecord>({
 				model: ORDER_MODEL,
@@ -206,10 +182,6 @@ async function sweepOrder(
 	return changed;
 }
 
-/**
- * Whether the order's only work is an open checkout created more than `maxAgeMs` ago. Anything
- * else (a refund, a command, an operator hold) keeps it on the normal schedule.
- */
 function isAgedCheckout(order: OrderRecord, now: number, maxAgeMs: number): boolean {
 	if (
 		!OPEN_STATUSES.has(order.status) ||
@@ -222,10 +194,6 @@ function isAgedCheckout(order: OrderRecord, now: number, maxAgeMs: number): bool
 	return now - startedAt > maxAgeMs;
 }
 
-/**
- * Pushes the order's due time forward after an attempt: back to "due now" after a change. `decide`
- * sees the latest row, inside the guarded write.
- */
 async function reschedule(
 	ctx: GenericEndpointContext,
 	order: OrderRecord,
@@ -247,7 +215,7 @@ async function reschedule(
 		});
 	} catch (error) {
 		ctx.context.logger.error(
-			`gcc-payments: could not reschedule order ${order.id}: ${error instanceof Error ? error.message : error}`,
+			`gcc-payments: could not reschedule order ${order.id}: ${errorMessage(error)}`,
 		);
 	}
 }
@@ -258,7 +226,7 @@ export interface ReconcilePendingBody {
 	maxAgeDays?: number | undefined;
 }
 
-export const reconcilePendingBodySchema: PublicSchema<ReconcilePendingBody | undefined> = z
+const reconcilePendingBodySchema: PublicSchema<ReconcilePendingBody | undefined> = z
 	.object({
 		limit: z.number().int().min(1).max(100).optional(),
 		staleAfterMinutes: z.number().int().min(0).max(10_080).optional(),
@@ -266,10 +234,6 @@ export const reconcilePendingBodySchema: PublicSchema<ReconcilePendingBody | und
 	})
 	.optional();
 
-/**
- * The bound server action for the sweeper: `auth.api.gccPaymentsReconcilePending({ body })`. It is
- * `SERVER_ONLY`, so it cannot be called over HTTP.
- */
 export function reconcilePendingEndpoint(deps: SweepDeps) {
 	return createAuthEndpoint(
 		"/gcc-payments/reconcile-pending",

@@ -1,10 +1,10 @@
 import {
-	identityRefusal,
+	errorMessage,
 	orderWideDiscrepancy,
-	PaymentPluginError,
+	type PaymentErrorCode,
+	type PaymentPluginError,
 	PaymentProviderError,
 	rejectedBeforeDispatch,
-	withObservedOrder,
 } from "../../core/errors";
 import { isOneOf } from "../../core/guards";
 import { type PaymentCurrency, parseAmount } from "../../core/money";
@@ -36,6 +36,7 @@ import type {
 import { isAbsoluteUrl } from "../../core/url";
 import { amountParseCause, amountParseReason, boundedError, scrubDiagnosticText } from "../http";
 import {
+	errors,
 	fromMoyasarInvoice,
 	isRefundableSource,
 	MOYASAR_MINIMUM_AMOUNT_MINOR,
@@ -54,7 +55,6 @@ import {
 	moyasarToCanonicalEvents,
 	moyasarVoidId,
 	moyasarWebhookProjection,
-	scrubMoyasarDiagnostic,
 	selectSettledPayment,
 	toMoyasarInvoiceRequest,
 } from "./adapter";
@@ -78,12 +78,7 @@ import {
 	verifyMoyasarWebhook,
 } from "./webhook";
 
-/**
- * Currencies Moyasar can settle. SAR is the default; AED, BHD, KWD, QAR and USD are available only
- * to aggregation merchants who asked Moyasar to enable them (Visa and Mastercard only). Moyasar does
- * not list OMR. Note the test entity accepts any currency, so the sandbox cannot confirm what a live
- * account allows: opt in only to what Moyasar enabled.
- */
+/** Currencies Moyasar can settle; all but SAR need Moyasar to enable them on the account. */
 export const MOYASAR_CURRENCIES = [
 	"SAR",
 	"AED",
@@ -106,15 +101,10 @@ export const MOYASAR_METHODS = [
 export type MoyasarMethod = (typeof MOYASAR_METHODS)[number];
 
 export interface MoyasarOptions {
-	/**
-	 * `sk_test_…` or `sk_live_…`. Live secret keys only work from IP addresses allow-listed in the
-	 * Moyasar dashboard: serverless hosts need a static egress IP.
-	 */
+	/** `sk_test_…` or `sk_live_…`. Live keys work only from IPs allow-listed in the dashboard. */
 	secretKey: string;
 	/** The `shared_secret` of the account webhook (see `ensureWebhook`). */
 	webhookSecret: string;
-	/** `pk_test_…` / `pk_live_…`, same mode as `secretKey`. Unused by hosted checkout; kept for embedded flows. */
-	publishableKey?: string;
 	baseUrl?: string;
 	fetch?: ProviderFetch;
 	timeoutMs?: number;
@@ -127,10 +117,7 @@ export interface MoyasarOptions {
 	methods?: readonly MoyasarMethod[];
 }
 
-/**
- * The Moyasar provider. The optional contract methods it always implements are declared present,
- * so `createPaymentClient` types `client.moyasar.voidPayment(…)` without `?.`.
- */
+/** The Moyasar provider; the optional methods it implements are declared present. */
 export interface MoyasarProvider extends PaymentProvider<"moyasar"> {
 	readonly client: MoyasarClient;
 	readonly mode: "test" | "live";
@@ -158,17 +145,9 @@ export interface MoyasarProvider extends PaymentProvider<"moyasar"> {
 		ctx?: ProviderContext,
 		filter?: MoyasarFindCheckoutsOptions,
 	): Promise<PaymentOrderState[]>;
-	/**
-	 * False for a request's attempt ID (`<paymentId>:refund-attempt:<requestKey>`): no money ever
-	 * lands under it, so an operator cannot name one as a command's refund.
-	 */
+	/** False for a request's attempt ID: no money ever lands under it. */
 	refundIdCarriesMoney(refundId: string): boolean;
-	/**
-	 * Registers this provider's webhook URL with its `webhookSecret`, idempotently. Deploy the webhook
-	 * endpoint first: Moyasar sends the one verification event immediately and never retries it. A
-	 * routine call never deletes a webhook; only a rotation (`recreate`) does, after its new webhook
-	 * is verified (see `ensureMoyasarWebhook`).
-	 */
+	/** Registers the webhook URL idempotently. Deploy the endpoint first. */
 	ensureWebhook(
 		options: Pick<
 			EnsureMoyasarWebhookOptions,
@@ -197,48 +176,34 @@ const CAPABILITIES: ProviderCapabilities = {
 	operationReferences: false,
 };
 
-// Moyasar documents only the prefix; the body is matched loosely so a format change cannot lock
-// merchants out, while the prefix still decides the mode.
+// Moyasar documents only the prefix, so the rest is matched loosely.
 const SECRET_KEY_PATTERN = /^sk_(test|live)_[A-Za-z0-9_-]+$/;
-const PUBLISHABLE_KEY_PATTERN = /^pk_(test|live)_[A-Za-z0-9_-]+$/;
 const MAX_TIMER_MS = 2_147_483_647;
 const MAX_REFERENCE_PAGES = 5;
-
-/** Same error as `tap()`'s, so a misconfigured provider fails the same way whichever it is. */
-function invalidOption(message: string): PaymentPluginError {
-	return new PaymentPluginError("PROVIDER_NOT_CONFIGURED", `moyasar: ${message}`);
-}
 
 function validateOptions(options: MoyasarOptions): {
 	mode: "test" | "live";
 	currencies: readonly MoyasarCurrency[];
 	methods: readonly MoyasarMethod[];
 } {
-	if (typeof options !== "object" || options === null) throw invalidOption("options are required");
+	if (typeof options !== "object" || options === null)
+		throw errors.notConfigured("options are required");
 	const secret = typeof options.secretKey === "string" ? options.secretKey : "";
 	const mode = SECRET_KEY_PATTERN.exec(secret)?.[1];
 	if (mode !== "test" && mode !== "live") {
-		throw invalidOption("secretKey must be a Moyasar secret key (sk_test_… or sk_live_…)");
+		throw errors.notConfigured("secretKey must be a Moyasar secret key (sk_test_… or sk_live_…)");
 	}
 	if (typeof options.webhookSecret !== "string" || options.webhookSecret.trim().length === 0) {
-		throw invalidOption("webhookSecret is required");
+		throw errors.notConfigured("webhookSecret is required");
 	}
 	if (options.webhookSecret === options.secretKey) {
-		throw invalidOption("webhookSecret must not be the API secret key");
-	}
-	if (options.publishableKey !== undefined) {
-		const publishableMode = PUBLISHABLE_KEY_PATTERN.exec(options.publishableKey)?.[1];
-		if (!publishableMode)
-			throw invalidOption("publishableKey must look like pk_test_… or pk_live_…");
-		if (publishableMode !== mode) {
-			throw invalidOption("publishableKey and secretKey must both be test or both be live keys");
-		}
+		throw errors.notConfigured("webhookSecret must not be the API secret key");
 	}
 	if (options.baseUrl !== undefined && !isAbsoluteUrl(options.baseUrl)) {
-		throw invalidOption("baseUrl must be an absolute HTTP(S) URL");
+		throw errors.notConfigured("baseUrl must be an absolute HTTP(S) URL");
 	}
 	if (options.fetch !== undefined && typeof options.fetch !== "function") {
-		throw invalidOption("fetch must be a function");
+		throw errors.notConfigured("fetch must be a function");
 	}
 	if (
 		options.timeoutMs !== undefined &&
@@ -246,10 +211,10 @@ function validateOptions(options: MoyasarOptions): {
 			options.timeoutMs <= 0 ||
 			options.timeoutMs > MAX_TIMER_MS)
 	) {
-		throw invalidOption("timeoutMs must be a positive integer number of milliseconds");
+		throw errors.notConfigured("timeoutMs must be a positive integer number of milliseconds");
 	}
 	if (options.autoVerifyWebhooks !== undefined && typeof options.autoVerifyWebhooks !== "boolean") {
-		throw invalidOption("autoVerifyWebhooks must be a boolean");
+		throw errors.notConfigured("autoVerifyWebhooks must be a boolean");
 	}
 	const currencies = options.currencies ?? ["SAR"];
 	if (
@@ -258,7 +223,9 @@ function validateOptions(options: MoyasarOptions): {
 		!currencies.every((currency) => isOneOf(currency, MOYASAR_CURRENCIES)) ||
 		new Set(currencies).size !== currencies.length
 	) {
-		throw invalidOption(`currencies must be distinct values from ${MOYASAR_CURRENCIES.join(", ")}`);
+		throw errors.notConfigured(
+			`currencies must be distinct values from ${MOYASAR_CURRENCIES.join(", ")}`,
+		);
 	}
 	const methods = options.methods ?? MOYASAR_METHODS;
 	if (
@@ -267,38 +234,22 @@ function validateOptions(options: MoyasarOptions): {
 		!methods.every((method) => isOneOf(method, MOYASAR_METHODS)) ||
 		new Set(methods).size !== methods.length
 	) {
-		throw invalidOption(`methods must be distinct values from ${MOYASAR_METHODS.join(", ")}`);
+		throw errors.notConfigured(
+			`methods must be distinct values from ${MOYASAR_METHODS.join(", ")}`,
+		);
 	}
 	return { mode, currencies: [...currencies], methods: [...methods] };
 }
 
-function rejected(
-	code: ConstructorParameters<typeof PaymentPluginError>[0],
-	message: string,
-	cause?: unknown,
-): PaymentPluginError {
-	return new PaymentPluginError(code, `moyasar: ${message}`, cause, { rejected: true });
-}
-
-/**
- * A preflight refusal carrying the invoice the preflight read (round 14, decision 1): the refusal
- * itself is the `PaymentPluginError` the engine answers with, and its cause carries the checked
- * invoice as `order`, so the engine books what the invoice shows (a dashboard refund that made this
- * request impossible) in the same write that releases the unused reservation.
- */
 function refused(
-	code: ConstructorParameters<typeof PaymentPluginError>[0],
+	code: PaymentErrorCode,
 	message: string,
 	order: PaymentOrderState,
 ): PaymentPluginError {
-	return rejected(
-		code,
-		message,
-		new PaymentProviderError(MOYASAR_PROVIDER_ID, `moyasar: ${message}`, { rejected: true, order }),
-	);
+	const cause = errors.plain(message, { rejected: true, order });
+	return errors.rejected(code, message, cause);
 }
 
-/** A rejected 400 whose message says the payment is already in `state` (matched on code and status). */
 function refusedAsAlready(error: unknown, state: string): error is PaymentProviderError {
 	return (
 		error instanceof PaymentProviderError &&
@@ -309,38 +260,18 @@ function refusedAsAlready(error: unknown, state: string): error is PaymentProvid
 	);
 }
 
-/**
- * A response that is not the object asked for: an identity refusal (`identityRefusal`, round 18), so
- * a refund read refused this way is `foreign` to the operator's `verify-refunds`. The body is the
- * diagnostic copy (`scrubMoyasarDiagnostic`): the merchant's order reference in `gcc_order_reference`
- * can be a private URL, and an error travels to logs and merchant code.
- */
-function identityError(message: string, body: unknown): PaymentProviderError {
-	return identityRefusal(MOYASAR_PROVIDER_ID, `moyasar: ${scrubDiagnosticText(message)}`, {
-		body: scrubMoyasarDiagnostic(body),
-	});
-}
-
-/**
- * Proves a payment read back after a mutation (its response, or a recovery GET) is the payment the
- * mutation targeted: same ID, same invoice when Moyasar reports one, same amount, currency and
- * source (`sourceContradicts`).
- * Without it, a recovery could accept another payment's refund or void as this request's outcome.
- */
+/** Proves a payment read after a mutation is the payment the mutation targeted. */
 function assertSamePayment(
 	current: MoyasarPayment,
 	expected: MoyasarPayment,
 	invoiceId: string,
 	what: string,
-	/** The invoice the preflight read: every refusal carries it (round 16, adapter important 9). */
 	preflight: PaymentOrderState,
-	/** Whether a different source is refused too (the refund recovery reads it as unknown instead). */
 	checks: { source: boolean } = { source: true },
 ): void {
 	const refuse = (message: string, body: unknown): never => {
-		throw withObservedOrder(MOYASAR_PROVIDER_ID, identityError(message, body), preflight);
+		throw errors.observed(errors.identity(message, body), preflight);
 	};
-	// Another payment's record is never copied, not even into the refusal (round 16).
 	if (current.id !== expected.id)
 		refuse(`${what} answered for another payment than ${expected.id}`, undefined);
 	if (current.invoice_id != null && current.invoice_id !== invoiceId) {
@@ -354,32 +285,21 @@ function assertSamePayment(
 	}
 }
 
-/**
- * Refuses an order ID that cannot name a Moyasar invoice (a UUID) before any request (round 16,
- * engine nit): the ID never reaches a URL path, and is never quoted.
- */
 function assertInvoiceId(providerOrderId: string): void {
 	if (!isMoyasarId(providerOrderId))
-		throw rejected("INVALID_RESOURCE_ID", "the order ID is not a Moyasar invoice ID");
+		throw errors.rejected("INVALID_RESOURCE_ID", "the order ID is not a Moyasar invoice ID");
 }
 
-/** Provably refused, or throttled: neither applied the mutation, and a re-read would not help. */
 function isRefusedOrThrottled(error: unknown): boolean {
 	return error instanceof PaymentProviderError && (error.rejected || error.rateLimited);
 }
 
 const REFUND_ATTEMPT_SEPARATOR = ":refund-attempt:";
 
-/**
- * The native ID of one refund request's outcome when it is not the payment's refund: failed or
- * unknown. It is unique to the request (`PaymentRefundArgs.idempotencyKey`), so it never names the
- * success (`<paymentId>:refund`) or another request's attempt.
- */
 function moyasarRefundAttemptId(paymentId: string, requestKey: string): string {
 	return `${paymentId}${REFUND_ATTEMPT_SEPARATOR}${requestKey}`;
 }
 
-/** The request key an attempt ID of this payment names, or undefined when it is not one. */
 function refundAttemptKey(paymentId: string, refundId: string): string | undefined {
 	const prefix = `${paymentId}${REFUND_ATTEMPT_SEPARATOR}`;
 	return refundId.startsWith(prefix) && refundId.length > prefix.length
@@ -387,28 +307,18 @@ function refundAttemptKey(paymentId: string, refundId: string): string | undefin
 		: undefined;
 }
 
-/** Whether a refund ID is any payment's attempt ID. Moyasar payment IDs are UUIDs, with no `:`. */
+/** Whether a refund ID is an attempt ID. Moyasar payment IDs are UUIDs, with no `:`. */
 function isRefundAttemptId(refundId: string): boolean {
 	const at = refundId.indexOf(REFUND_ATTEMPT_SEPARATOR);
 	return at > 0 && refundId.length > at + REFUND_ATTEMPT_SEPARATOR.length;
 }
 
-/**
- * Whether a payment read back after a mutation names another payment source than the payment the
- * mutation was dispatched against. A payment's source never changes, so a different known source
- * is another version of the record (or another record), never evidence about the mutation. A read
- * that omits the source says nothing either way.
- */
+/** A payment's source never changes, so another source means another record. */
 function sourceContradicts(current: MoyasarPayment, expected: MoyasarPayment): boolean {
 	const type = current.source?.type;
 	return type !== undefined && type !== expected.source?.type;
 }
 
-/**
- * How far along its life a payment status is (round 16): 0 for an attempt that moved no money,
- * 1 authorized, 2 paid or captured, 3 reversed (refunded or voided). A read at a later stage is a
- * fresher copy of the same payment; a read at an earlier stage lags it.
- */
 function paymentStage(status: string): number {
 	if (status === "refunded" || status === "voided") return 3;
 	if (status === "paid" || status === "captured") return 2;
@@ -416,12 +326,10 @@ function paymentStage(status: string): number {
 	return 0;
 }
 
-/** A typed money discrepancy (`PaymentProviderError.discrepancy`): stronger than any fallback. */
 function isTypedDiscrepancy(error: unknown): error is PaymentProviderError {
 	return error instanceof PaymentProviderError && error.discrepancy;
 }
 
-/** A payment that can still take its one refund: paid or captured, and not a SADAD bill. */
 function canStillRefund(payment: MoyasarPayment): boolean {
 	return (
 		(payment.status === "paid" || payment.status === "captured") &&
@@ -430,38 +338,21 @@ function canStillRefund(payment: MoyasarPayment): boolean {
 }
 
 /**
- * Affirmative evidence that a refund of `payment` did not happen and never will, with nothing
- * refunded: the payment is voided, or it is a SADAD bill. A void is terminal and Moyasar refuses to
- * void a refunded payment, so a lost refund request cannot have landed before it or land after it.
- * A SADAD bill can never take a refund, and a payment's source never changes between versions.
- * Moyasar has no refund object, so there is no explicit failed refund to read. A refund's own
- * recovery never relies on the SADAD rule: the refund went to a payment known not to be a SADAD
- * bill, so a read naming one contradicts it (`sourceContradicts`) and leaves the outcome unknown.
- *
- * Every other snapshot that cannot take a refund proves nothing. A read can lag the payment's own
- * history: an `authorized` snapshot with nothing captured, for a payment already seen paid or
- * captured, is an older version, not a reversal, and the refund may still land on the real one.
+ * Evidence a refund never landed: the payment is voided (a refunded payment cannot be voided) or is
+ * a SADAD bill. A lagging `authorized` snapshot proves nothing.
  */
 function refundCannotLand(payment: MoyasarPayment): boolean {
 	if (payment.refunded !== 0) return false;
 	return payment.status === "voided" || !isRefundableSource(payment.source);
 }
 
-/**
- * `refundCannotLand` for a request's named attempt (`<paymentId>:refund-attempt:<key>`): only a
- * verified terminal void with nothing refunded. This provider dispatches a refund only after its
- * SADAD precheck, so the payment an attempt names was not a SADAD bill when the request went out. A
- * later read naming a SADAD source contradicts that (`sourceContradicts`): it is another version of
- * the record, not evidence that the refund failed, and leaves the attempt unresolved. A voided read
- * naming a SADAD source is the same contradiction, since SADAD payments cannot be voided either.
- */
+/** Only a verified void: the request went out after the SADAD precheck. */
 function attemptCannotLand(payment: MoyasarPayment): boolean {
 	return (
 		payment.refunded === 0 && payment.status === "voided" && isRefundableSource(payment.source)
 	);
 }
 
-/** Pre-dispatch refund amount checks: they need no invoice read, so a bad amount costs no request. */
 function refundAmountOrReject(
 	args: PaymentRefundArgs,
 	currencies: readonly MoyasarCurrency[],
@@ -470,20 +361,22 @@ function refundAmountOrReject(
 	try {
 		amountMinor = parseAmount(args.totalAmount);
 	} catch (cause) {
-		// The parser's error quotes the refused value: only its code goes on (review round 12, important 1).
-		throw rejected(
+		throw errors.rejected(
 			"INVALID_AMOUNT",
 			`refund amount is invalid: ${amountParseReason(cause)}`,
 			amountParseCause(cause),
 		);
 	}
 	if (!isOneOf(args.totalAmount.currency, currencies)) {
-		throw rejected("INVALID_AMOUNT", `refund currency ${args.totalAmount.currency} is not enabled`);
+		throw errors.rejected(
+			"INVALID_AMOUNT",
+			`refund currency ${args.totalAmount.currency} is not enabled`,
+		);
 	}
-	if (amountMinor <= 0) throw rejected("INVALID_AMOUNT", "refund amount must be positive");
+	if (amountMinor <= 0) throw errors.rejected("INVALID_AMOUNT", "refund amount must be positive");
 	// Sandbox-verified: Moyasar refuses a refund below 100 minor units with a validation error.
 	if (amountMinor < MOYASAR_MINIMUM_AMOUNT_MINOR) {
-		throw rejected(
+		throw errors.rejected(
 			"AMOUNT_BELOW_MINIMUM",
 			`refunds need at least ${MOYASAR_MINIMUM_AMOUNT_MINOR} minor units`,
 		);
@@ -491,10 +384,6 @@ function refundAmountOrReject(
 	return amountMinor;
 }
 
-/**
- * The earliest of several deadlines, as ISO 8601 UTC; undefined when none is readable. A deadline
- * one source omits (Moyasar answers `expired_at: null` when it records none) never drops another.
- */
 function earliestDeadline(...deadlines: Array<string | null | undefined>): string | undefined {
 	const times = deadlines
 		.map((deadline) => moyasarExpiresAt(deadline))
@@ -510,14 +399,8 @@ export interface MoyasarFindCheckoutsOptions {
 }
 
 /**
- * Moyasar provider for the GCC payments engine.
- *
- * - Checkout is a hosted **invoice**; `providerOrderId` is the invoice ID. Money moves on the
- *   invoice's paid payment, reported as `providerPaymentId`.
- * - One refund per payment (`multipleRefunds: false`); its synthetic ID is `<paymentId>:refund`,
- *   used for the success only. A failed or unknown request is `<paymentId>:refund-attempt:<key>`.
- * - Void reverses a paid payment before settlement; cancel makes an unpaid invoice unpayable.
- * - Webhooks are account-level and verified by the shared secret; see `ensureWebhook`.
+ * Moyasar provider for the GCC payments engine. Checkout is a hosted invoice. A payment takes one
+ * refund, `<paymentId>:refund`; a failed or unknown request is `<paymentId>:refund-attempt:<key>`.
  */
 export function moyasar(options: MoyasarOptions): MoyasarProvider {
 	const { mode, currencies, methods } = validateOptions(options);
@@ -536,14 +419,11 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 
 	async function getInvoice(invoiceId: string): Promise<MoyasarInvoice> {
 		const invoice = await client.getInvoice(invoiceId);
-		if (invoice.id !== invoiceId) throw identityError("fetched invoice identity mismatch", invoice);
+		if (invoice.id !== invoiceId)
+			throw errors.identity("fetched invoice identity mismatch", invoice);
 		return invoice;
 	}
 
-	/**
-	 * The invoice with its settled payment. The full mapping runs first: it proves the payment
-	 * belongs to this invoice and that every attempt has a known, consistent state.
-	 */
 	async function readInvoice(
 		invoiceId: string,
 	): Promise<{ invoice: MoyasarInvoice; state: PaymentOrderState; payment?: MoyasarPayment }> {
@@ -553,68 +433,27 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		return { invoice, state, ...(payment ? { payment } : {}) };
 	}
 
-	/**
-	 * The order as a mutation's recovery found it (round 15, engine blocker 1 and adapter blocker 1;
-	 * round 16, blocker 1 and important 7): after an uncertain refund or void, the payment read back
-	 * (`current`) may show what settled the request (a dashboard void, a refund of another amount).
-	 * The invoice is read again and mapped like `fetchOrder`, so that money travels with the answer.
-	 *
-	 * Before any copy is joined or preferred, every positive gross capture the reads support is compared
-	 * (round 23, adapter blocker 1): the read against the preflight's copy exactly as a direct reply is
-	 * (`preflightComparison`), then against the fresh invoice's copies. Two that differ are a capture
-	 * conflict whose order carries the smaller capture with the refund or void the copies show
-	 * (`provenCopy`), so a lost reply never turns the larger claim into booked money.
-	 *
-	 * The two reads share no snapshot, so they can disagree. When the invoice's copy of the payment
-	 * agrees with `current`, or is further along than it in every money figure (`paymentAdvanced`:
-	 * read later, it saw the payment move on), the invoice stands, complete. Otherwise (behind
-	 * `current`, or contradicting it: still paid while the payment read shows it refunded or voided,
-	 * less captured or refunded, another final state) neither read replaces the other: the invoice is
-	 * mapped with the two copies joined (`joinedPayment`, round 17: every figure either read
-	 * established, the larger capture and the larger refund), and the observation is a `"gap"` naming
-	 * the disagreement, so the engine reads again before it trusts the balance.
-	 *
-	 * When the invoice cannot be read again, the payment's own fact still travels: the invoice read
-	 * before the request with `current` in place, marked `"scope"` (the invoice's other payments come
-	 * from the earlier read). When even that cannot be mapped, the earlier read, marked a `"gap"`: the
-	 * payment's change is not in it. A fresh invoice that no longer lists the payment is evidence too
-	 * (round 17, adapter blocker 1): the payment is joined to it, so a second settled payment it shows
-	 * raises the ordinary multi-payment discrepancy naming both, and otherwise the joined invoice is a
-	 * `"gap"`. A read whose money does not add up (a typed discrepancy, from the fresh invoice or from
-	 * either patched copy) is stronger than any of these: it is thrown with its evidence, carrying the
-	 * fallback order as `order`.
-	 */
+	/** The order a mutation's recovery found; disagreeing copies are joined and marked a gap. */
 	async function recoveredOrder(
 		invoiceId: string,
 		before: { invoice: MoyasarInvoice; state: PaymentOrderState },
 		read: MoyasarPayment,
 		ctx: ProviderContext,
 	): Promise<PaymentOrderState> {
-		// The gross capture the read before the request proved (round 20, adapter blocker 4), taken by a
-		// void whose raw capture is the ambiguous zero; a positive capture that disagrees with it is a
-		// conflict, thrown with both observations (round 21, adapter blocker 2: `voidObservation`).
 		const current = voidObservation(before, read);
-		// The direct reply's comparison first (round 23, adapter blocker 1): a lost reply must not change
-		// the answer. A positive capture the read shows beside another the preflight proved is the
-		// conflict the same body would raise as a reply, thrown before any copy is joined or preferred.
-		// It compares the read as Moyasar sent it (round 26, adapter blocker 4): `current` is a join for
-		// mapping, never a copy a conflict is built from.
+		// The direct reply's comparison first: a lost reply must not change the answer.
 		preflightComparison(before, read);
 		const replaced = (invoice: MoyasarInvoice): MoyasarInvoice => withPaymentIn(invoice, current);
-		/** The preflight invoice with `current` in place (`"scope"`), or the preflight alone (`"gap"`). */
 		const fallback = (): PaymentOrderState => {
 			try {
 				return {
-					// The preflight's status vouches only for the copies that read contained (round 28,
-					// adapter blocker 2): the payment read again is mapped on its own record, with the capture
-					// the preflight's copy proved (`voidObservation`) when it proved one.
 					...fromPlaced(before.invoice, replaced(before.invoice)),
 					incomplete: `payment ${current.id} was read again on its own; the invoice's other payments come from the read before the request`,
 					incompleteKind: "scope",
 				};
 			} catch (error) {
 				if (isTypedDiscrepancy(error))
-					throw withObservedOrder(MOYASAR_PROVIDER_ID, error, {
+					throw errors.observed(error, {
 						...before.state,
 						incomplete: `payment ${current.id} changed after the request and its money does not add up`,
 						incompleteKind: "gap",
@@ -631,28 +470,18 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		try {
 			({ invoice: fresh, state: freshState } = await readInvoice(invoiceId));
 		} catch (error) {
-			if (isTypedDiscrepancy(error))
-				throw withObservedOrder(MOYASAR_PROVIDER_ID, error, fallback());
+			if (isTypedDiscrepancy(error)) throw errors.observed(error, fallback());
 			ctx.logger.warn(
 				scrubDiagnosticText(
-					`moyasar: reading invoice ${invoiceId} again after a recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+					`moyasar: reading invoice ${invoiceId} again after a recovery failed: ${errorMessage(error)}`,
 				),
 			);
 			return fallback();
 		}
 		const copies = (fresh.payments ?? []).filter((payment) => payment.id === current.id);
-		// Every copy as its source sent it, each with its source label (round 26, adapter blocker 4): the
-		// payment's own record (a zero-raw void supports no capture on its own), every copy the fresh
-		// invoice shows, and the preflight invoice's copy with the capture it proved. Frozen clones: no
-		// copy is rewritten with another's data, and none is dropped because a derived value repeats its
-		// amount. Two positive captures that differ are a capture conflict; the fresh invoice travels with
-		// the smaller capture and only a reversal a copy itself shows of it (`provenCopy`), while every
-		// copy, the record's own reversal included, stays in the conflict's evidence.
 		const prior = (before.invoice.payments ?? []).find((payment) => payment.id === current.id);
 		const priorCapture = prior ? preflightCapture(before.invoice, prior) : 0;
 		const detailCopy = captureCopy(read, "detail");
-		// The preflight invoice's copy under the preflight invoice's own status (round 27): the capture it
-		// supports is its own, the same amount `preflightCapture` proved for it.
 		const preflightCopies =
 			prior && priorCapture > 0
 				? [captureCopy(prior, "preflight-invoice", { invoice: before.invoice })]
@@ -671,10 +500,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 				fallback,
 				fresh,
 			);
-		// An invoice that went back to an earlier status than the preflight saw (paid, then initiated)
-		// is a gap on every answer this recovery would give as complete (round 20; round 21, adapter
-		// important 3: also when the payment's copies already agree with the capture the preflight
-		// proved), so the engine reads again before it trusts the balance.
+		// An invoice back at an earlier status than the preflight saw is a gap.
 		const regressed = invoiceRegressed(before.invoice.status, fresh.status);
 		const unlessRegressed = (order: PaymentOrderState): PaymentOrderState =>
 			regressed && order.incompleteKind !== "gap"
@@ -684,8 +510,6 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 						incompleteKind: "gap",
 					}
 				: order;
-		// The later copies agree with the payment's own read but lost the capture the preflight proved
-		// (round 20, adapter blocker 4): the fresh invoice is mapped with the void carrying it.
 		if (
 			current !== read &&
 			copies.length > 0 &&
@@ -694,8 +518,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			try {
 				return unlessRegressed(fromPlaced(fresh, { ...fresh, payments: replaced(fresh).payments }));
 			} catch (error) {
-				if (isTypedDiscrepancy(error))
-					throw withObservedOrder(MOYASAR_PROVIDER_ID, error, fallback());
+				if (isTypedDiscrepancy(error)) throw errors.observed(error, fallback());
 				return fallback();
 			}
 		}
@@ -703,9 +526,6 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			ctx.logger.warn(
 				`moyasar: invoice ${invoiceId} read again no longer lists payment ${current.id}`,
 			);
-			// Both reads are attributable to this invoice (round 17, adapter blocker 1): the payment is
-			// joined to the fresh invoice, so a second settled payment there raises the multi-payment
-			// discrepancy with both payments' money, never the payment alone as a scoped read.
 			try {
 				return {
 					...fromPlaced(fresh, { ...fresh, payments: [current, ...(fresh.payments ?? [])] }),
@@ -713,15 +533,10 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 					incompleteKind: "gap",
 				};
 			} catch (error) {
-				if (isTypedDiscrepancy(error))
-					throw withObservedOrder(MOYASAR_PROVIDER_ID, error, fallback());
+				if (isTypedDiscrepancy(error)) throw errors.observed(error, fallback());
 				return fallback();
 			}
 		}
-		// The invoice was read after the payment: a copy that agrees in amount, currency and canonical
-		// money, or that moved further on in every money figure, stands (round 18, adapter blocker 1:
-		// the equality check compares the payment amount and the canonical money, never only the raw
-		// status and fields).
 		if (
 			copies.every(
 				(copy) => !paymentChanged(copy, current) || paymentAdvanced(copy, current, fresh),
@@ -729,12 +544,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		)
 			return unlessRegressed(freshState);
 		const [copy] = copies;
-		/** The disagreement, logged once the recovery knows whether it joins the reads (round 24, N13-5). */
 		const disagrees = `moyasar: invoice ${invoiceId} read again shows payment ${current.id} as ${copy?.status}, which disagrees with its own read (${current.status})`;
-		/**
-		 * The fresh invoice with `payment` in place (the payment's own read, or the copy that established
-		 * the larger gross capture), marked a gap.
-		 */
 		const withPayment = (payment: MoyasarPayment, why: string): PaymentOrderState => {
 			try {
 				return {
@@ -746,14 +556,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 				return fallback();
 			}
 		};
-		// Copies that cannot be one payment (another amount or currency, a gross capture that changed
-		// beside a void, a purchase beside a manual capture of another amount): neither read is joined
-		// into the other. A typed discrepancy carries both observations as evidence, and the fresh
-		// invoice travels as its order with the payment's own read in place (round 18, adapter blocker
-		// 1). When the two only disagree on how the payment was charged, the error keeps both gross
-		// captures (`PaymentProviderError.captures`) and the order travels with the copy whose capture is
-		// smaller (round 20, engine blocker 1 and adapter important 5): that capture is the one every
-		// copy proves, and the engine holds the difference disputed instead of booking it.
+		// Copies that cannot be one payment: the order carries the smaller capture.
 		const conflicting = copies.find(
 			(candidate) => joinedPayment(current, candidate, fresh) === undefined,
 		);
@@ -762,20 +565,12 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			ctx.logger.warn(
 				`${disagrees}; the reads cannot be one payment, so a typed conflict carries both`,
 			);
-			// Each copy's gross capture on its own source's evidence (round 22, adapter important 2): the
-			// payment's read with the capture the preflight proved (`voidObservation`) or on its own
-			// record, and the fresh invoice's copy with that invoice's status. The order carries the
-			// smaller capture and a reversal of no more than it (`provenCopy`); both amounts stay in the
-			// conflict's evidence.
-			// Round 26 (adapter blocker 4): the copies as their sources sent them, the preflight invoice's
-			// included, never the joined `current`.
 			const observed: CaptureCopy[] = [
 				detailCopy,
 				captureCopy(conflicting, "invoice", { invoice: fresh }),
 				...preflightCopies,
 			];
-			throw withObservedOrder(
-				MOYASAR_PROVIDER_ID,
+			throw errors.observed(
 				conflictingCopies(why, observed),
 				withPayment(provenCopy(observed) ?? current, why),
 			);
@@ -795,43 +590,20 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 				incompleteKind: "gap",
 			};
 		} catch (error) {
-			if (isTypedDiscrepancy(error))
-				throw withObservedOrder(MOYASAR_PROVIDER_ID, error, fallback());
+			if (isTypedDiscrepancy(error)) throw errors.observed(error, fallback());
 			return fallback();
 		}
 	}
 
-	/**
-	 * The payment's own read joined with the invoice's disagreeing copy of it (round 17, adapter
-	 * blocker 2 and residual 5; round 18, adapter blocker 1): the positive money each establishes is
-	 * kept, never traded for the other's. Compared in canonical money (`moyasarPaymentMoney`), so an
-	 * implicit purchase capture (`paid` with a raw `captured` of zero is the whole amount) counts as
-	 * much as an explicit one: the larger canonical capture, the larger refund, and the later stage's
-	 * status, with their timestamps. A void carries the gross capture the other copy established, a
-	 * purchase's whole amount included (round 19, adapter blocker 3); an authorized payment
-	 * establishes none. Copies of one stage with different statuses (paid and captured) and the same
-	 * canonical capture leave the payment's own read as it is. Undefined when the copies cannot be one
-	 * payment (`conflictReason`): another amount or currency, money either copy cannot map, two
-	 * different reversals, a void beside a gross capture the other copy contradicts, or a purchase
-	 * beside a manual capture of another amount (`chargedDifferently`, round 19, adapter blocker 4).
-	 */
+	/** The copies joined, keeping the larger capture and refund; undefined on conflict. */
 	function joinedPayment(
 		current: MoyasarPayment,
 		copy: MoyasarPayment,
-		/** The invoice read `copy` came from: its status applies to that copy alone (round 29). */
 		copyInvoice: MoyasarInvoice,
 	): MoyasarPayment | undefined {
 		if (conflictReason(current, copy) !== undefined) return undefined;
 		if (current.status === "voided" || copy.status === "voided") {
-			// A void beside a consistent capture: the void is the later stage, and it keeps the gross
-			// capture either copy established, explicitly or as a purchase's whole amount (round 19,
-			// adapter blocker 3: a paid purchase read before a void stays captured, whatever the invoice
-			// status beside the void). An authorized payment establishes no capture, so its void
-			// carries none. Round 29 (adapter blocker 2): each copy's capture under its own source's
-			// context only (`ownCapture`): the invoice's copy under that invoice's status when the invoice
-			// contained it (a voided purchase the invoice records keeps its amount), the payment's own
-			// read on its record alone. The join carries that capture explicitly and is mapped on its own
-			// (`fromPlaced`), so no status is borrowed for the joined record.
+			// Each copy's capture comes from its own source only, so no status is borrowed.
 			const voided = current.status === "voided" ? current : copy;
 			const other = voided === current ? copy : current;
 			const established = (payment: MoyasarPayment): number =>
@@ -853,8 +625,6 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		const captured = copyMoney.capturedMinor > currentMoney.capturedMinor ? copy : current;
 		const capturedMinor = Math.max(currentMoney.capturedMinor, copyMoney.capturedMinor);
 		const refunded = copy.refunded > current.refunded ? copy : current;
-		// The joined status keeps the larger canonical capture: a `paid` purchase's capture is its
-		// amount, so a later stage that reports a raw capture keeps the purchase's when it is larger.
 		const raw = later.status === "paid" ? 0 : capturedMinor;
 		return {
 			...current,
@@ -866,11 +636,6 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		};
 	}
 
-	/**
-	 * The canonical gross capture the invoice read before a mutation proved for `payment`'s ID (round
-	 * 20, adapter blocker 4): a paid purchase's amount, or an explicit capture. 0 when the preflight did
-	 * not list the payment, listed it authorized or otherwise uncaptured, or its money cannot be read.
-	 */
 	function preflightCapture(invoice: MoyasarInvoice, payment: MoyasarPayment): number {
 		const prior = (invoice.payments ?? []).find((candidate) => candidate.id === payment.id);
 		if (!prior || prior.status === "voided") return 0;
@@ -883,18 +648,11 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		}
 	}
 
-	/**
-	 * Throws the capture conflict among `copies` (rounds 20 to 23): a typed discrepancy whose
-	 * `captures` keep every copy's supported gross capture (`moyasarConflictingReads`), carrying the
-	 * order `withCopy` builds around `provenCopy` (the smallest supported capture and the reversal the
-	 * copies show), marked a gap. When that order cannot be mapped, `fallback` travels instead.
-	 */
 	function throwCaptureConflict(
 		why: string,
 		copies: ReadonlyArray<CaptureCopy>,
 		withCopy: (copy: MoyasarPayment | undefined) => MoyasarInvoice,
 		fallback: () => PaymentOrderState,
-		/** The invoice read `withCopy` builds on: its status vouches only for its own copies (round 28). */
 		source: MoyasarInvoice,
 	): never {
 		let order: PaymentOrderState;
@@ -907,30 +665,16 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		} catch {
 			order = { ...fallback(), incomplete: why, incompleteKind: "gap" };
 		}
-		throw withObservedOrder(MOYASAR_PROVIDER_ID, conflictingCopies(why, copies), order);
+		throw errors.observed(conflictingCopies(why, copies), order);
 	}
 
-	/**
-	 * The positive-capture comparison a mutation's direct reply and its recovery read share (round 22,
-	 * adapter blocker 2; round 23, adapter blocker 1): `observation` (a refund reply, a void reply joined
-	 * with the capture the preflight proved by `voidObservation`, which can only equal it, or the payment
-	 * read back after a lost reply exactly as Moyasar sent it) against the preflight's copy of the
-	 * payment. Each side's capture comes from that side alone (round 27, adapter blocker 4): the
-	 * observation is the payment's own record, read without any invoice, so a raw zero-capture void
-	 * supports no capture and is compared with nothing. Moyasar captures a payment once, so two positive gross
-	 * captures that differ cannot both be true: they are a capture conflict, thrown with both and the
-	 * preflight invoice carrying `provenCopy` (the smaller capture, with the refund or void the reply
-	 * shows), marked a gap. Answers both captures otherwise.
-	 */
+	/** Moyasar captures a payment once: two positive captures that differ are a conflict. */
 	function preflightComparison(
 		before: { invoice: MoyasarInvoice; state: PaymentOrderState },
 		observation: MoyasarPayment,
 	): { prior: number; proven: number } {
 		const prior = preflightCapture(before.invoice, observation);
-		// The reply's (or the payment record's) own capture, from that record alone (round 27, adapter
-		// blocker 4): never under the preflight invoice's status. A zero-raw void proves a reversal and no
-		// gross capture on its own, so it is compared with nothing; the join that maps it
-		// (`voidObservation`) is not a copy.
+		// A zero-raw void proves no capture on its own, so it is compared with nothing.
 		const proven = ownCapture(observation) ?? 0;
 		if (prior > 0 && proven > 0 && prior !== proven) {
 			const listed = (before.invoice.payments ?? []).find(
@@ -952,19 +696,10 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		return { prior, proven };
 	}
 
-	/**
-	 * `invoice`, read as `source` with payments put in place, mapped (round 28, adapter blocker 2; round
-	 * 29, adapter blocker 2): `source`'s status applies only to the copies that read contained, exactly
-	 * as it contained them (`moyasarInvoiceStatusFor`), so it never lends a copy put in place a capture
-	 * its own sources did not establish. Every provider path that maps an invoice with a copy put in
-	 * place or joined goes through here: the recovery's normal and missing-copy joins, a conflict's or
-	 * discrepancy's attachment, the preflight fallback, a reply's order and the disputed-capture refresh.
-	 */
 	function fromPlaced(source: MoyasarInvoice, invoice: MoyasarInvoice): PaymentOrderState {
 		return fromMoyasarInvoice(invoice, { source });
 	}
 
-	/** `invoice` with `payment` in place of its copy of the same ID. */
 	function withPaymentIn(invoice: MoyasarInvoice, payment: MoyasarPayment): MoyasarInvoice {
 		return {
 			...invoice,
@@ -974,16 +709,6 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		};
 	}
 
-	/**
-	 * The order a validated mutation reply proves (round 22, adapter blocker 2): when the reply shows
-	 * another gross capture than the preflight's copy of the payment (another actor captured before the
-	 * void executed), the preflight invoice with the reply in place, marked `"scope"` (the invoice's
-	 * other payments come from the preflight). The proven capture and the reversal then land in the
-	 * same write as the command's outcome, with no further GET. Otherwise the preflight read, unchanged.
-	 * Two positive captures that disagree are a conflict (`preflightComparison`, which a recovery read
-	 * goes through too), thrown with both and the preflight carrying the smaller (`provenCopy`); a reply
-	 * that cannot be mapped beside the preflight is a gap.
-	 */
 	function replyOrder(
 		before: { invoice: MoyasarInvoice; state: PaymentOrderState },
 		reply: MoyasarPayment,
@@ -1002,42 +727,12 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 				incomplete: `the reply for payment ${reply.id} cannot be mapped beside the invoice read before the request`,
 				incompleteKind: "gap" as const,
 			};
-			if (isTypedDiscrepancy(error)) throw withObservedOrder(MOYASAR_PROVIDER_ID, error, gap);
+			if (isTypedDiscrepancy(error)) throw errors.observed(error, gap);
 			return gap;
 		}
 	}
 
-	/**
-	 * The invoice read beside each disputed capture's own record (round 21, adapter blocker 1 and the
-	 * Neon review's important 1): for every payment `disputed` names that the invoice lists, the
-	 * payment is read on its own (`GET /v1/payments/:id`). Its identity is checked against the invoice's
-	 * copy (same ID, invoice, amount, currency and source). Each source's money is taken on its own
-	 * evidence (round 22, adapter important 1: `ownCapture`): the invoice's copy with the invoice's
-	 * status, the payment's record alone, so a void whose raw capture is zero proves its reversal but no
-	 * gross capture.
-	 *
-	 * - Both copies agree on every money figure (gross capture, refunded, voided) and both establish the
-	 *   capture: the payment is reported in `corroboratedCaptures`.
-	 * - Two established gross captures differ: both copies are thrown as a capture conflict whose order
-	 *   carries the smaller capture and a reversal of no more than it (`provenCopy`).
-	 * - Only the payment's own record establishes a positive capture, which the invoice's mapping lacks
-	 *   (round 23, adapter blocker 2: a zero-raw void on an invoice not marked paid), and the reversals
-	 *   agree: the record stands in the invoice, so its explicit capture and its reversal keep their
-	 *   native IDs, and the snapshot is a gap with no corroboration. This is decided before the
-	 *   reversal amounts are compared, which would otherwise pass the invoice's mapping as complete.
-	 * - The captures agree (or one source establishes none) but a refund or void differs (round 22,
-	 *   adapter blocker 1: a refund made between the two GETs): the copies are joined (`joinedPayment`),
-	 *   so the reversal is booked under its stable ID, and the snapshot is a gap with no corroboration.
-	 *   A capture block never clears on a read that omitted money the other source shows. Copies that
-	 *   cannot be one payment are a typed discrepancy carrying both.
-	 * - Everything both sources establish agrees, but the payment's record establishes no capture (a
-	 *   zero-raw void beside the invoice's capture, which the order already carries): neither a
-	 *   corroboration nor a gap.
-	 *
-	 * A payment read that fails marks the snapshot a gap, so the pass is not complete and the dispute
-	 * stands. The engine clears a dispute only when the corroborated amount is the proven one; two
-	 * sources agreeing on more still wait for an operator.
-	 */
+	/** Reads each disputed capture's own record beside the invoice; a failed read leaves a gap. */
 	async function corroborateCaptures(
 		invoiceId: string,
 		invoice: MoyasarInvoice,
@@ -1047,17 +742,14 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 	): Promise<PaymentOrderState> {
 		const corroborated: string[] = [];
 		const unread: string[] = [];
-		/** Disputed payments whose copies were joined, and why. */
 		const joined = new Map<string, MoyasarPayment>();
 		const disagreements: string[] = [];
-		/** The invoice with every joined copy, and `attached` (one conflict's copy) in place. */
 		const withCopies = (attached?: MoyasarPayment): MoyasarInvoice => ({
 			...invoice,
 			payments: (invoice.payments ?? []).map((payment) =>
 				payment.id === attached?.id ? attached : (joined.get(payment.id) ?? payment),
 			),
 		});
-		/** A conflict between the two copies; `attached` (when given) is the copy its order carries. */
 		const conflict = (
 			why: string,
 			observed: ReadonlyArray<CaptureCopy>,
@@ -1079,7 +771,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			} catch (error) {
 				ctx.logger.warn(
 					scrubDiagnosticText(
-						`moyasar: reading disputed payment ${id} of invoice ${invoiceId} failed: ${error instanceof Error ? error.message : String(error)}`,
+						`moyasar: reading disputed payment ${id} of invoice ${invoiceId} failed: ${errorMessage(error)}`,
 					),
 				);
 				unread.push(id);
@@ -1118,18 +810,9 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 				copyMinor === undefined &&
 				listed.capturedMinor !== detailMinor
 			) {
-				// Only the payment's own record supports a capture (round 23, adapter blocker 2): the
-				// invoice's copy is a zero-raw void its invoice does not mark paid, so its mapping drops the
-				// capture. Decided before the reversal amounts are compared, whatever they show (round 24,
-				// adapter blocker 3): the record's explicit capture and its reversal stand under their
-				// native IDs, the read is a gap, and it corroborates nothing.
+				// Decided before the reversal amounts are compared, whatever they show.
 				const kept = `payment ${id} of invoice ${invoiceId} reports a gross capture of ${detailMinor} only on its own record (${detail.status}); the invoice's copy (${copy.status}) supports none: the record's capture is kept`;
 				if (own.refundedMinor !== listed.refundedMinor || own.voidedMinor !== listed.voidedMinor)
-					// The two reversals differ too (a partial capture voided for 500 on the record, a release
-					// of the whole 1,000 on the invoice): a typed discrepancy keeps both reversal observations
-					// as evidence and leaves the dispute open, while its order carries the only supported
-					// capture and the record's reversal of it (`provenCopy`). No capture range: one source
-					// supports a capture.
 					conflict(
 						`${kept}; it reports ${own.refundedMinor} refunded and ${own.voidedMinor} voided on its own record and ${listed.refundedMinor} refunded and ${listed.voidedMinor} voided on the invoice`,
 						observed,
@@ -1155,14 +838,12 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			try {
 				order = fromPlaced(invoice, withCopies());
 			} catch (error) {
-				// The joined copies do not add up beside the invoice: a typed discrepancy carries the
-				// invoice as it was read, marked a gap; anything else leaves the invoice as read.
 				const gap = {
 					...state,
 					incomplete: disagreements.join("; "),
 					incompleteKind: "gap" as const,
 				};
-				if (isTypedDiscrepancy(error)) throw withObservedOrder(MOYASAR_PROVIDER_ID, error, gap);
+				if (isTypedDiscrepancy(error)) throw errors.observed(error, gap);
 			}
 		const notes = [
 			...disagreements,
@@ -1179,15 +860,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		};
 	}
 
-	/**
-	 * A void read as one observation (round 21, adapter blocker 2 and important 1). A void's raw capture
-	 * of zero is ambiguous (Moyasar records voids that way): it takes the gross capture the read before
-	 * the request proved (`preflightCapture`, round 20), so the reversal carries what was captured. A
-	 * positive raw capture is evidence: when it disagrees with a positive preflight capture, neither
-	 * overwrites the other. Both observations are thrown as a capture conflict
-	 * (`moyasarConflictingReads`), and the order that travels with it is the preflight invoice with the
-	 * copy whose capture is smaller, marked a gap. Any other read is returned as it is.
-	 */
+	/** A void's zero raw capture is ambiguous, so it takes the capture the preflight proved. */
 	function voidObservation(
 		before: { invoice: MoyasarInvoice; state: PaymentOrderState },
 		read: MoyasarPayment,
@@ -1209,22 +882,12 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		);
 	}
 
-	/**
-	 * Whether an invoice read again shows an earlier lifecycle status than the read before the request
-	 * (round 20): a `paid` invoice back at `initiated`. Moyasar moves an invoice forward only.
-	 */
+	/** Moyasar moves an invoice forward only, so an earlier status than before is a gap. */
 	function invoiceRegressed(earlier: string, later: string): boolean {
 		const stage = (status: string) => (status === "paid" ? 2 : status === "initiated" ? 1 : 0);
 		return stage(later) > 0 && stage(later) < stage(earlier);
 	}
 
-	/**
-	 * When two reads of one payment show it charged in incompatible ways (round 19, adapter blocker
-	 * 4): one a purchase (`paid`, its whole amount captured) and the other a manual capture
-	 * (`captured`) of another amount. Answers the copy whose gross capture is larger; the order that
-	 * travels with the discrepancy keeps the other, smaller one (round 20); undefined when the reads
-	 * are compatible.
-	 */
 	function chargedDifferently(
 		current: MoyasarPayment,
 		copy: MoyasarPayment,
@@ -1241,14 +904,6 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		}
 	}
 
-	/**
-	 * Why two reads of one payment cannot describe one payment (round 18, adapter blocker 1), or
-	 * undefined: another payment amount or currency; money either copy cannot map; a purchase beside a
-	 * manual capture of another amount (round 19); two reversals
-	 * (refunded and voided) that contradict each other; or a void whose explicit gross capture
-	 * (`captured`) differs from the capture the other copy established (an explicit capture, or a
-	 * purchase's whole amount), or that reports none while the other copy captured explicitly.
-	 */
 	function conflictReason(current: MoyasarPayment, copy: MoyasarPayment): string | undefined {
 		if (copy.amount !== current.amount) return "another payment amount";
 		if (copy.currency !== current.currency) return "another currency";
@@ -1280,11 +935,6 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		return other.captured > 0 ? "a void that drops the other read's explicit capture" : undefined;
 	}
 
-	/**
-	 * Whether a payment read back after a mutation differs from the one read before it (round 18,
-	 * adapter blocker 1): in its status, payment amount or currency, raw money fields, or canonical
-	 * money (`moyasarPaymentMoney`; money either copy cannot map counts as a difference).
-	 */
 	function paymentChanged(current: MoyasarPayment, before: MoyasarPayment): boolean {
 		if (
 			current.status !== before.status ||
@@ -1307,21 +957,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		}
 	}
 
-	/**
-	 * Whether `later` is strictly further along than `earlier` in every money figure (rounds 16 to
-	 * 18): the same payment amount and currency, at least as much captured and refunded in canonical
-	 * money (`moyasarPaymentMoney`: a capture never shrinks), and either a later stage of the
-	 * payment's life (`paymentStage`: unsettled, authorized, paid, reversed) or, within the same
-	 * status, more refunded on the same capture (a further partial refund). A smaller capture beside a
-	 * later stage is a contradiction, not progress (round 17, adapter blocker 2). A void releases the
-	 * capture, but its explicit gross capture must stay what the earlier copy established (round 18,
-	 * adapter blocker 1: `conflictReason`): a void reporting a smaller `captured` than an explicit
-	 * capture of 800 is a contradiction. The later copy's money is mapped with the status of the invoice
-	 * that contained it (`moyasarInvoiceStatusFor(laterInvoice, later)`, round 19, adapter blocker 3;
-	 * round 29), so a void beside an invoice not marked paid
-	 * that drops a purchase the earlier read established is not progress either: the reads are joined. Two reversals (refunded, voided) are never further along
-	 * than each other: they contradict. A copy whose money cannot be mapped is never further along.
-	 */
+	/** Whether `later` is further along in every money figure; two reversals contradict. */
 	function paymentAdvanced(
 		later: MoyasarPayment,
 		earlier: MoyasarPayment,
@@ -1339,15 +975,10 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			return false;
 		}
 		if (after.refundedMinor < before.refundedMinor) return false;
-		// A void keeps the gross capture it reverses (round 19, adapter blocker 3): compared with the
-		// later read's invoice context, a void mapped without the purchase the earlier read established
-		// (an implicit capture beside an invoice not marked paid) is not progress, so the reads are
-		// joined and the purchase is carried into the void.
 		if (after.capturedMinor < before.capturedMinor) return false;
 		const laterStage = paymentStage(later.status);
 		const earlierStage = paymentStage(earlier.status);
 		if (laterStage !== earlierStage) return laterStage > earlierStage;
-		// The same stage: only the same status with more refunded on the same capture moved on.
 		return (
 			later.status === earlier.status &&
 			after.capturedMinor === before.capturedMinor &&
@@ -1364,11 +995,6 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		}
 	}
 
-	/**
-	 * A refund request's result. Only a success is the payment's one refund, `<paymentId>:refund`;
-	 * any other outcome is named after the request (`moyasarRefundAttemptId`) and carries its key,
-	 * so a failed or unknown attempt never shares a native ID with the refund or another attempt.
-	 */
 	function refundResult(
 		providerOrderId: string,
 		payment: MoyasarPayment,
@@ -1399,13 +1025,11 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			amountMinor,
 			state,
 			operations: [operation],
-			// A minimal copy (round 15): never the cardholder's name, card digits or the payer's IP.
 			raw: isPaymentRecord(raw) ? moyasarPaymentRaw(raw) : raw,
 			order,
 		};
 	}
 
-	/** Whether a `raw` value is a payment record (it carries an ID and a status). */
 	function isPaymentRecord(value: unknown): value is MoyasarPayment {
 		return (
 			typeof value === "object" &&
@@ -1433,30 +1057,24 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 				supportedCurrencies: currencies,
 				supportedMethods: methods,
 			});
-			// Not idempotent: Moyasar invoices have no `given_id`. The engine journals the intent before
-			// this call and recovers an uncertain create through `findCheckoutsByReference`.
+			// Not idempotent (no `given_id`): an uncertain create is recovered by reference.
 			const invoice = await client.createInvoice(request);
 			if (
 				invoice.amount !== request.amount ||
 				invoice.currency !== request.currency ||
 				invoice.metadata?.[MOYASAR_ORDER_REFERENCE_KEY] !== input.orderReferenceId ||
-				// Moyasar echoes create metadata (live-verified), so a different request key would be
-				// another attempt's invoice. A missing one is not such evidence and is tolerated.
+				// Moyasar echoes metadata: another request key means another attempt.
 				(moyasarRequestKeyOf(invoice) !== undefined &&
 					moyasarRequestKeyOf(invoice) !== input.idempotencyKey) ||
 				invoice.status !== "initiated" ||
 				(invoice.payments?.length ?? 0) > 0
 			) {
-				throw identityError("created invoice does not match the request", invoice);
+				throw errors.identity("created invoice does not match the request", invoice);
 			}
 			if (!isAbsoluteUrl(invoice.url)) {
-				throw identityError("created invoice has no absolute hosted page URL", invoice);
+				throw errors.identity("created invoice has no absolute hosted page URL", invoice);
 			}
-			// The deadline is the earlier of the one this request sent and the one Moyasar reports:
-			// a response with `expired_at: null` (Moyasar's default when it records none) or a later
-			// one never drops or extends what was asked. The same payability check as a fresh read
-			// then applies to it: a deadline already past (a clock skew, or a very short expiry)
-			// must not hand the payer a dead page.
+			// The earlier deadline wins: Moyasar answers `expired_at: null` when it records none.
 			const now = new Date();
 			const expiresAt = earliestDeadline(request.expired_at, invoice.expired_at);
 			const payable = moyasarPayableCheckoutUrl(invoice, input.locale, now);
@@ -1464,8 +1082,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 				payable && (expiresAt === undefined || Date.parse(expiresAt) > now.getTime())
 					? payable
 					: undefined;
-			// The invoice ID only: the merchant's order reference (a URL with an order token, say) is
-			// merchant data and never reaches a log line (review round 8, important 2).
+			// The invoice ID only: the merchant's order reference never reaches a log line.
 			ctx.logger.info(
 				checkoutUrl
 					? `moyasar: created invoice ${invoice.id}`
@@ -1482,12 +1099,10 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		},
 
 		async fetchOrder(providerOrderId: string, ctx?: ProviderContext): Promise<PaymentOrderState> {
-			// The whole ID, before any request (round 15): an invoice ID is a UUID.
 			assertInvoiceId(providerOrderId);
 			const invoice = await getInvoice(providerOrderId);
 			const state = fromMoyasarInvoice(invoice);
 			const disputed = ctx?.disputedCaptures;
-			// An ordinary read is the invoice alone; only a standing capture dispute costs more.
 			if (!disputed || disputed.size === 0) return state;
 			return corroborateCaptures(providerOrderId, invoice, state, disputed, ctx);
 		},
@@ -1497,16 +1112,12 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			args: PaymentRefundArgs,
 			ctx: ProviderContext,
 		): Promise<PaymentRefundResult> {
-			// The key names this request's outcome when it is not the payment's refund
-			// (`<paymentId>:refund-attempt:<key>`): without one, a lost response would leave an ID
-			// that names no request and that `fetchRefund` cannot read back.
+			// Without a key, `fetchRefund` could not read a lost response back.
 			if (typeof args.idempotencyKey !== "string" || args.idempotencyKey.trim() === "") {
-				throw rejected("REFUND_FAILED", "idempotencyKey is required");
+				throw errors.rejected("REFUND_FAILED", "idempotencyKey is required");
 			}
 			assertInvoiceId(providerOrderId);
 			const amountMinor = refundAmountOrReject(args, currencies);
-			// The invoice read before the request travels with every answer (round 14, decision 1),
-			// unless the recovery read a newer one (round 15).
 			const { invoice: before, state, payment } = await loadForMutation(providerOrderId);
 			if (!payment) {
 				throw refused(
@@ -1544,27 +1155,22 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			}
 			let response: MoyasarPayment;
 			try {
-				// Moyasar refunds have no idempotency. The one-refund-per-payment rule is the backstop: a
-				// duplicate dispatch is refused with "already refunded" instead of refunding twice.
+				// No refund idempotency: a duplicate is refused as "already refunded".
 				response = await client.refundPayment(payment.id, { amount: amountMinor });
 			} catch (error) {
 				if (refusedAsAlready(error, "refunded")) {
-					throw rejected(
+					throw errors.rejected(
 						"REFUND_LIMIT_REACHED",
 						`payment ${payment.id} has already been refunded`,
-						withObservedOrder(MOYASAR_PROVIDER_ID, error, state),
+						errors.observed(error, state),
 					);
 				}
-				// A refusal, or a throttled request: the recovery read would be throttled too, and the
-				// engine answers a rate limit as such instead of reporting an unknown outcome.
-				if (isRefusedOrThrottled(error)) throw withObservedOrder(MOYASAR_PROVIDER_ID, error, state);
-				// Uncertain (timeout, network, 5xx): read the payment once to learn the outcome.
+				if (isRefusedOrThrottled(error)) throw errors.observed(error, state);
 				let current: MoyasarPayment;
 				try {
 					current = await client.getPayment(payment.id);
 				} catch {
 					ctx.logger.warn(`moyasar: refund of ${payment.id} has an unknown outcome`);
-					// The error is reduced to name and scrubbed message: `raw` reaches logs and hooks.
 					return refundResult(
 						providerOrderId,
 						payment,
@@ -1575,15 +1181,11 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 						state,
 					);
 				}
-				// Identity first (round 16, adapter important 9): a read answering for another payment, or
-				// another invoice, amount or currency, is refused before anything of it is copied, and the
-				// refusal carries the preflight read.
+				// Identity first: another payment's read is refused before it is copied.
 				assertSamePayment(current, payment, providerOrderId, "refund recovery", state, {
 					source: false,
 				});
-				// The refund went to the payment read before dispatch, which was not a SADAD bill (that is
-				// refused above). A read naming another source, SADAD included, is another version of the
-				// record: it says nothing about this request, and must never fail it.
+				// Another source is another version of the record: it must never fail this request.
 				if (sourceContradicts(current, payment)) {
 					ctx.logger.warn(
 						scrubDiagnosticText(
@@ -1600,18 +1202,14 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 						state,
 					);
 				}
-				// What the recovery read travels with every answer from here (round 15): a void or a
-				// refund it found is booked beside this request's outcome.
 				const observed = paymentChanged(current, payment)
 					? await recoveredOrder(providerOrderId, { invoice: before, state }, current, ctx)
 					: state;
 				if (current.status === "refunded") {
 					if (current.refunded !== amountMinor) {
-						// Another refund (a dashboard refund of another amount) took the payment's one
-						// refund: this request's outcome is unknown, but that refund is money.
-						throw withObservedOrder(
-							MOYASAR_PROVIDER_ID,
-							identityError("payment was refunded with a different amount", current),
+						// Another refund took the one refund: an unknown outcome, but real money.
+						throw errors.observed(
+							errors.identity("payment was refunded with a different amount", current),
 							observed,
 						);
 					}
@@ -1625,9 +1223,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 						observed,
 					);
 				}
-				// Affirmative evidence of failure only: a verified void with nothing refunded (see
-				// `attemptCannotLand`). A paid payment may still take the lost request, and any other
-				// snapshot (an older `authorized` version, a status that regressed) proves nothing.
+				// Failure needs affirmative evidence: a paid payment may still take the refund.
 				if (attemptCannotLand(current)) {
 					ctx.logger.warn(
 						scrubDiagnosticText(
@@ -1663,21 +1259,15 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			}
 			assertSamePayment(response, payment, providerOrderId, "refund response", state);
 			if (response.status !== "refunded" || response.refunded !== amountMinor) {
-				// The request stays uncertain, but the identity-checked response is an observation of this
-				// payment (round 17, adapter important 1): a refund of another amount, or a void, it shows
-				// travels with the error, mapped like a recovery's read.
 				const observed = paymentChanged(response, payment)
 					? await recoveredOrder(providerOrderId, { invoice: before, state }, response, ctx)
 					: state;
-				throw withObservedOrder(
-					MOYASAR_PROVIDER_ID,
-					identityError("refund response does not confirm the requested refund", response),
+				throw errors.observed(
+					errors.identity("refund response does not confirm the requested refund", response),
 					observed,
 				);
 			}
 			ctx.logger.info(`moyasar: refunded ${amountMinor} on payment ${payment.id}`);
-			// The reply carries the capture it refunded: one the preflight did not show travels with the
-			// refund (round 22, adapter blocker 2: `replyOrder`).
 			return refundResult(
 				providerOrderId,
 				response,
@@ -1695,12 +1285,8 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			ctx: ProviderContext,
 		): Promise<PaymentVoidResult> {
 			assertInvoiceId(providerOrderId);
-			// The invoice read before the request travels with every answer (round 14, decision 1).
 			const { invoice, state, payment } = await loadForMutation(providerOrderId);
 			if (!payment) throw refused("VOID_FAILED", "the invoice has no payment to void", state);
-			// The command's amount and the reversal the answer carries come from one observation (round 21,
-			// adapter important 1): the attached order's reversal of this payment when it has one, and
-			// otherwise the void read with the capture the preflight proved (`voidObservation`).
 			const voided = (
 				current: MoyasarPayment,
 				raw: Record<string, unknown>,
@@ -1736,10 +1322,9 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			try {
 				response = await client.voidPayment(payment.id);
 			} catch (error) {
-				const observed = withObservedOrder(MOYASAR_PROVIDER_ID, error, state);
+				const observed = errors.observed(error, state);
 				const recheck = refusedAsAlready(error, "voided") || !isRefusedOrThrottled(error);
 				if (!recheck) throw observed;
-				// Already voided, or an uncertain outcome: the payment's own state decides.
 				let current: MoyasarPayment;
 				try {
 					current = await client.getPayment(payment.id);
@@ -1747,35 +1332,23 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 					throw observed;
 				}
 				assertSamePayment(current, payment, providerOrderId, "void recovery", state);
-				// What the recovery read travels with the answer (round 15): a payment that was paid
-				// meanwhile, refunded instead, or voided is booked whatever this void's outcome is.
 				const recovered = paymentChanged(current, payment)
 					? await recoveredOrder(providerOrderId, { invoice, state }, current, ctx)
 					: state;
-				if (current.status !== "voided")
-					throw withObservedOrder(MOYASAR_PROVIDER_ID, error, recovered);
+				if (current.status !== "voided") throw errors.observed(error, recovered);
 				return voided(current, moyasarPaymentRaw(current), recovered);
 			}
 			assertSamePayment(response, payment, providerOrderId, "void response", state);
 			if (response.status !== "voided") {
-				// An identity-checked response that shows another outcome (a refund instead of the void)
-				// is an observation of this payment (round 17, adapter important 1): it travels with the
-				// error, mapped like a recovery's read.
 				const observed = paymentChanged(response, payment)
 					? await recoveredOrder(providerOrderId, { invoice, state }, response, ctx)
 					: state;
-				throw withObservedOrder(
-					MOYASAR_PROVIDER_ID,
-					identityError("void response does not confirm the void", response),
+				throw errors.observed(
+					errors.identity("void response does not confirm the void", response),
 					observed,
 				);
 			}
 			ctx.logger.info(`moyasar: voided payment ${payment.id}`);
-			// A direct reply is one observation too: a capture that disagrees with the preflight's is a
-			// conflict (`voidObservation`), never a void of either amount alone. A capture the reply newly
-			// proves (another actor captured before the void executed) travels with its reversal in the
-			// attached order (round 22, adapter blocker 2: `replyOrder`), so the settlement write books
-			// both even when every follow-up read fails.
 			const observation = voidObservation({ invoice, state }, response);
 			return voided(
 				observation,
@@ -1789,11 +1362,6 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			ctx: ProviderContext,
 		): Promise<PaymentCancelCheckoutResult> {
 			assertInvoiceId(providerOrderId);
-			// The invoice a cancel's response or its recovery read, mapped like `fetchOrder` (round 15,
-			// engine important 6 and adapter important 1): a payment that won the race, or a refund on
-			// it, travels with the answer. A typed discrepancy is thrown with its evidence (round 16,
-			// adapter important 7): the engine blocks on it. Any other mapping failure leaves the
-			// invoice out (logged).
 			const mapped = (invoice: MoyasarInvoice): PaymentOrderState | undefined => {
 				try {
 					return fromMoyasarInvoice(invoice);
@@ -1801,7 +1369,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 					if (isTypedDiscrepancy(error)) throw error;
 					ctx.logger.warn(
 						scrubDiagnosticText(
-							`moyasar: the invoice read while cancelling ${providerOrderId} cannot be mapped: ${error instanceof Error ? error.message : String(error)}`,
+							`moyasar: the invoice read while cancelling ${providerOrderId} cannot be mapped: ${errorMessage(error)}`,
 						),
 					);
 					return undefined;
@@ -1815,8 +1383,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 					throw error;
 				}
 				const order = mapped(invoice);
-				if (invoice.status !== "canceled")
-					throw withObservedOrder(MOYASAR_PROVIDER_ID, error, order);
+				if (invoice.status !== "canceled") throw errors.observed(error, order);
 				return {
 					providerOrderId,
 					status: "canceled",
@@ -1828,18 +1395,16 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			try {
 				invoice = await client.cancelInvoice(providerOrderId);
 			} catch (error) {
-				// "Cancel failed. The Invoice is already canceled." or an uncertain outcome: re-read.
-				// Paid and on_hold invoices are refused (rejected 400) and stay refused.
+				// "Already canceled" or uncertain: re-read. Paid and on_hold invoices stay refused.
 				if (refusedAsAlready(error, "canceled") || !isRefusedOrThrottled(error)) {
 					return confirmCanceled(error);
 				}
 				throw error;
 			}
 			if (invoice.id !== providerOrderId || invoice.status !== "canceled") {
-				throw identityError("cancel response does not confirm the cancellation", invoice);
+				throw errors.identity("cancel response does not confirm the cancellation", invoice);
 			}
 			ctx.logger.info(`moyasar: canceled invoice ${providerOrderId}`);
-			// A cancel response that carries the payments collection is an observation too.
 			const order = Array.isArray(invoice.payments) ? mapped(invoice) : undefined;
 			return {
 				providerOrderId,
@@ -1850,32 +1415,13 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 		},
 
 		/**
-		 * Reads `<paymentId>:refund` or a request's `<paymentId>:refund-attempt:<requestKey>` from a
-		 * fresh invoice read. The payment the ID names is looked up among all the invoice's attempts,
-		 * and must belong to this invoice and its currency; an ID naming none of them is an identity
-		 * error. An attempt never carries money (a refund that landed is the payment's refund), so it
-		 * reads `failed` or `unknown` with 0 and its request key. `failed` needs affirmative evidence
-		 * that the refund did not happen and never will. For an attempt that is a verified terminal
-		 * void with nothing refunded (`attemptCannotLand`): a read naming a SADAD source contradicts
-		 * the request, which was sent only to a payment that was not a SADAD bill, so it leaves the
-		 * attempt `unknown` (review round 8, important 5). For `<paymentId>:refund` it is a void or
-		 * a SADAD bill with nothing refunded (`refundCannotLand`). A paid payment with nothing refunded is
-		 * `unknown`, not failed: a refund that timed out can still land, and reporting it failed
-		 * first would fire `onRefundFailed` and then `onRefunded` for the same refund. Any other
-		 * snapshot without a refund (an older `authorized` version, a status that regressed) is
-		 * `unknown` too, so the reservation stays for reconciliation or an operator. So is a payment
-		 * the invoice shows only as an unsettled attempt (initiated, failed, verified, expired,
-		 * abandoned, canceled): a read can lag the payment's own history, and an older version of the
-		 * refunded payment proves nothing about its refund.
-		 *
-		 * Every answer carries the invoice it read as `order` (`PaymentRefundDetail`, round 16): the
-		 * named refund alone would hide a void or a capture the same read shows.
+		 * A paid payment with nothing refunded is `unknown`, not failed: a timed-out refund can
+		 * still land, and reporting it failed first would fire `onRefundFailed` and then
+		 * `onRefunded`.
 		 */
 		async fetchRefund(providerOrderId: string, refundId: string): Promise<PaymentRefundDetail> {
 			assertInvoiceId(providerOrderId);
-			// The invoice is read and checked before the refund ID is looked up: an inconsistency it
-			// raises is about the invoice as a whole (round 19, engine blocker 4), so the engine never
-			// makes the caller's ID, which may not even exist, a requirement of the block.
+			// Check the invoice first, so the caller's ID never becomes a requirement of a block.
 			const {
 				invoice,
 				state,
@@ -1883,31 +1429,22 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			} = await readInvoice(providerOrderId).catch((error: unknown) => {
 				throw orderWideDiscrepancy(error);
 			});
-			// The whole invoice was read and checked to answer: it travels as `order` with the answer and
-			// with every refusal below (round 16, adapter important 3), so a void or refund it shows is
-			// booked in the same pass. The caller's refund ID is never quoted (adapter important 6).
 			const refuse = (message: string, body: unknown): never => {
-				throw withObservedOrder(MOYASAR_PROVIDER_ID, identityError(message, body), state);
+				throw errors.observed(errors.identity(message, body), state);
 			};
 			const named = (invoice.payments ?? []).filter(
 				(attempt) =>
 					moyasarRefundId(attempt.id) === refundId ||
 					refundAttemptKey(attempt.id, refundId) !== undefined,
 			);
-			// The settled payment itself wins should the invoice list its ID twice.
 			const payment = settled && named.includes(settled) ? settled : named[0];
-			// Round 32 (adapter important 1): Moyasar's "no such refund". The invoice it read lists no
-			// payment for the ID (a typo, or a payment of another invoice): refused as foreign, and marked
-			// not found (`refundNotFound`), so the plugin's reads treat it like any adapter's typed answer.
-			// An invoice that cannot be read (a 404 with another account's keys) is neither.
+			// No payment for the ID: foreign and not found. An unreadable invoice is neither.
 			if (!payment)
-				throw withObservedOrder(
-					MOYASAR_PROVIDER_ID,
-					new PaymentProviderError(
-						MOYASAR_PROVIDER_ID,
-						"moyasar: the refund ID does not belong to any payment of this invoice",
-						{ foreign: true, notFound: true },
-					),
+				throw errors.observed(
+					errors.plain("the refund ID does not belong to any payment of this invoice", {
+						foreign: true,
+						notFound: true,
+					}),
 					state,
 				);
 			if (payment.invoice_id != null && payment.invoice_id !== providerOrderId) {
@@ -1928,11 +1465,8 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 				...(requestKey !== undefined ? { requestKey } : {}),
 				order: state,
 			};
-			// An unsettled attempt: a stale version of the payment, or an attempt that never moved money.
-			// Neither shows whether a refund happened.
 			if (payment !== settled) return { ...operation, amountMinor: 0, state: "unknown" };
 			if (requestKey === undefined && money.refundedMinor > 0) {
-				// The same effective time the invoice mapping and the lookup report (round 14, nit).
 				const createdAt = moyasarOperationCreatedAt(payment.refunded_at);
 				return {
 					...operation,
@@ -1946,41 +1480,15 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			return { ...operation, amountMinor: 0, state: cannotLand ? "failed" : "unknown" };
 		},
 
-		/**
-		 * A request's attempt ID names a failed or unknown request, never money: a refund that lands
-		 * is the payment's refund, `<paymentId>:refund`.
-		 */
 		refundIdCarriesMoney(refundId: string): boolean {
 			return !isRefundAttemptId(refundId);
 		},
 
-		/**
-		 * Moyasar has one refund per payment and no refund ID, so the only question is whether the
-		 * payment's single refund is this request's. Refunds are synchronous (the API answers with the
-		 * refunded payment), so a fresh read of the invoice settles it:
-		 *
-		 * - refunded with the requested amount and currency → `found`, as `<paymentId>:refund`.
-		 *   Moyasar records no merchant reference, so this is matched on amount alone, and a
-		 *   same-amount refund made elsewhere (the dashboard) is indistinguishable. That is
-		 *   deliberate: a payment takes exactly one refund, so a refund of the requested amount is
-		 *   economically this request's outcome whoever sent it, and it lands on the same ledger key
-		 *   either way, so nothing is counted twice or lost.
-		 * - paid or captured, refundable, and `refunded === 0` → `absent`: the one allowance is
-		 *   unused, so this request did not refund anything.
-		 * - anything else (refunded with another amount, voided, no paid payment, a failed or
-		 *   unreadable read) → `inconclusive`, and the money stays reserved for an operator.
-		 * - a read whose money does not add up throws its typed discrepancy, so the engine blocks the
-		 *   order before any re-send.
-		 *
-		 * Every answer made from a read carries that read as `order` (round 13, finding A): it is a
-		 * full invoice read, complete like every Moyasar snapshot, so the engine books the money it
-		 * shows in the same write as the lookup's outcome and needs no further read for discovery.
-		 */
+		/** Matched on amount alone: Moyasar records no merchant reference on a refund. */
 		async findRefund(
 			providerOrderId: string,
 			request: PaymentRefundLookupRequest,
 		): Promise<PaymentRefundLookup> {
-			// An ID that is not a Moyasar ID is never read or quoted (round 14, adapter nit).
 			if (!isMoyasarId(providerOrderId))
 				return {
 					status: "inconclusive",
@@ -1991,12 +1499,10 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			try {
 				({ payment, state: order } = await readInvoice(providerOrderId));
 			} catch (error) {
-				// Impossible money is not a lookup failure: the engine records it as a block before it
-				// considers a re-send.
 				if (error instanceof PaymentProviderError && error.discrepancy) throw error;
 				return {
 					status: "inconclusive",
-					reason: `moyasar: could not read invoice ${providerOrderId}: ${scrubDiagnosticText(error instanceof Error ? error.message : String(error))}`,
+					reason: `moyasar: could not read invoice ${providerOrderId}: ${errors.describe(error)}`,
 				};
 			}
 			if (payment?.status === "refunded") {
@@ -2030,15 +1536,7 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			};
 		},
 
-		/**
-		 * `GET /v1/invoices?metadata[key]=value` filters server-side, and several `metadata[...]`
-		 * filters combine with AND (both sandbox-verified). With `idempotencyKey`, only the invoice of
-		 * that exact attempt can match, so an earlier attempt of the same order (expired, cancelled)
-		 * is never mistaken for the uncertain one. Matches are re-checked exactly and re-fetched one by
-		 * one, because list items carry no payments. Every page must answer as the page asked for,
-		 * name the following page (or none) as the next, and, when it names none, not report more
-		 * pages in `total_pages`; anything else is an incomplete search, which throws.
-		 */
+		/** `metadata[...]` filters combine with AND (sandbox-verified). */
 		async findCheckoutsByReference(
 			orderReferenceId: string,
 			_ctx?: ProviderContext,
@@ -2056,40 +1554,31 @@ export function moyasar(options: MoyasarOptions): MoyasarProvider {
 			let page: number | null = 1;
 			for (let fetched = 0; page !== null && fetched < MAX_REFERENCE_PAGES; fetched++) {
 				const response = await client.listInvoices({ page, metadata: filter });
-				// Pages must be read one after another (`moyasarNextPage`): a page answering as
-				// another, a `next_page` that skips or goes back, or a terminal page whose own
-				// `total_pages` says more exist leaves invoices unread, and reading what was seen as
-				// the whole answer would turn a partial search into a complete one. The messages
-				// name pages, never the merchant's reference (review round 8, important 2).
+				// Pages are read in order so a partial search never passes as complete.
 				const continuation = moyasarNextPage(page, response.meta);
 				if ("incomplete" in continuation) {
-					throw new PaymentProviderError(
-						MOYASAR_PROVIDER_ID,
-						`moyasar: the invoice search is incomplete: ${continuation.incomplete}`,
-					);
+					throw errors.plain(`the invoice search is incomplete: ${continuation.incomplete}`);
 				}
 				for (const invoice of response.invoices) if (matches(invoice)) ids.push(invoice.id);
 				page = continuation.next;
 			}
 			if (page !== null) {
-				throw new PaymentProviderError(
-					MOYASAR_PROVIDER_ID,
-					`moyasar: more than ${MAX_REFERENCE_PAGES} pages of invoices carry the searched reference`,
+				throw errors.plain(
+					`more than ${MAX_REFERENCE_PAGES} pages of invoices carry the searched reference`,
 				);
 			}
 			const states: PaymentOrderState[] = [];
 			for (const id of [...new Set(ids)]) {
 				const invoice = await getInvoice(id);
 				if (!matches(invoice)) {
-					throw identityError(`invoice ${id} no longer carries the searched reference`, invoice);
+					throw errors.identity(`invoice ${id} no longer carries the searched reference`, invoice);
 				}
 				states.push(fromMoyasarInvoice(invoice));
 			}
 			return states;
 		},
 
-		// No `resolveWebhookTarget`: the shared secret authenticates the whole Moyasar body (including
-		// `invoice_id`), and the engine re-fetches the invoice by that ID anyway.
+		// No `resolveWebhookTarget`: the shared secret authenticates the whole body.
 
 		async verifyWebhook(req: WebhookRequest): Promise<PaymentVerifyWebhookResult> {
 			const result = verifyMoyasarWebhook(req, { secret: webhookSecret, live: mode === "live" });

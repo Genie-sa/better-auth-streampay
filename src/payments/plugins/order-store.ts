@@ -36,7 +36,6 @@ export interface MutateResult<Row> {
 	applied: OrderUpdatePayload;
 }
 
-/** The order row after a mutation, as the database now holds it. */
 export function mutatedRow<Row>(result: MutateResult<Row>): Row {
 	return { ...result.previous, ...result.applied };
 }
@@ -49,10 +48,7 @@ export function hasGuardedUpdates(adapter: unknown): boolean {
 	);
 }
 
-/**
- * Applies `compute` to the latest row under optimistic `version` concurrency. `compute` runs again
- * on every retry, so it must derive its update from the row it receives and nothing else mutable.
- */
+// `compute` runs again on every retry, so it must derive its update only from the row it receives.
 export async function mutateOrder<Row extends Versioned>(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -99,58 +95,15 @@ export async function mutateOrder<Row extends Versioned>(
 	);
 }
 
-/**
- * A void and the money booked against it so far. A reversal can report more than the payment held
- * when it arrived (a pending refund still reserved part of it); the rest is booked once that money
- * is free, so the ledger converges on the provider's reversal whatever the delivery order.
- */
-export interface VoidBooking {
-	key: string;
-	amountMinor: number;
-}
-
-/** A ledger entry: the key of an operation applied once, or a void with its booked amount. */
-export type LedgerEntry = string | VoidBooking;
-
-export function isVoidBooking(entry: LedgerEntry): entry is VoidBooking {
-	return typeof entry !== "string";
-}
-
-export function readAppliedOperations(value?: string | null): LedgerEntry[] {
-	if (!value) return [];
-	const parsed: unknown = JSON.parse(value);
-	if (
-		!Array.isArray(parsed) ||
-		parsed.some(
-			(entry) =>
-				typeof entry !== "string" &&
-				(typeof entry !== "object" ||
-					entry === null ||
-					typeof entry.key !== "string" ||
-					!Number.isSafeInteger(entry.amountMinor) ||
-					entry.amountMinor < 0),
-		)
-	) {
-		throw new Error("gcc-payments: invalid applied operation ledger");
-	}
-	return parsed as LedgerEntry[];
-}
-
 export type InsertUniqueResult<Row> = { won: true; row: Row } | { won: false; row: Row | null };
 
-/**
- * Inserts a row keyed by a unique column and reports whether this writer won the key. The database
- * enforces the constraint (`unique: true` in the schema); a violation means another writer won, and
- * the winner is read back. Adapters that do not enforce uniqueness (the memory adapter) are handled
- * by reading the key back after the insert: the oldest row wins and a losing duplicate deletes
- * itself, so two writers whose initial reads both missed still agree on one owner.
- */
+// Adapters that do not enforce uniqueness (the memory adapter) are handled by reading the key back:
+// the oldest row wins and a losing duplicate deletes itself.
 export async function insertUnique<Row extends { id: string }>(
 	ctx: GenericEndpointContext,
 	model: string,
 	data: Record<string, unknown>,
 	key: Where[],
-	/** The insertion-time column that orders duplicates (`createdAt`, `receivedAt`). */
 	orderedBy = "createdAt",
 ): Promise<InsertUniqueResult<Row>> {
 	let created: Row;

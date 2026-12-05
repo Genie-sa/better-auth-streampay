@@ -128,106 +128,27 @@ export class PaymentProviderError extends Error {
 	readonly providerCode?: string | undefined;
 	/** The provider answered and provably did not apply the operation, whatever the HTTP status. */
 	readonly rejected: boolean;
-	/** The provider throttled the request (HTTP 429, Tap code 1225). Combine with `rejected`. */
+	/** The provider throttled the request (HTTP 429, or Tap code 1225 sent as HTTP 400). */
 	readonly rateLimited: boolean;
-	/**
-	 * The provider answered, and its money does not add up: more refunded than captured, totals that
-	 * contradict the operations, an amount the payment cannot hold. Set by an adapter whose
-	 * normalizer rejects such a record (an ordinary transport or parsing failure leaves it false).
-	 * The engine records a discrepancy block on the order (P8) when a read throws it, so refunds and
-	 * voids stop until a consistent read; any other error stays an ordinary, retryable failure.
-	 */
+	/** Money does not add up. The engine blocks refunds and voids until a consistent read. */
 	readonly discrepancy: boolean;
-	/**
-	 * With `discrepancy`: the native refund IDs the rejected observation needs explained. The ones
-	 * whose money makes up the inconsistency the adapter rejected (refunds above the capture, refunds
-	 * on a charge that captured nothing, a refund listed twice), and every refund in `evidence`. The
-	 * engine adds them to the block it records (P8), so a later pass must verify each one on its own
-	 * before the block can clear: a list that later omits one is not proof it went away. Empty when
-	 * the adapter cannot name them, and on every other error.
-	 */
+	/** With `discrepancy`: native refund IDs the rejected observation needs explained. */
 	readonly refundIds: readonly string[];
-	/**
-	 * With `discrepancy`: the native void (reversal) IDs in the rejected observation, like
-	 * `refundIds`: those in the inconsistency and every void in `evidence`.
-	 */
+	/** With `discrepancy`: native void IDs, like `refundIds`. */
 	readonly voidIds: readonly string[];
-	/**
-	 * With `discrepancy`: the money the rejected observation established, so a block does not forget
-	 * it with the rejected snapshot (review round 11, blockers 1 and 2). Every refund or void of this
-	 * order the observation read with live money (positive, and `succeeded`, `pending` or `unknown`),
-	 * siblings of the operation that triggered the throw included, each with where it was read
-	 * (`ObservedMoneyOperation.source`). Never a capture, a failure or an ID that cannot carry money
-	 * (Moyasar's refund-attempt IDs). The engine records it exactly like the operations of a snapshot
-	 * it rejected itself (`observationEvidence`): each refund's money joins the block's
-	 * `refundEvidence` per source, so only a later read at least as strong covers it. Its IDs are
-	 * already in `refundIds` and `voidIds`. An entry the constructor cannot read as such an operation
-	 * is dropped. Empty when the adapter established identity alone, and on every other error.
-	 */
+	/** With `discrepancy`: live refund and void money the rejected read established, with sources. */
 	readonly evidence: readonly ObservedMoneyOperation[];
-	/**
-	 * Money the observation saw that no operation it could identify explains (round 13): refunded or
-	 * voided money behind a record whose ID it cannot read (a Moyasar settled payment with a malformed
-	 * ID reporting 300 refunded, a Tap success with a malformed ID). Frozen; each amount a positive safe
-	 * integer, anything else dropped. An error that carries any is a discrepancy (`discrepancy` is set).
-	 * The engine adds it to the block as unexplained money (`PaymentOrderDiscrepancy.unexplained`),
-	 * which holds it until an operator checks the provider and lifts the block
-	 * (`admin.resolveDiscrepancy`): no later read clears it on its own. Empty (`{}`) on every other
-	 * error.
-	 */
+	/** Money the observation saw with no identifiable operation. Only an operator can clear it. */
 	readonly unexplained: Readonly<UnexplainedMoneyReport>;
-	/**
-	 * With `discrepancy`: copies of one payment that disagree on its gross capture (round 20, a purchase
-	 * of 1,000 beside a manual capture of 500), each copy's observation kept: its source, status and
-	 * gross capture, with the capture's native ID and currency (`CaptureConflict`). The engine books
-	 * the proven capture (the smallest observation: every copy supports it) for refundable money and
-	 * capture callbacks, keeps the difference disputed, and holds the block (round 21: freeze and
-	 * decide) until a complete pass in which the provider's sources agree on exactly the proven amount
-	 * (`PaymentOrderState.corroboratedCaptures`, read because `ProviderContext.disputedCaptures` named
-	 * the capture), or an operator states the gross capture (`admin.resolveCapture`). A lift never
-	 * decides it. Observations are grouped by capture ID and currency: copies in two currencies are no
-	 * capture range at all. An adapter that attaches an order (`order`) attaches it with the proven
-	 * capture. Frozen; malformed entries are dropped. Empty on every other error.
-	 */
+	/** With `discrepancy`: copies of one payment that disagree on its gross capture. */
 	readonly captures: readonly CaptureConflict[];
-	/**
-	 * The order the adapter read while performing the failed operation (round 14,
-	 * `PaymentObservedOrder`): the invoice a preflight checked before refusing a refund or void, the
-	 * charge and refunds a recovery search read before giving up. The engine books it in the write
-	 * that records the failure's outcome (releasing a refused command's reservation, or keeping an
-	 * uncertain one), so money it shows is never lost with the error. Its own `incomplete` keeps the
-	 * order's discovery due. Undefined when the adapter read no order.
-	 */
+	/** The order the adapter read during the failed operation, so its money is not lost. */
 	readonly order?: PaymentObservedOrder | undefined;
-	/**
-	 * The provider answered for something other than what was asked (round 18): another object or
-	 * ID, a refund of another charge or invoice, another merchant account or mode. Set by an adapter's
-	 * identity check (`identityRefusal`), such as `fetchRefund` refusing a refund whose parent or
-	 * merchant is not the order's. The operator's `verify-refunds` reports a refund read refused this
-	 * way as `foreign`; a transport failure or an unreadable body leaves it false (`unreadable`).
-	 * Never `rejected` on its own: a refusal of identity proves nothing about a mutation.
-	 */
+	/** The provider answered for another object, order or account. Never implies `rejected`. */
 	readonly foreign: boolean;
-	/**
-	 * The provider answered that the refund a `fetchRefund` call named does not exist (round 32): an ID
-	 * it never issued, such as an operator's typo. Set by an adapter's `refundNotFound`, never by an
-	 * HTTP status alone: a 404 can be about the order the adapter read to answer (Moyasar reads the
-	 * invoice), which says nothing about the refund. The plugin counts such a read as a complete read
-	 * of the refund, and as proof that the refund holds no money when an operator releases a hold that
-	 * names it (`not_applied`). Never `rejected` on its own.
-	 */
+	/** The named refund does not exist. Never set from a bare 404, which may be about the order. */
 	readonly notFound: boolean;
-	/**
-	 * With `discrepancy`, what the inconsistency is about (round 19, engine blocker 4): `"order"` when
-	 * the adapter rejected the order or invoice as a whole before it associated the inconsistency with
-	 * any one refund (Moyasar's invoice money that does not add up, read before the refund ID is looked
-	 * up), `"refund"` when it is about the refund the call named (its own record, or the refund that
-	 * record attributes the inconsistency to). The operator's `verify-refunds` requires the named ID
-	 * on the block only for a `"refund"` discrepancy, so an order-wide error never makes a mistyped or
-	 * nonexistent ID mandatory. Undefined: the engine infers it (a discrepancy that names refunds but
-	 * not the called one is order-wide; one that names none is about the called refund). Set it in a
-	 * custom adapter's `fetchRefund` whenever the scope is known.
-	 */
+	/** With `discrepancy`: whether it concerns the whole order or the called refund. */
 	readonly scope?: "order" | "refund" | undefined;
 	override readonly cause?: unknown;
 	constructor(
@@ -241,31 +162,21 @@ export class PaymentProviderError extends Error {
 			providerCode?: string | undefined;
 			rateLimited?: boolean;
 			discrepancy?: boolean;
-			/** Native refund IDs in the rejected money (see `refundIds`). */
 			refundIds?: readonly string[] | undefined;
-			/** Native void IDs in the rejected money (see `voidIds`). */
 			voidIds?: readonly string[] | undefined;
-			/** The money the rejected observation established (see `evidence`). */
 			evidence?: readonly ObservedMoneyOperation[] | undefined;
-			/** Money it saw without an identifiable operation (see `unexplained`). */
 			unexplained?: UnexplainedMoneyReport | undefined;
-			/** Copies of one payment that disagree on its gross capture (see `captures`). */
 			captures?: readonly CaptureConflict[] | undefined;
-			/** The order the adapter read while performing the operation (see `order`). */
 			order?: PaymentObservedOrder | undefined;
-			/** The provider answered for another object, parent or account (see `foreign`). */
 			foreign?: boolean;
-			/** The provider answered that the refund named does not exist (see `notFound`). */
 			notFound?: boolean;
-			/** What a discrepancy is about: the whole order, or the called refund (see `scope`). */
 			scope?: "order" | "refund" | undefined;
 		},
 	) {
 		super(message);
 		brandInstance(this, PROVIDER_ERROR_BRAND);
 		this.captures = captureConflicts(init?.captures);
-		// An attached order never carries more of a disputed capture than every copy proved (round 20,
-		// engine blocker 1), whoever attached it: the engine books what the order shows.
+		// An attached order never carries more of a disputed capture than every copy proved.
 		if (init?.order !== undefined) this.order = provenOrder(init.order, this.captures);
 		this.providerCode = init?.providerCode;
 		this.rateLimited = init?.rateLimited === true;
@@ -303,7 +214,6 @@ export class PaymentProviderError extends Error {
 			"closed",
 		]);
 	}
-	/** True when the provider refused because the order is already in one of `states`. */
 	reportsAlready(states: readonly string[]): boolean {
 		if (this.status !== 400 && this.status !== 409 && this.status !== 422) return false;
 		const pattern = new RegExp(`\\balready\\s+(?:been\\s+)?(?:${states.join("|")})\\b`, "i");
@@ -311,7 +221,6 @@ export class PaymentProviderError extends Error {
 	}
 }
 recogniseBrand(PaymentProviderError, PROVIDER_ERROR_BRAND);
-/** Distinct non-empty string IDs, frozen; anything else is dropped. */
 function nativeIds(ids: readonly unknown[] | undefined): readonly string[] {
 	if (!Array.isArray(ids)) return Object.freeze([]);
 	const distinct = new Set<string>();
@@ -319,29 +228,20 @@ function nativeIds(ids: readonly unknown[] | undefined): readonly string[] {
 	return Object.freeze([...distinct]);
 }
 
-/**
- * One copy's view of a payment's gross capture (round 20, `CaptureConflict`): where it was read
- * (`detail`, the payment's own record; `list`, the copy its order or invoice embeds), the provider's
- * status word for that copy, and the gross capture it establishes in minor units.
- */
+/** One copy's view of a payment's gross capture. */
 export interface ObservedCapture {
 	source: "detail" | "list";
 	status: string;
 	capturedMinor: number;
 }
 
-/**
- * Copies of one payment that disagree on its gross capture (`PaymentProviderError.captures`, round
- * 20): the capture operation's native ID (the ID the adapter's `captured` operation uses), its
- * currency, and every copy's observation. Proven: the smallest observation; claimed: the largest.
- */
+/** Copies of one payment that disagree on its gross capture. The smallest is the proven amount. */
 export interface CaptureConflict {
 	id: string;
 	currency: string;
 	observations: readonly ObservedCapture[];
 }
 
-/** The smallest and largest gross capture a conflict's copies report. */
 export function captureConflictRange(conflict: CaptureConflict): {
 	provenMinor: number;
 	claimedMinor: number;
@@ -350,13 +250,7 @@ export function captureConflictRange(conflict: CaptureConflict): {
 	return { provenMinor: Math.min(...amounts), claimedMinor: Math.max(...amounts) };
 }
 
-/**
- * `order` with each disputed capture (`CaptureConflict`) it lists capped at the proven amount, and its
- * captured total reduced by what was cut. Unchanged when nothing is cut. A conflict applies to a
- * captured operation only when both the native ID and the currency match (round 22, engine important
- * 3: another currency's minor units are not this capture's), and every applicable conflict counts:
- * the operation is capped at the smallest proven amount among them.
- */
+/** A conflict applies only when ID and currency both match. The smallest proven amount wins. */
 function provenOrder(
 	order: PaymentObservedOrder,
 	captures: readonly CaptureConflict[],
@@ -384,14 +278,8 @@ function provenOrder(
 	};
 }
 
-/** Provider status words a capture observation may keep: short lowercase words only. */
 const STATUS_WORD = /^[a-z][a-z_]{0,31}$/;
 
-/**
- * The well-formed capture conflicts of `value` (`PaymentProviderError.captures`), frozen: a native ID,
- * a currency code and at least two observations with a source, a short status word and a
- * non-negative safe-integer capture, of which at least two differ. Anything else is dropped.
- */
 function captureConflicts(value: unknown): readonly CaptureConflict[] {
 	if (!Array.isArray(value)) return Object.freeze([]);
 	const kept: CaptureConflict[] = [];
@@ -420,15 +308,12 @@ function captureConflicts(value: unknown): readonly CaptureConflict[] {
 	return Object.freeze(kept);
 }
 
-/** Money an observation saw without an identifiable operation (`PaymentProviderError.unexplained`). */
+/** Money an observation saw without an identifiable operation. */
 export interface UnexplainedMoneyReport {
-	/** Refunded money, in minor units. */
 	refundMinor?: number;
-	/** Voided (reversed) money, in minor units. */
 	voidMinor?: number;
 }
 
-/** The positive safe-integer amounts of an unexplained-money report, frozen; anything else dropped. */
 function unexplainedMoney(value: unknown): Readonly<UnexplainedMoneyReport> {
 	if (!isErrorBody(value)) return Object.freeze({});
 	const amount = (field: unknown) =>
@@ -441,7 +326,6 @@ function unexplainedMoney(value: unknown): Readonly<UnexplainedMoneyReport> {
 	});
 }
 
-/** Two unexplained-money reports joined: the larger amount per kind. */
 export function joinUnexplained(
 	...reports: ReadonlyArray<Readonly<UnexplainedMoneyReport> | undefined>
 ): UnexplainedMoneyReport {
@@ -457,12 +341,7 @@ export function joinUnexplained(
 	};
 }
 
-/**
- * One money operation a rejected observation established, and where it was read: `detail` for the
- * provider's own record of that operation (Tap's `GET /v2/refunds/:id`), `list` for an entry of an
- * order snapshot, a list row or an embedded summary. The engine weighs the two as it weighs its own
- * reads (P8): a success the provider's own record reported is never explained away by a failure.
- */
+/** One money operation a rejected observation established, and where it was read. */
 export interface ObservedMoneyOperation {
 	operation: PaymentMoneyOperation;
 	source: "detail" | "list";
@@ -475,11 +354,6 @@ const LIVE_REFUND_STATES: ReadonlySet<unknown> = new Set([
 	"unknown",
 ]);
 
-/**
- * The entries of `evidence` that are live refund or void money (see `PaymentProviderError.evidence`),
- * copied with their money fields only and frozen, each distinct entry once; anything else is
- * dropped.
- */
 function observedMoney(
 	evidence: readonly unknown[] | undefined,
 ): readonly ObservedMoneyOperation[] {
@@ -526,21 +400,13 @@ function providerMessages(body: unknown): string[] {
 export const isPaymentProviderError = (e: unknown): e is PaymentProviderError =>
 	e instanceof PaymentProviderError;
 
-/** One schema issue as a validation cause keeps it: Zod's issue code and a sanitized path. */
+/** One schema issue: Zod's issue code and a sanitized path. */
 export interface ProviderValidationIssue {
 	readonly code: string;
 	readonly path: readonly (string | number)[];
 }
 
-/**
- * The `cause` a provider error carries when a request or response failed its schema, instead of the
- * raw `ZodError`, whose paths and messages can quote merchant keys and values verbatim (a metadata
- * key can be a private URL or a credential). The adapters build it from the schema failure with
- * every path segment that is not a short plain field name (or one a credential pattern matches)
- * redacted, and no issue messages; its own message lists the codes and those paths. Branded like
- * the other payment errors, so `instanceof` and `isProviderValidationError` recognise a cause
- * created by any entry point of the package (`./tap`, `./moyasar`, `./payments`).
- */
+/** Schema failure cause with paths redacted and no messages: Zod errors can quote secrets. */
 export class ProviderValidationError extends Error {
 	readonly issues: readonly ProviderValidationIssue[];
 	/** Issues beyond the kept ones, counted but not kept. */
@@ -568,13 +434,7 @@ recogniseBrand(ProviderValidationError, VALIDATION_ERROR_BRAND);
 export const isProviderValidationError = (e: unknown): e is ProviderValidationError =>
 	e instanceof ProviderValidationError;
 
-/**
- * Nothing reached the provider's mutation endpoint, so whatever failed had no effect. A provider
- * error from a preparatory read keeps its status, code and throttling flag, so a throttled read
- * still surfaces as `PROVIDER_RATE_LIMITED`, and its `discrepancy` flag with the refund and void IDs
- * it named and the money it established (`evidence`): a preflight read that saw money that does not
- * add up still blocks the order (P8), on the same evidence, although this request was never sent.
- */
+/** Nothing reached the mutation endpoint. A failed read before it keeps its status and flags. */
 export function rejectedBeforeDispatch(provider: string, cause: unknown): PaymentProviderError {
 	const read = cause instanceof PaymentProviderError ? cause : undefined;
 	return new PaymentProviderError(
@@ -601,11 +461,7 @@ export function rejectedBeforeDispatch(provider: string, cause: unknown): Paymen
 	);
 }
 
-/**
- * The exception class names a diagnostic may repeat (round 16, adapter nit): the platform's own
- * transport and parsing failures. Any other `name` (a library's, or one a caller set to anything,
- * a key-shaped string included) is reported as `Error`.
- */
+/** Error names diagnostics may repeat. Any other `name` is free text and shows as `Error`. */
 const RECOGNISED_ERROR_NAMES: ReadonlySet<string> = new Set([
 	"Error",
 	"TypeError",
@@ -615,11 +471,6 @@ const RECOGNISED_ERROR_NAMES: ReadonlySet<string> = new Set([
 	"RangeError",
 ]);
 
-/**
- * The class name a thrown value may expose in a message or a bounded cause: this package's own
- * error classes (recognised by their brand, never by the `name` string), one of the recognised
- * platform names (`RECOGNISED_ERROR_NAMES`), otherwise `Error`. A thrown value's `name` is free text.
- */
 export function recognisedErrorName(error: unknown): string {
 	if (error instanceof PaymentProviderError) return "PaymentProviderError";
 	if (error instanceof PaymentPluginError) return "PaymentPluginError";
@@ -628,21 +479,7 @@ export function recognisedErrorName(error: unknown): string {
 	return typeof name === "string" && RECOGNISED_ERROR_NAMES.has(name) ? name : "Error";
 }
 
-/**
- * `error` with the order an adapter read before giving up attached (round 14,
- * `PaymentObservedOrder`). A `PaymentProviderError` is copied with `order` set, keeping its message,
- * status, body, provider code, classification, money report and its own `cause` (round 15: so
- * `isProviderValidationError(error.cause)` still recognises a validation failure). A
- * `PaymentPluginError` keeps its code, message and `rejected` flag, and carries the order on its
- * `cause`, where `observedOrderOf` reads it (round 16): a provider-error cause is copied with the
- * order set, any other cause is wrapped in a `PaymentProviderError` that carries the order and keeps
- * the original as its own `cause`. An error that already carries an order (on itself or its causes)
- * is returned unchanged: an order the call read later is never replaced by an earlier one. Any other
- * error becomes a non-rejected `PaymentProviderError`, so an uncertain outcome stays uncertain; its
- * message names only the thrown value's class (`recognisedErrorName`), and its `cause` is `{ name }`
- * alone (round 15): a thrown value outside the provider's own HTTP layer can carry anything, request
- * headers included. Unchanged too when there is no order.
- */
+/** Attaches the order an adapter read before giving up. Unknown errors keep only their class name. */
 export function withObservedOrder(
 	provider: string,
 	error: unknown,
@@ -688,14 +525,7 @@ export function withObservedOrder(
 	);
 }
 
-/**
- * The order a failed provider call observed (`PaymentProviderError.order`), on the error itself or
- * on a `PaymentProviderError` in its `cause` chain (an adapter's refusal wraps the provider error
- * that carries what its preflight read). The nearest one wins, and the whole chain is walked
- * (round 17, engine important 5): any number of contextual wrappers around the provider error keeps
- * its order visible, so `withObservedOrder` never attaches an earlier one over it. A chain that loops
- * back on itself stops at the first repeat. Undefined when none carries one.
- */
+/** The nearest order a failed provider call observed, walking the whole `cause` chain. */
 export function observedOrderOf(error: unknown): PaymentObservedOrder | undefined {
 	const seen = new Set<unknown>();
 	let current: unknown = error;
@@ -708,14 +538,7 @@ export function observedOrderOf(error: unknown): PaymentObservedOrder | undefine
 	return undefined;
 }
 
-/**
- * An adapter's identity refusal (round 18): the provider answered, but for another object, another
- * parent order (a refund of another charge or invoice), or another merchant account or mode. A
- * non-rejected `PaymentProviderError` marked `foreign`, so the operator's `verify-refunds` reports
- * the refund as `foreign` rather than `unreadable`. `body` is a diagnostic copy the adapter already
- * scrubbed. Exported for custom adapters: `fetchRefund` must throw one when the provider's record of
- * the refund names another order or account.
- */
+/** The provider answered about another object, order or account. `fetchRefund` must throw it then. */
 export function identityRefusal(
 	provider: string,
 	message: string,
@@ -733,14 +556,7 @@ export function identityRefusal(
 	});
 }
 
-/**
- * An adapter's "no such refund" answer (round 32): the provider says the refund `fetchRefund` named
- * does not exist. A non-rejected `PaymentProviderError` marked `notFound`. Throw it only when the
- * provider's answer is about the refund itself (Tap answers an unknown refund ID with HTTP 400 and code
- * 9997 or 1160, not 404); a failed read of the order or invoice the adapter reads to answer is not one.
- * The plugin also recognises it as the `cause` of another error (`isRefundNotFound`). Exported for
- * custom adapters.
- */
+/** The provider says the named refund does not exist (Tap: HTTP 400 with code 9997 or 1160). */
 export function refundNotFound(
 	provider: string,
 	message: string,
@@ -754,10 +570,6 @@ export function refundNotFound(
 	});
 }
 
-/**
- * Whether `error`, or a `PaymentProviderError` in its `cause` chain, is a "no such refund" answer
- * (`PaymentProviderError.notFound`, `refundNotFound`, round 32), walked as `isIdentityRefusal` walks it.
- */
 export function isRefundNotFound(error: unknown): boolean {
 	const seen = new Set<unknown>();
 	let current: unknown = error;
@@ -769,11 +581,6 @@ export function isRefundNotFound(error: unknown): boolean {
 	return false;
 }
 
-/**
- * Whether `error`, or a `PaymentProviderError` in its `cause` chain, is an identity refusal
- * (`PaymentProviderError.foreign`, round 18). The chain is walked as `observedOrderOf` walks it, so a
- * contextual wrapper keeps the marker visible; a loop stops at the first repeat.
- */
 export function isIdentityRefusal(error: unknown): boolean {
 	const seen = new Set<unknown>();
 	let current: unknown = error;
@@ -785,11 +592,6 @@ export function isIdentityRefusal(error: unknown): boolean {
 	return false;
 }
 
-/**
- * `error` marked as a discrepancy about the whole order (`PaymentProviderError.scope: "order"`,
- * round 19), when it is a typed discrepancy without a scope; anything else is returned unchanged. For
- * an adapter whose refund read checks the order before it looks the refund up.
- */
 export function orderWideDiscrepancy(error: unknown): unknown {
 	if (!(error instanceof PaymentProviderError) || !error.discrepancy || error.scope !== undefined)
 		return error;
@@ -812,23 +614,13 @@ export function orderWideDiscrepancy(error: unknown): unknown {
 	});
 }
 
-/**
- * Whether a typed discrepancy a read of refund `refundId` raised is about that refund (round 18,
- * engine important 1; round 19, engine blocker 4): the adapter's own `scope` when it set one
- * (`PaymentProviderError.scope`); otherwise it names the refund, or names no refund at all (the read
- * was about that refund alone). A discrepancy that names other refunds but not this one is
- * order-wide. Any error that is not a `PaymentProviderError` is about the refund.
- */
+/** A discrepancy that names other refunds but not this one is order-wide. */
 export function discrepancyAbout(error: unknown, refundId: string): boolean {
 	if (!(error instanceof PaymentProviderError)) return true;
 	if (error.scope !== undefined) return error.scope === "refund";
 	return error.refundIds.length === 0 || error.refundIds.includes(refundId);
 }
 
-/**
- * The native refund and void IDs a typed discrepancy names (`PaymentProviderError.refundIds` and
- * `voidIds`), for the engine to add to the block it records. Empty for any other error.
- */
 export function discrepancyIds(error: unknown): {
 	refundIds: readonly string[];
 	voidIds: readonly string[];
@@ -837,12 +629,6 @@ export function discrepancyIds(error: unknown): {
 	return { refundIds, voidIds };
 }
 
-/**
- * Everything a typed discrepancy carries for the block the engine records (P8): the IDs it names,
- * the money its rejected observation established (`PaymentProviderError.evidence`) and the money it
- * saw without an identifiable operation (`PaymentProviderError.unexplained`). Empty for any other
- * error.
- */
 export function discrepancyObservation(error: unknown): {
 	refundIds: readonly string[];
 	voidIds: readonly string[];
@@ -861,20 +647,18 @@ export function discrepancyObservation(error: unknown): {
 	};
 }
 
-/** An error the engine marked as a money discrepancy (`plugins/validate.ts`, same registry symbol). */
 function markedDiscrepancy(error: unknown): boolean {
 	return (
 		error instanceof Error && Reflect.get(error, Symbol.for("gcc-payments.discrepancy")) === true
 	);
 }
 
-/**
- * True only for errors explicitly marked `rejected`: validation failed before any request, or the
- * mutation's own response proves the provider refused it. A bare HTTP status is never enough,
- * because a provider method may fail on a follow-up read after its mutation succeeded. Callers that
- * can verify through GET treat "already in target state" refusals as recoverable instead.
- */
+/** True only when marked `rejected`: a follow-up read may fail after the mutation succeeded. */
 export function isDefinitiveRejection(error: unknown): boolean {
 	if (error instanceof PaymentPluginError) return error.rejected;
 	return error instanceof PaymentProviderError && error.rejected;
+}
+
+export function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }

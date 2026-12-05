@@ -1,9 +1,4 @@
-/**
- * The Standard Schema v1 interface (https://standardschema.dev), declared here so the package's
- * public declarations name no validation library. Endpoint options are typed with it instead of
- * Zod's classes: better-call infers request types from it, a Zod 4 schema satisfies it
- * structurally, and a consumer on zod@3 (or on no Zod at all) type-checks the declarations.
- */
+/** Standard Schema v1 interface, declared here so public declarations name no validation library. */
 export interface PublicSchema<Input = unknown, Output = Input> {
 	readonly "~standard": PublicSchemaProps<Input, Output>;
 }

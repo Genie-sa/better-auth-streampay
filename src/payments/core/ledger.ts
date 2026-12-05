@@ -10,12 +10,7 @@ export interface LedgerOperation {
 	currency: PaymentCurrency;
 }
 
-/**
- * The persisted identity of a native money operation. Webhook deliveries, return-page fetches,
- * admin commands and reconciles all record operations under this key, so it depends only on the
- * provider and the operation's native ID, never on how the evidence arrived. It must stay
- * byte-stable across releases.
- */
+/** Persisted key of a native money operation. It must stay byte-stable across releases. */
 export function ledgerKey(
 	provider: Pick<PaymentProvider, "id">,
 	operation: Pick<LedgerOperation, "kind" | "id">,

@@ -1,7 +1,3 @@
-/**
- * Provider discovery for checkout pickers: what each configured provider accepts and can do, with
- * an optional availability check against one amount. Static configuration only: no provider call.
- */
 import { createAuthEndpoint } from "better-auth/api";
 import { z } from "zod";
 import { PAYMENT_CURRENCIES, type PaymentCurrency, parseAmount } from "../core/money";
@@ -10,7 +6,6 @@ import type { PublicSchema } from "../core/schema";
 import type { PaymentMethod } from "../core/types";
 import { moneySchema } from "./shared";
 
-/** The capabilities a checkout picker or an operator screen needs. */
 export type PaymentProviderOptionCapabilities = Pick<
 	ProviderCapabilities,
 	| "partialRefund"
@@ -29,7 +24,7 @@ export interface PaymentProviderOption<Id extends string = string> {
 	display: ProviderDisplay;
 	supportedCurrencies: PaymentCurrency[];
 	supportedMethods: PaymentMethod[];
-	/** Smallest chargeable amount per currency, in minor units. Empty when the provider sets none. */
+	/** Smallest chargeable amount per currency, in minor units. */
 	minimumAmountMinor: Partial<Record<PaymentCurrency, number>>;
 	capabilities: PaymentProviderOptionCapabilities;
 	/** Always true without an amount in the query; otherwise whether this provider can take it. */
@@ -64,7 +59,7 @@ const listProvidersQuerySchema: PublicSchema<
 	})
 	.optional();
 
-export function providerOption(
+function providerOption(
 	provider: PaymentProvider,
 	query: PaymentListProvidersQuery = {},
 ): PaymentProviderOption {
@@ -95,10 +90,7 @@ export function providerOption(
 	return option;
 }
 
-/**
- * `GET /gcc-payments/providers`: every configured provider, in configuration order. Public, like the
- * provider list a checkout page renders; it reveals no keys or account data.
- */
+/** Public, like the provider list a checkout page renders: it reveals no keys or account data. */
 export function listProvidersEndpoint(providers: Record<string, PaymentProvider>) {
 	return createAuthEndpoint(
 		"/gcc-payments/providers",

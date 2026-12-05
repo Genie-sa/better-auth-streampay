@@ -1,7 +1,4 @@
-/**
- * Zod schemas for absolute URLs. Kept apart from `url.ts` so that the declarations of anything that
- * only names `AbsoluteUrl` (the provider contract, `./payments/server-client`) never import Zod.
- */
+/** Kept apart from `url.ts` so declarations that only name `AbsoluteUrl` never import Zod. */
 import { z } from "zod";
 import { type AbsoluteUrl, isAbsoluteUrl } from "./url";
 
@@ -19,7 +16,6 @@ export function createAbsoluteUrlSchema(maxLength?: number): z.ZodType<AbsoluteU
 		},
 	);
 }
-// Annotated with the one-argument form, which zod@3 and zod@4 both declare, so the public
-// declarations do not depend on Zod 4's internal type parameters.
+// The one-argument form, which zod@3 and zod@4 both declare, keeps Zod 4 internals out of the d.ts.
 export const absoluteUrlSchema: z.ZodType<AbsoluteUrl> = createAbsoluteUrlSchema();
 export const absoluteUrlMax1024Schema: z.ZodType<AbsoluteUrl> = createAbsoluteUrlSchema(1024);
