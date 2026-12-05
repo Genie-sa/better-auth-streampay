@@ -1,0 +1,9 @@
+{
+	"errors": [
+		{
+			"code": "1156",
+			"description": "Refund reason is missing"
+		}
+	],
+	"reference_id": "TS05A1720261954Pr2m0212447"
+}

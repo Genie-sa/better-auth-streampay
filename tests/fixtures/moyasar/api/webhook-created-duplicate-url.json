@@ -1,0 +1,12 @@
+{
+	"status": 200,
+	"body": {
+		"id": "5539415c-7ac3-42e5-ba41-c5974aaf6656",
+		"http_method": "post",
+		"url": "https://merchant.example/moyasar",
+		"created_at": "2026-12-02T20:39:39.898Z",
+		"events": ["payment_paid"],
+		"verified": false,
+		"verified_at": null
+	}
+}

@@ -1,0 +1,24 @@
+{
+	"status": 201,
+	"body": {
+		"id": "928b03f5-5574-48b1-8768-9c6f27f1b825",
+		"status": "initiated",
+		"amount": 1000,
+		"currency": "SAR",
+		"description": "GCC fixture order",
+		"logo_url": "https://api.moyasar.com/images/default-logo.png",
+		"amount_format": "10.00 SAR",
+		"url": "https://checkout.moyasar.com/invoices/928b03f5-5574-48b1-8768-9c6f27f1b825?lang=en",
+		"callback_url": "https://example.com/notify",
+		"expired_at": "2027-01-30T12:00:00.000Z",
+		"created_at": "2026-12-02T19:34:51.684Z",
+		"updated_at": "2026-12-02T19:34:51.684Z",
+		"back_url": "https://example.com/cancel?ref=ord_fixture_1",
+		"success_url": "https://example.com/return?ref=ord_fixture_1",
+		"metadata": {
+			"gcc_order_reference": "ord_fixture_1",
+			"custom": "x"
+		},
+		"payments": []
+	}
+}

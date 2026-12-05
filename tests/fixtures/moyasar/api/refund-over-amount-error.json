@@ -1,0 +1,8 @@
+{
+	"status": 400,
+	"body": {
+		"type": "invalid_request",
+		"message": "Refund amount 1001 exceeds outstanding paid/captured amount 1000.",
+		"errors": null
+	}
+}

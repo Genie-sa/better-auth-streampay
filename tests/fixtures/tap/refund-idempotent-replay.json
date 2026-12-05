@@ -1,0 +1,65 @@
+{
+	"id": "re_TS06A1920261942Rw9e0212239",
+	"object": "refund",
+	"api_version": "V2",
+	"live_mode": false,
+	"amount": 3,
+	"charge_id": "chg_TS03A4120261937Bm420212603",
+	"created": "1796240539333",
+	"date": "1796240540321",
+	"currency": "SAR",
+	"status": "REFUNDED",
+	"reference": {
+		"id": "1902261942123487218",
+		"gateway": "123456789",
+		"payment": "activity_TS01A1920261942Dg3y0212364",
+		"acquirer": "633619245539",
+		"merchant": "gccpay-fx-1-rf-f",
+		"idempotent": "gccpay-fx-1-rf-f-idem"
+	},
+	"receipt": {
+		"id": "401902261942124549",
+		"email": false,
+		"sms": false
+	},
+	"response": {
+		"code": "000",
+		"message": "Refunded"
+	},
+	"post": {
+		"status": "SUCCESS",
+		"url": "https://merchant.example/hook/refund-f"
+	},
+	"acquirer": {
+		"response": {
+			"code": "000",
+			"message": "Refunded"
+		}
+	},
+	"gateway": {
+		"response": {
+			"code": "000",
+			"message": "Refunded"
+		}
+	},
+	"method": "GET",
+	"transaction": {
+		"authorization_id": "245539",
+		"timezone": "UTC+03:00",
+		"asynchronous": false,
+		"amount": 3,
+		"currency": "SAR",
+		"date": {
+			"created": 1796240539333,
+			"completed": 1796240540321,
+			"transaction": 1796240539333
+		}
+	},
+	"wallet": {
+		"debit": false
+	},
+	"merchant": {
+		"id": "599424"
+	},
+	"reason": "requested_by_customer"
+}

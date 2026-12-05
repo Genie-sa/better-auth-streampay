@@ -1,0 +1,11 @@
+{
+	"headers": {
+		"user-agent": "Moyasar Payment Gateway",
+		"content-type": "application/json; charset=utf-8",
+		"x-event-attempt-number": "1",
+		"x-event-id": "069bbac1-8bca-4340-82c5-3d634a999236",
+		"x-event-secret": "whsec_fixture_moyasar_0001",
+		"x-event-type": "payment_refunded"
+	},
+	"rawBody": "{\"id\":\"069bbac1-8bca-4340-82c5-3d634a999236\",\"type\":\"payment_refunded\",\"created_at\":\"2026-12-02T19:41:56+00:00\",\"secret_token\":\"whsec_fixture_moyasar_0001\",\"account_name\":null,\"live\":false,\"data\":{\"id\":\"0825226f-bc52-49b1-9306-d418fc0d4ca0\",\"status\":\"refunded\",\"amount\":3000,\"fee\":0,\"currency\":\"SAR\",\"refunded\":1000,\"refunded_at\":\"2026-12-02T19:41:56.517Z\",\"captured\":0,\"captured_at\":null,\"voided_at\":null,\"description\":\"GCC fixture\",\"amount_format\":\"30.00 SAR\",\"fee_format\":\"0.00 SAR\",\"refunded_format\":\"10.00 SAR\",\"captured_format\":\"0.00 SAR\",\"invoice_id\":\"7be28b6b-4875-49ce-816e-2f2449030d6a\",\"ip\":\"203.0.113.10\",\"callback_url\":\"https://example.com/payment-return\",\"created_at\":\"2026-12-02T19:41:28.441Z\",\"updated_at\":\"2026-12-02T19:41:56.517Z\",\"metadata\":null,\"source\":{\"type\":\"creditcard\",\"company\":\"visa\",\"parent_scheme\":\"visa\",\"name\":\"Test User\",\"number\":\"4111-11XX-XXXX-1111\",\"gateway_id\":\"moyasar_cc_UPosUzzR37GsKpK6xRYUALR\",\"reference_number\":\"992633625444\",\"refund_reference\":\"992633610077\",\"void_reference\":null,\"capture_reference\":null,\"token\":null,\"message\":\"APPROVED\",\"transaction_url\":null,\"response_code\":\"00\",\"authorization_code\":\"003928\",\"issuer_name\":\"MOYASAR PAY SANDBOX\",\"issuer_country\":\"SA\",\"issuer_card_type\":\"credit\",\"issuer_card_category\":\"PREPAID\"},\"splits\":[]}}"
+}

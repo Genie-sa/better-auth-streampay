@@ -1,0 +1,96 @@
+{
+	"id": "chg_TS03A4120261937Bm420212603",
+	"object": "charge",
+	"live_mode": false,
+	"customer_initiated": true,
+	"api_version": "V2",
+	"method": "CREATE",
+	"status": "INITIATED",
+	"amount": 10.5,
+	"currency": "SAR",
+	"threeDSecure": true,
+	"card_threeDSecure": true,
+	"save_card": false,
+	"product": "GOSELL",
+	"description": "gcc-payments tap fixture 1",
+	"metadata": {
+		"orderReferenceId": "gccpay-fx-1"
+	},
+	"order": {},
+	"transaction": {
+		"timezone": "UTC+03:00",
+		"created": "1796240261603",
+		"url": "https://checkout.tap.company/?mode=page&themeMode=&language=ar&token=REDACTED_HOSTED_PAGE_TOKEN",
+		"expiry": {
+			"period": 30,
+			"type": "MINUTE"
+		},
+		"asynchronous": false,
+		"amount": 10.5,
+		"currency": "SAR",
+		"date": {
+			"created": 1796240261603,
+			"transaction": 1796240261603
+		}
+	},
+	"reference": {
+		"order": "gccpay-fx-1",
+		"idempotent": "gccpay-fx-1-idem-a"
+	},
+	"response": {
+		"code": "100",
+		"message": "Initiated"
+	},
+	"receipt": {
+		"email": true,
+		"sms": true
+	},
+	"customer": {
+		"first_name": "Test",
+		"last_name": "User",
+		"email": "test@example.com",
+		"phone": {
+			"country_code": "966",
+			"number": "500000001"
+		}
+	},
+	"merchant": {
+		"country": "SA",
+		"currency": "KWD",
+		"id": "599424"
+	},
+	"source": {
+		"object": "source",
+		"type": "",
+		"payment_type": "",
+		"channel": "",
+		"id": "src_all",
+		"on_file": false,
+		"payment_method": ""
+	},
+	"redirect": {
+		"status": "PENDING",
+		"url": "https://example.com/return/tap?ref=gccpay-fx-1"
+	},
+	"post": {
+		"status": "PENDING",
+		"url": "https://merchant.example/hook/charge-1"
+	},
+	"activities": [
+		{
+			"id": "activity_TS07A4220261937n4FK0212305",
+			"object": "activity",
+			"created": 1796240261603,
+			"status": "INITIATED",
+			"currency": "SAR",
+			"amount": 10.5,
+			"remarks": "charge - created",
+			"txn_id": "chg_TS03A4120261937Bm420212603"
+		}
+	],
+	"auto_reversed": false,
+	"intent": {
+		"id": "intent_TSJw6h42261937OLfB2Q211A31"
+	},
+	"initiator": "CUSTOMER"
+}

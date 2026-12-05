@@ -1,0 +1,153 @@
+{
+	"status": 200,
+	"body": {
+		"invoices": [
+			{
+				"id": "3f5addb8-1025-4318-9d1f-4c60a677e65a",
+				"status": "on_hold",
+				"amount": 1200,
+				"currency": "SAR",
+				"description": "GCC fixture race2",
+				"amount_format": "12.00 SAR",
+				"url": "https://checkout.moyasar.com/invoices/3f5addb8-1025-4318-9d1f-4c60a677e65a?lang=en",
+				"callback_url": null,
+				"expired_at": null,
+				"created_at": "2026-12-02T19:37:11.728Z",
+				"updated_at": "2026-12-02T19:37:12.394Z",
+				"back_url": null,
+				"success_url": null,
+				"payment_id": null,
+				"paid_at": null,
+				"metadata": null
+			},
+			{
+				"id": "997bf50e-207e-45db-9276-7d6266fd4cfa",
+				"status": "paid",
+				"amount": 1200,
+				"currency": "SAR",
+				"description": "GCC fixture race",
+				"amount_format": "12.00 SAR",
+				"url": "https://checkout.moyasar.com/invoices/997bf50e-207e-45db-9276-7d6266fd4cfa?lang=en",
+				"callback_url": null,
+				"expired_at": null,
+				"created_at": "2026-12-02T19:36:57.776Z",
+				"updated_at": "2026-12-02T19:37:00.443Z",
+				"back_url": null,
+				"success_url": null,
+				"payment_id": "50598e99-fc55-4d1a-b50d-dc459a4f510b",
+				"paid_at": "2026-12-02T19:37:00.430Z",
+				"metadata": {
+					"gcc_order_reference": "ord_fixture_race"
+				}
+			},
+			{
+				"id": "c65a8973-9f50-4aa2-ac46-901ce30f031c",
+				"status": "paid",
+				"amount": 2500,
+				"currency": "SAR",
+				"description": "GCC fixture retry",
+				"amount_format": "25.00 SAR",
+				"url": "https://checkout.moyasar.com/invoices/c65a8973-9f50-4aa2-ac46-901ce30f031c?lang=en",
+				"callback_url": null,
+				"expired_at": null,
+				"created_at": "2026-12-02T19:36:25.838Z",
+				"updated_at": "2026-12-02T19:36:42.158Z",
+				"back_url": null,
+				"success_url": "https://example.com/return?ref=ord_fixture_retry",
+				"payment_id": "63ace254-1402-417f-a28a-bc582c619220",
+				"paid_at": "2026-12-02T19:36:42.142Z",
+				"metadata": {
+					"gcc_order_reference": "ord_fixture_retry"
+				}
+			},
+			{
+				"id": "7954d0d5-0f69-4317-baed-2b10e6e71b36",
+				"status": "refunded",
+				"amount": 2000,
+				"currency": "SAR",
+				"description": "GCC fixture ord_fixture_failed",
+				"amount_format": "20.00 SAR",
+				"url": "https://checkout.moyasar.com/invoices/7954d0d5-0f69-4317-baed-2b10e6e71b36?lang=en",
+				"callback_url": null,
+				"expired_at": null,
+				"created_at": "2026-12-02T19:36:00.766Z",
+				"updated_at": "2026-12-02T19:36:14.787Z",
+				"back_url": "https://example.com/cancel?ref=ord_fixture_failed",
+				"success_url": "https://example.com/return?ref=ord_fixture_failed",
+				"payment_id": null,
+				"paid_at": null,
+				"metadata": {
+					"gcc_order_reference": "ord_fixture_failed"
+				}
+			},
+			{
+				"id": "ab2f6024-90c0-4239-8a38-e0ad84d20bef",
+				"status": "voided",
+				"amount": 1500,
+				"currency": "SAR",
+				"description": "GCC fixture ord_fixture_void",
+				"amount_format": "15.00 SAR",
+				"url": "https://checkout.moyasar.com/invoices/ab2f6024-90c0-4239-8a38-e0ad84d20bef?lang=en",
+				"callback_url": null,
+				"expired_at": null,
+				"created_at": "2026-12-02T19:35:37.888Z",
+				"updated_at": "2026-12-02T19:35:49.898Z",
+				"back_url": "https://example.com/cancel?ref=ord_fixture_void",
+				"success_url": "https://example.com/return?ref=ord_fixture_void",
+				"payment_id": null,
+				"paid_at": null,
+				"metadata": {
+					"gcc_order_reference": "ord_fixture_void"
+				}
+			},
+			{
+				"id": "928b03f5-5574-48b1-8768-9c6f27f1b825",
+				"status": "refunded",
+				"amount": 1000,
+				"currency": "SAR",
+				"description": "GCC fixture order",
+				"amount_format": "10.00 SAR",
+				"url": "https://checkout.moyasar.com/invoices/928b03f5-5574-48b1-8768-9c6f27f1b825?lang=en",
+				"callback_url": "https://example.com/notify",
+				"expired_at": "2027-01-30T12:00:00.000Z",
+				"created_at": "2026-12-02T19:34:51.684Z",
+				"updated_at": "2026-12-02T19:35:24.857Z",
+				"back_url": "https://example.com/cancel?ref=ord_fixture_1",
+				"success_url": "https://example.com/return?ref=ord_fixture_1",
+				"payment_id": null,
+				"paid_at": null,
+				"metadata": {
+					"custom": "x",
+					"gcc_order_reference": "ord_fixture_1"
+				}
+			},
+			{
+				"id": "3bcf9fa4-db57-4a06-ab10-a770f7aa32fa",
+				"status": "initiated",
+				"amount": 1000,
+				"currency": "SAR",
+				"description": "gcc-payments sandbox probe",
+				"amount_format": "10.00 SAR",
+				"url": "https://checkout.moyasar.com/invoices/3bcf9fa4-db57-4a06-ab10-a770f7aa32fa?lang=en",
+				"callback_url": "https://example.com/cb",
+				"expired_at": null,
+				"created_at": "2026-12-02T18:49:42.749Z",
+				"updated_at": "2026-12-02T18:49:42.749Z",
+				"back_url": "https://example.com/back",
+				"success_url": "https://example.com/ok",
+				"payment_id": null,
+				"paid_at": null,
+				"metadata": {
+					"order_id": "probe-1"
+				}
+			}
+		],
+		"meta": {
+			"current_page": 1,
+			"next_page": null,
+			"prev_page": null,
+			"total_pages": 1,
+			"total_count": 7
+		}
+	}
+}

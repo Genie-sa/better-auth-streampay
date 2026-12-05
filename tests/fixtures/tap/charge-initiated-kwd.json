@@ -1,0 +1,92 @@
+{
+	"id": "chg_TS01A4120261942k4M50212304",
+	"object": "charge",
+	"live_mode": false,
+	"customer_initiated": true,
+	"api_version": "V2",
+	"method": "CREATE",
+	"status": "INITIATED",
+	"amount": 1.234,
+	"currency": "KWD",
+	"threeDSecure": true,
+	"card_threeDSecure": true,
+	"save_card": false,
+	"product": "GOSELL",
+	"description": "gcc-payments tap fixture fx-kwd",
+	"metadata": {
+		"orderReferenceId": "gccpay-fx-kwd"
+	},
+	"order": {},
+	"transaction": {
+		"timezone": "UTC+03:00",
+		"created": "1796240561304",
+		"url": "https://checkout.tap.company/?mode=page&themeMode=&language=en&token=REDACTED_HOSTED_PAGE_TOKEN",
+		"expiry": {
+			"period": 30,
+			"type": "MINUTE"
+		},
+		"asynchronous": false,
+		"amount": 1.234,
+		"currency": "KWD",
+		"date": {
+			"created": 1796240561304,
+			"transaction": 1796240561304
+		}
+	},
+	"reference": {
+		"order": "gccpay-fx-kwd",
+		"idempotent": "gccpay-fx-kwd-idem"
+	},
+	"response": {
+		"code": "100",
+		"message": "Initiated"
+	},
+	"receipt": {
+		"email": true,
+		"sms": true
+	},
+	"customer": {
+		"first_name": "Test",
+		"last_name": "User",
+		"email": "test@example.com"
+	},
+	"merchant": {
+		"country": "SA",
+		"currency": "KWD",
+		"id": "599424"
+	},
+	"source": {
+		"object": "source",
+		"type": "",
+		"payment_type": "",
+		"channel": "",
+		"id": "src_all",
+		"on_file": false,
+		"payment_method": ""
+	},
+	"redirect": {
+		"status": "PENDING",
+		"url": "https://example.com/return/tap?token=opaque-fx-kwd"
+	},
+	"post": {
+		"status": "PENDING",
+		"url": "https://merchant.example/hook/fx-kwd"
+	},
+	"activities": [
+		{
+			"id": "activity_TS05A4120261942c4Q90212773",
+			"object": "activity",
+			"created": 1796240561304,
+			"status": "INITIATED",
+			"currency": "KWD",
+			"amount": 1.234,
+			"remarks": "charge - created",
+			"txn_id": "chg_TS01A4120261942k4M50212304"
+		}
+	],
+	"auto_reversed": false,
+	"intent": {
+		"id": "intent_TSmJn941261942507Z2pi11j446"
+	},
+	"initiator": "CUSTOMER"
+}

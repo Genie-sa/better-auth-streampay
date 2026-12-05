@@ -1,0 +1,8 @@
+{
+	"status": 400,
+	"body": {
+		"type": "webhook_verification_invalid",
+		"message": "Verification code is incorrect",
+		"errors": null
+	}
+}
