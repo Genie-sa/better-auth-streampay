@@ -1,7 +1,15 @@
 import { defineConfig } from "tsup";
 
 export default defineConfig({
-  entry: ["src/index.ts", "src/client.ts"],
+  entry: [
+    "src/index.ts",
+    "src/client.ts",
+    "src/payments/index.ts",
+    "src/payments/client.ts",
+    "src/payments/server-client.ts",
+    "src/payments/providers/moyasar/index.ts",
+    "src/payments/providers/tap/index.ts",
+  ],
   format: ["esm", "cjs"],
   dts: true,
   clean: true,

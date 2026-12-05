@@ -31,11 +31,65 @@
         "types": "./dist/client.d.cts",
         "default": "./dist/client.cjs"
       }
-    }
+    },
+    "./payments": {
+      "import": {
+        "types": "./dist/payments/index.d.ts",
+        "default": "./dist/payments/index.js"
+      },
+      "require": {
+        "types": "./dist/payments/index.d.cts",
+        "default": "./dist/payments/index.cjs"
+      }
+    },
+    "./payments/client": {
+      "import": {
+        "types": "./dist/payments/client.d.ts",
+        "default": "./dist/payments/client.js"
+      },
+      "require": {
+        "types": "./dist/payments/client.d.cts",
+        "default": "./dist/payments/client.cjs"
+      }
+    },
+    "./payments/server-client": {
+      "import": {
+        "types": "./dist/payments/server-client.d.ts",
+        "default": "./dist/payments/server-client.js"
+      },
+      "require": {
+        "types": "./dist/payments/server-client.d.cts",
+        "default": "./dist/payments/server-client.cjs"
+      }
+    },
+    "./moyasar": {
+      "import": {
+        "types": "./dist/payments/providers/moyasar/index.d.ts",
+        "default": "./dist/payments/providers/moyasar/index.js"
+      },
+      "require": {
+        "types": "./dist/payments/providers/moyasar/index.d.cts",
+        "default": "./dist/payments/providers/moyasar/index.cjs"
+      }
+    },
+    "./tap": {
+      "import": {
+        "types": "./dist/payments/providers/tap/index.d.ts",
+        "default": "./dist/payments/providers/tap/index.js"
+      },
+      "require": {
+        "types": "./dist/payments/providers/tap/index.d.cts",
+        "default": "./dist/payments/providers/tap/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
-    "docs",
+    "docs/integration.md",
+    "docs/staging-validation.md",
+    "docs/state-machines.md",
+    "docs/subscriptions.md",
     "README.md",
     "LICENSE"
   ],
@@ -78,6 +132,7 @@
     "format": "biome format --write ./src ./tests",
     "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build",
     "check:provider-contract": "node scripts/check-provider-contract.mjs",
+    "check:packed": "pnpm build && node scripts/check-packed-consumers.mjs",
     "changeset": "changeset",
     "version-packages": "changeset version",
     "release": "pnpm build && changeset publish",
