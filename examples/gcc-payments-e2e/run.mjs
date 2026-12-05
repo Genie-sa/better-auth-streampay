@@ -1,304 +1,11 @@
 // End-to-end sandbox run for the gcc-payments engine against real Moyasar and Tap.
 //
-//   node --env-file=.env.local examples/gcc-payments-e2e/run.mjs [--only moyasar|tap] [--keep-webhook]
+//   node --env-file=.env.local examples/gcc-payments-e2e/run.mjs [--only moyasar|tap|tapnew] [--tunnel pinggy] [--keep-webhook]
 //
-// Starts a cloudflared quick tunnel (falling back to a Pinggy SSH tunnel), starts server.mjs with the tunnel as Better Auth `baseURL`,
-// registers the Moyasar webhook through the engine's endpoint, and drives checkout → payment →
-// 3DS → verified return → webhook → refund/void/cancel per provider. Every step prints PASS/FAIL
-// with evidence; the full result list is written to `.data/<run>/results.json`.
-//
-// Round 2 (engine after the round-1 fixes) adds: the sweeper (`gccPaymentsReconcilePending`) settling
-// orders whose webhook and return were both dropped, the admin webhook inbox labels, redelivery of
-// captured raw deliveries, Tap failed 3DS (decline) and re-checkout, `ensureWebhook` run twice,
-// run-wide callback counts, and a scan of the sqlite file for return tokens and hosted-page tokens.
-//
-// Round 3 (engine after the round-2 fixes): `additionalData`, `onAuthorized`, the renamed routes
-// (`/orders/reference-id/:referenceId`, `/admin/webhook-events/:id/redeliver`, admin lookup by a
-// replaced attempt's provider order ID), no stored hosted checkout URL (X2b: in no column at all),
-// padded merchantRefundId → 400, checkout replay of a payable attempt, Tap refund redelivery,
-// a url/token scan of every inbox payload, zero Tap refund-discovery warnings, and a
-// `createPaymentClient` smoke call.
-//
-// Round 4 (one provider checkout per order reference): no `attempt` anywhere; a declined or canceled
-// reference answers `closed` with its `status` on the same charge; a Moyasar Arabic checkout keeps
-// `lang=ar` on replay; uncertain refunds from injected provider-fetch faults (POST /e2e/fault):
-// 409/502 REFUND_OUTCOME_UNKNOWN, the 60 s in-flight grace, operator `resolve-command`, the
-// sweeper re-sending a lost Moyasar refund, a Tap refund whose response was lost; a strict X5 (no
-// url-named key at all, null included).
-//
-// Round 5 (commands by ID): `resolve-command` takes `{ commandId, outcome, refundId? }`; admin
-// order reads carry `commands[]` (pending / awaiting_reconciliation, `inFlight`); 409s name the
-// `commandId`; the sweeper reports `commands: { settled, unresolved }`. New scenarios: an operator
-// `applied` on a Moyasar refund that really reached Moyasar (RA), a refused re-send that keeps the
-// reservation (RS), a void retried inside the 60 s grace (VC), a Tap refund re-sent by the sweeper
-// with the same key (TP), and a Tap rate-limit check on webhook processing (X8).
-//
-// Round 6 (rebuilt money ledger): `refunds` column gone, the ledger is `appliedOperations.entries`
-// keyed `<provider>:<kind>:<nativeId>`; Moyasar refund IDs are `<paymentId>:refund` (success) and
-// `<paymentId>:refund-attempt:<requestKey>` (failed/unknown); a lost void answers 409
-// VOID_OUTCOME_UNKNOWN with commandId; unknown outcomes log at warn; Tap orders carry
-// providerPaymentId = charge ID; Tap checkouts below the minimum are refused locally. New checks:
-// a three-way ledger comparison (order vs provider API vs callbacks) after each money scenario
-// (LG*), attempt IDs settling on `<paymentId>:refund` (MR1), resolve-command with an attempt ID
-// → 400 (RC4), callback ID format (X1), 3DS cryptogram keys in payloads (X5), Tap reconcile
-// after partial refunds (TL), the Tap minimum (TM), and warn-level unknown-outcome logs (LGW).
-//
-// Round 7 (callback totals, discrepancy block, direct void facts, safe webhook setup): every
-// callback carries `totals` {capturedAmountMinor, refundedAmountMinor, voidedAmountMinor}, and
-// `voided` callbacks report the signed change in the void total (`<provider>:voided:<voidId>[:<n>]`).
-// The three-way ledger check (LG*, L1) now also checks totals: each run of callbacks written
-// together must carry the running sums of their money deltas, and the last callback per order
-// must equal the final order. New checks: totals never go backwards in one order (X9); Moyasar
-// `ensureWebhook` twice (W1, deletes nothing), a same-secret rotation (`recreate: true`) leaving
-// exactly one verified webhook (W2), deliveries verifying after it (W3); a Moyasar void whose
-// follow-up invoice read is faulted is still recorded from the reply with a warn (VD); an
-// inconsistent provider read (server.mjs `rewrite-response`) sets `discrepancy` and blocks refunds
-// and voids with 409 PROVIDER_DISCREPANCY (D1), a clean read clears it (D2), `resolve-refund` input
-// validation (D3); `resolve-command` `refundIds[]` validation (RC5); the sweeper's top-level
-// `unproven` (SWU); admin order reads carry `openRefunds` and `discrepancy`; Moyasar log lines name
-// no merchant reference (LGM). The old inbox steps W1–W3 are renamed WI1–WI3. Cleanup deletes
-// every Moyasar webhook pointing at this run's tunnel host (C1), since `ensureWebhook` keeps duplicates.
-// Moyasar rate-limits the whole account (429), so the runner spaces its own Moyasar requests
-// (MOYASAR_RUNNER_GAP_MS, default 900 ms), server.mjs spaces the engine's (MOYASAR_MIN_GAP_MS), and
-// the seven paid-order setups pause MOYASAR_SETUP_PAUSE_MS (12 s) apart. A Moyasar delivery the
-// engine answered 503 PROVIDER_RATE_LIMITED passes M8/W3 only if Moyasar redelivered it with 200 (XM8).
-// D3 records the order resolve-refund checks in (refund first, then the amount) as NOTE D3-400.
-//
-// Round 8 (discrepancy blocks cleared by generation, incomplete snapshots, typed adapter
-// discrepancies): a block stores `discrepancy { reason, observedAt, generation, refundIds, voidIds }`
-// and clears only on a read planned against that generation that reads every required refund on its
-// own, is not incomplete, and still finds the generation when it writes. D1 now requires
-// `generation`; D3 requires 400 INVALID_AMOUNT for 0.00 (F7-1 fixed); D1a and F72 require a block
-// from a Moyasar read the adapter rejects (F7-2 fixed) and record its `refundIds`. New steps: D4
-// (a clean reconcile clears a block on a refunded order; counts the invoice reads to show the
-// refund was read on its own), D5 (the refund's own read faulted: the block stays), D6 (a clean
-// reconcile whose refund read is held back by server.mjs `delay-response` while another reconcile
-// raises a newer block: the older one must not clear it; then two concurrent clean reconciles), EP
-// (a refund retry inside the 60 s grace with a block standing answers PROVIDER_DISCREPANCY with the
-// commandId), SWB (the sweeper's re-send claim is refused while a block stands), PD (a Moyasar refund
-// preflight read whose money does not add up: 409 PROVIDER_DISCREPANCY without commandId, nothing
-// sent, block recorded), CU (CANCEL_OUTCOME_UNKNOWN with commandId on a failed post-send read and on
-// an in-flight retry), TI1/TI2 (a Tap `POST /v2/refunds/list` failure: the admin reconcile's
-// `remote.incomplete` is set, booked refunds stay, nothing is released, a standing block stays) and
-// DT1/DT2 (a Tap block from rewritten refund amounts, cleared by a clean read). VC1's retry inside the
-// grace now answers VOID_OUTCOME_UNKNOWN (was MONEY_COMMAND_CONFLICT). T6b requires no
-// providerPaymentId on the declined charge. Browser session `e2e-r8`.
-//
-// Round 9 (typed discrepancies name their refunds, retained refund money, 409 for every reconcile
-// discrepancy, incomplete reads keep the order scheduled): a block raised by an adapter-typed error
-// now carries the `refundIds`/`voidIds` the adapter names (Moyasar `<paymentId>:refund` and
-// `<paymentId>:void`, Tap the refunds behind the bad money), and a block keeps the money each required
-// refund showed (`refundEvidence`, stored only). Every reconcile that records a block must answer 409
-// RECONCILE_FAILED (round 8 saw 502 for adapter-typed ones; N9 collects them). Changed: D1a requires
-// `<paymentId>:refund` in the block and a clearing pass of 2 invoice reads; PD's preflight rewrite is
-// `captured` 20.00 (a typed error naming nothing; `refunded` would name a refund an unrefunded Moyasar
-// payment can never prove, see F72P); F72 runs after PD on the then-refunded order; DT1 requires the
-// rewritten refund in `refundIds`, and DT2 requires the refund's own `GET /v2/refunds/:id`. New steps:
-// F72P (the same typed block on a paid payment with nothing refunded: Moyasar's fetchRefund answers
-// unknown/0, so the block is expected to stay), B1 (a weaker read where the refund looks absent keeps
-// an engine-level block; refundEvidence stored, not on admin reads), DT3 (only the refund's own GET
-// still rewritten: the block stays), TI3 (a Tap incomplete read leaves `incompleteRead`, keeps the
-// order due, the sweeper revisits it and backs off 5 min; round 12: a clean sweep and a clean
-// reconcile only confirm the marker, and a clean reconcile started 5+ min after the confirmation
-// clears it, so TI3 waits about 5 minutes; it reads `spendingBound`, not the marker, for money), VCB (a void retry inside the grace under a block → PROVIDER_DISCREPANCY + commandId), CUB (a
-// cancel whose verifying read fails while a block stands → PROVIDER_DISCREPANCY + commandId), LGR
-// (no engine log line names a merchant order reference, either provider). Browser session `e2e-r9`.
-// TI3 runs before DT3, because DT3's block never clears (F9-1) and would keep the order due. CUB
-// records the in-grace retry's code as NOTE CUB-RETRY (F9-2: CANCEL_OUTCOME_UNKNOWN under a block).
-// VCB retries with VC1's exact input (H9-1) and clears its own block if the retry is not refused.
-//
-// Round 10 (operator exit, coverage cap, verify before re-send): `POST /admin/orders/:id/resolve-discrepancy`
-// `{ generation, reason }` lifts a block a fresh complete read can no longer clear (money coverage waived
-// only; nothing released; `spendingBound` untouched; audit in `discrepancyResolutions`). DT3 now expects
-// the block to stand after a clean reconcile (coverage cap: honest 100 < capacity 150), then calls the
-// exit with a stale generation (409 DISCREPANCY_CHANGED), the current one (200, audit, a pending Tap refund
-// command and its reservation kept), and again (404 DISCREPANCY_NOT_FOUND); DT4 is the cap variant that
-// clears on its own (the charge fully refunded, so the capacity equals the honest read). F72P adds the
-// exit: a rewritten read during it → 409 DISCREPANCY_UNRESOLVED (new block), the old generation → 409
-// DISCREPANCY_CHANGED, a clean read with the current one lifts it. CUB's in-grace retry must answer
-// PROVIDER_DISCREPANCY (F9-2 fixed). Refund recovery verifies the balance with a full read before a re-send:
-// SW/SR2 record the qb request sequence (findRefund, the verification read, the pre-dispatch read, one
-// POST); RS2 and TP2 are the variants whose verification read fails (nothing re-sent, "could not be
-// verified"); TP2b lets a clean sweep (or the same-reference retry) settle the Tap refund with exactly one
-// refund at Tap. TI1 reads `spendingBound`, not the marker. New: W2s (rotation with verificationTimeoutMs
-// 500 still makes one GET of the new webhook; W2 then rotates again and leaves one), MS1 (a pre-dispatch
-// invoice rejection with metadata.password carries no password), MS2 (a malformed refund amount is not
-// echoed), TPEND (a Tap src_card 3DS charge: record its status and whether checkoutUrl comes back).
-// Browser session `e2e-r10`. Changed after run 1: F72, D1a and DT2 accept a typed block that a clean
-// read leaves standing (F10-1: the typed error now keeps the rewritten `refunded`/refund amount as list
-// evidence, above what the capture can hold), record NOTE F10-1 and lift it with the exit (`liftStuck`);
-// B1 expects `refundEvidence` on admin reads (the README now shows it for support); TI3 measures the
-// (c2) back-off when it happens, not after (e)'s wait (H10-1); LGW ignores a checkout creation that
-// failed on the network (H10-2). MS2 stays a FAIL (F10-2: the engine's money schema quotes the input).
-//
-// Round 11 (spending bound removed, observations travel with results, operator exit outcome): money a
-// read reports without a nameable operation now raises `discrepancy.unexplained` (per part:
-// requiredMinor, unexplainedMinor, raisedAt, exceedsCeiling?), cleared only by `resolve-discrepancy`.
-// TI1, TI3, DT3 and F72P read `discrepancy?.unexplained` (null on ordinary Tap/Moyasar reads) instead of
-// `spendingBound`, and TI1 also checks the ledger stores no `spendingBound` key. `liftStuck` expects
-// `outcome: "lifted"`, an audit `id` and `actor` (the admin's user ID), and, when the block held
-// unexplained money, `resolution.unexplained.{refunds|voids}` with requiredMinor/countedMinor. F72P
-// expects `outcome: "lifted"`. MS2 adds TOO_MANY_DECIMALS and AMOUNT_TOO_LARGE variants that must
-// answer the fixed "(<CODE>)" wording without the input. LGR also scans every log line and order row
-// for the payer's email and name (`raw` is minimal now). The ledger's Tap read pages through
-// `POST /v2/refunds/list` once a charge holds 40+ refunds; server.mjs logs `startingAfter` on list
-// calls. New steps: MD1 (a 3.00 refund made straight through Moyasar's API with its webhook held back,
-// then an engine refund: refused, and the order books the outside refund from the preflight's invoice),
-// LC1 (two concurrent lifts of one generation → one 200 lifted, one 409 DISCREPANCY_CHANGED, one audit
-// entry; a third → 404), TS1 (a Tap refund made outside the engine, then an engine refund whose POST
-// answer is lost: exactly the engine's refund once at Tap, both booked, the order still due), TD1 (an
-// ordinary Tap reconcile makes no GET /v2/refunds/:id for settled list rows) and MP1 (50 tiny refunds
-// made outside the engine so the list needs two pages: one head re-read, a complete snapshot, every
-// refund booked). Browser session `e2e-r11`. Also new: VR1 (the same dashboard refund, then an engine
-// void: refused, and the refund booked from the void's preflight invoice) and UX1 (the sibling refund
-// renamed to a well-formed ID Tap does not know in the list and charge reads: expected an unexplained
-// hold; the engine books it as a new refund instead, F11-1, and the step records the fake ID's own GET
-// and a clean reconcile afterwards). Changed after runs: SW needs >= 3 invoice reads before the
-// re-send (the lookup's complete read now verifies; H11-1); MS2's TOO_MANY_DECIMALS variant uses 3
-// decimals (H11-2); TD1/MP1/UX1 retry the engine's 429; DT4 waits for the rest refund's webhook before
-// raising (H11-3); LGW ignores definite Moyasar refusals ("has already been refunded", "cannot be
-// voided"; H11-4); X1 checks refundPending/refundFailed with the operation-shaped ID (H11-5); DT3
-// compares commands without `inFlight` (H11-6); MP1 pays its own 15.00 charge with distinct amounts
-// (Tap refuses a repeated amount, keeps 0.13 PENDING, and stops at 16 refunds a charge), and checks
-// single-page discovery with NOTE MP1-LIMIT when a second page is out of reach.
-//
-// Round 12 (F11-1 fixed, unshown-refund hold, verify-refunds, disputed Tap refunds, minimal webhook
-// projections): build `/private/tmp/gcc-r21-snapshot/dist`. UX1 now rewrites only the refund list and
-// expects the fixed behaviour: reconcile 200 with `remote.incompleteKind: "gap"` naming the fake ID,
-// exactly one GET of the fake ID (Tap 1160), nothing booked, no callback, still due; a clean reconcile
-// is complete at 30 with charge 1 + list 1 + 0 refund GETs and no block. New steps: UN1 (server.mjs
-// `omit-object` removes the booked sibling from the list and the charge, and `rewrite-url` sends its own
-// GET to an ID Tap does not have, so Tap answers 1160: `discrepancy.unshown` is raised; a clean read
-// drops it; raised again, a refund answers 409, verify-refunds on a nonexistent ID answers `unreadable`,
-// the lift answers `outcome: "lifted"` with `resolution.unshown`, and an omitting read after the lift
-// raises nothing), DS1 (an outside refund whose charge entry is omitted and whose own GET says FAILED
-// while the list says REFUNDED: pending, `disputed`, reserved, no terminal callback; a consistent read
-// books it), VF1 (`POST /admin/orders/:id/verify-refunds`: booked, unreadable, foreign, 51 IDs → 400,
-// a repeat books nothing), MO1 (Tap `merchantId` ownership at the adapter), MI1 (Moyasar local
-// INVALID_RESOURCE_ID with 0 HTTP calls), WH1 (server.mjs records what `onPayload` receives in
-// payloads.jsonl, with the order's money at that moment: only the README's projection fields, raw equal
-// to the payload, declined reasons as codes, money written first), LGI (no IP, email or phone in engine
-// log lines) and DTO1 (`refundVerifications` on admin reads). X4 excludes discovery lines that follow
-// round-12 injected Tap responses. Browser session `e2e-r12`.
-//
-// Round 13 (F12-1 fixed, freeze and decide, capture disputes): build `/private/tmp/gcc-r24-snapshot/dist`.
-// CU1/CUB now expect 200 { providerOrderId, status: "canceled" } (CUB: plus `discrepancy`) when Moyasar's
-// cancel reply settles the cancel although every later invoice GET fails; the stored row, journal and
-// `canceled` callback must match the 200 right away, and the in-grace retry replays it. DS1 now expects a
-// frozen dispute (`openRefunds[].disputed` with a generation): a later consistent read changes nothing, a
-// refund is refused, resolve-refund with a stale or missing generation answers 409 DECISION_STALE with the
-// scope, the current generation settles 0.05 with exactly one refunded callback, the same decision again
-// answers `unchanged`. New: CP1 (a Moyasar capture dispute: an engine refund whose POST is dropped makes the
-// adapter read the payment on its own, rewritten to captured 3.00 beside the invoice's paid 5.00; the
-// next invoice-only reconcile makes one payment GET and does not clear it; resolve-capture stale → 409
-// DECISION_STALE, unknown → 404 CAPTURE_NOT_FOUND, below proven → 400, current 3.00 → a correction with a
-// negative capture callback, audited in `captureDecisions`; then what a consistent read does with the
-// corrected booking). DTO1 also checks `captureDecisions`, `openRefunds[].generation` and
-// `discrepancy.captures[id]`. Browser session `e2e-r13`. Changed after runs: D2 retries a refund Moyasar
-// throttled with 429 (H13-1); D3 expects 404 REFUND_NOT_FOUND for 0.00 on an unknown refund (0 is now valid
-// for disputed/omitted refunds; H13-2); DS1 compares money, not the row version (H13-3); X1 treats a capture
-// correction (`correction: true`, `:corrected:<n>`) as its own money event, X9 accepts it lowering `captured`,
-// and L1 records CP1's deliberate 300-vs-500 as NOTE L1-CP1 (H13-4); WH1 accepts Tap `merchant.id` (H13-5).
-//
-// Round 14 (one evidence writer, capture floor, claim-bound partial tokens, N13-3/N13-4 fixes): build
-// `/private/tmp/gcc-r27-snapshot/dist`. Callback money is summed once per callbackId, and capture callbacks after a
-// correction carry `:moved:<n>` (corrections `:corrected:<n>`); X1 accepts both and checks that the deduped capture
-// deltas sum to the booked capture. DS1 also checks `disputedRefunds: [{refundId, generation}]` on the 409 while the
-// order's `discrepancy` is null, and that the frozen refund's stored entry (after the disputed read, and since Tap run
-// 2 also after the consistent read) carries no `succeeded` for the disputed amount, so the ledger's succeeded sum
-// equals the booked refunds during the freeze (NOTE DS1-REPORTED when no `reported` key is stored). CP1 asserts that
-// a consistent read at the reviewed claim keeps the 3.00 decision final (N13-1, was NOTE CP1-AFTER), records what a
-// read above the reviewed claim does (6.00 on the 5.00 order: refused before capture evidence, NOTE CP1-ABOVE, lifted),
-// reopens the capture with a typed conflict below the reviewed proven (a dropped 1.00 refund whose payment read says
-// captured 2.00), and decides the truth (5.00): a `:moved:<n>` +200 capture callback, after which the order agrees with
-// Moyasar. DTO1 also requires `refundFloorMinor` (and `shortfallMinor` when `decidable` is null). New steps:
-// - CP2: a dropped 4.00 refund keeps a 400 floor on a disputed capture (decidable 400–500, 3.00 → 400 INVALID_AMOUNT
-//   naming the floor); a typed block holding 6.00 of refund evidence is tried for 409 CAPTURE_BELOW_REFUNDS (NOTE
-//   CP2-409 when the floor does not count it); release, lift, decide 5.00, ledger agrees.
-// - TR0: a refund reply lost after Moyasar refunded, clean recovery: 200 with the result, one callback, no re-send.
-// - TR1: the same with the recovery read rewritten to captured 3.00 (a thrown capture conflict whose attachment books
-//   the refund): on Moyasar the attachment cannot prove the request, so 409 PROVIDER_DISCREPANCY + commandId is
-//   recorded as NOTE TR1-409; the capture is decided at 5.00.
-// - PX1: a refund reply rewritten to a partial success (refunded 1.00 of 2.00) for the partial-token round trip;
-//   Moyasar answers REFUND_OUTCOME_UNKNOWN and books the real 2.00, recorded as NOTE PX1-INFEASIBLE.
-// - TR2: after the grace, the sweeper settles TR1's and PX1's pending commands from Moyasar's records with no re-send
-//   and no second callback.
-// server.mjs `rewrite-response` accepts `rewrite.sets: [{ matchId, set }]` to change several objects in one answer.
-// Browser sessions `e2e-r14` (Tap runs 1–2; `e2e-r14t`, `e2e-r14u`, `e2e-r14v` for Tap runs 3–5) and `e2e-r14m` (Moyasar),
-// via E2E_SESSION; Tap run 5 used port 3213.
-//
-// Round 15 (capture ceiling and rejection, amend-capture, Tap positive identity, N14-1 fix): build
-// `/private/tmp/gcc-r29-snapshot/dist`. DTO1 requires `ceilingMinor` on every disputed capture; a capture with
-// `decidable: null` carries either `rejectable` exactly `{floor, floor}` or `shortfallMinor` with `releasableMinor`.
-// CP1 adds amend-capture after the 3.00 decision: an increase (3.00 → 4.00, a `:moved:<n>` movement), a decrease
-// (4.00 → 3.50, a `:corrected:<n>` correction), a retry → `unchanged`, a stale `decisionId` → 409 DECISION_STALE, the
-// old `resolve-capture` generation → `unchanged`, and the callback deltas summing to the booking. CP2 asserts the floor
-// ignores `discrepancy.refundEvidence` (N14-2, now documented). New CP3 probes for `rejectable` with a payment read
-// above the order total and, if reached, rejects at the floor and amends. TR1 now expects 200 with the saved result
-// (N14-1 fix: `settleThrownReply`), the command completed, the refund counted once (floor 100, nothing reserved) and one
-// callback. Every step records its Tap refund-detail GETs (`round15.tapRefundGets`); TL and TD1 assert 0 on a plain
-// refresh of ordinary partial refunds, and TS1 records the `found` lookup's owner detail GET. Session `e2e-r15`.
-//
-// Round 16 (Tap key attribution, capture observed values, narrower floors): build `/private/tmp/gcc-r30-snapshot/dist`.
-// DTO1 also requires `observedMinor` (ascending, distinct, safe integers) on every disputed capture, records
-// `awaitingProviderMinor`, and checks `releasableMinor + awaitingProviderMinor >= shortfallMinor`. CP1 adds a NEW observed
-// value inside the range (the payment read rewritten to captured 4.00 between 3.00 and 5.00): the generation changes,
-// `observedMinor` lists 300, 400 and 500, and the old generation answers 409 DECISION_STALE; the old `resolve-capture`
-// generation after the amendments may answer `unchanged` or DECISION_STALE (the booking changed), never a move. CP3 checks
-// `rejectedMinor` on a rejection if one is reachable. TS1 records whether the command completed in the same request
-// (recovery's lookup) or on a later plain refresh's inline lookup (`confirmObservedCommands`), before falling back to the
-// sweep. New TA1: a Tap refund whose POST reply is lost AND whose same-request recovery is starved (the charge read
-// dropped), webhooks held; after Tap's list shows it, a plain refresh (admin GET ?refresh=true) runs the inline lookup
-// (charge GET, list, owner detail), completes the command with no re-send and one callback; repeat refreshes and a
-// reconcile make 0 detail GETs; the held webhook fires no second callback. Session `e2e-r16`.
-// Harness fixes after the first round-16 runs: H16-1, D2 waits out the 60 s grace after a Moyasar 429 on its refund (the
-// money stays reserved, so the old 20 s retry met 409 REFUND_OUTCOME_UNKNOWN "in flight"); H16-2, the throttle checks strip
-// provider IDs before matching `1225`, because a charge ID containing "1225" made DT1 read a 409 as Tap throttling.
-//
-// Round 17 (operator ownership model, capture and Tap precision fixes): build `/private/tmp/gcc-r32-snapshot/dist`.
-// Every admin order read must carry `refundOwnership` (an array; each decision with actor, decidedAt, refundIds,
-// commandId string|null, overruledKeys, reason), asserted in DTO1. CP1 requires `observedMinor` in the 409
-// DECISION_STALE scope (N16-1 fixed), equal to the admin read's. New Tap steps on the sweeper's charge after TA1:
-// TPREC (an admin refund of SAR 1.005 → 400 INVALID_AMOUNT with 0 POSTs; the exported TapClient refuses excess decimals
-// before fetch: refunds SAR 1.005 / JOD 1.001 / KWD 1.0005, charge JOD 1.0001, while JOD 1.01 and KWD 1.005 refunds reach
-// a blocking fetch stub); OW2 (`resolve-refund-owner` on TA1's completed command naming its own refund → updated or
-// unchanged, audited; repeat unchanged; 404 unknown command, 409 unrecorded refund, 400 no reason / 1,001 IDs; the no-key
-// sibling decided for no command); TA2 (TA1's setup, but the first read after Tap's list shows the refund is an admin
-// reconcile, which must run the inline lookup and complete the command); OW1 (the engine's POST never reaches Tap, and a
-// refund made straight through Tap's API carries the command's key as `reference.idempotent` with another amount, so
-// the key stays observed: a plain not_applied → 409 naming the ID and `disownRefundIds`; applied + disown → 400; a no-key
-// refund → 409; 1,001 IDs → 400; disown → 200 released with `disownedRefundIds`, the refund booked, one callback);
-// OW1r (a same-key reissue meets Tap's idempotent replay of the disowned refund; it must not complete the new command;
-// what is left open is settled with resolveRefundOwner null, then not_applied); OW2b (409 for a released command and
-// for a refund another command's result names). Session `e2e-r17`.
-//
-// Round 18 (round-30 engine fixes: single-failure naming, all-failed holds, reopened failed commands, the
-// resolve-refund-owner in-flight gate, the held-read cap): build `/private/tmp/gcc-r33-snapshot/dist`. `ownerCall` waits out
-// a 409 "A dispatch of this command may still be in flight" (retrying every 5 s for up to 3 minutes) and records how long
-// it lasted (`round18.inflight`). New HR1 (Moyasar, last money step): a lost 1.00 refund (reply dropped after Moyasar
-// refunded, recovery starved) is resolved `applied` naming 60 made-up `<uuid>:refund` IDs; two admin reconciles each read
-// at most 50 of them (counted from the engine's per-ID warn lines and the invoice GETs), together all 60; then the hold is
-// corrected with `applied` naming `<paymentId>:refund`, which the order already records, so it clears in that write.
-// New `--only tapnew` run (one fresh Tap charge): SF1 (a no-key outside refund of the command's amount whose every
-// Tap copy is rewritten to FAILED, so the order records an unproven failure; `applied` naming it → 409 listing the exits;
-// `resolve-refund-owner` assigning it completes the command as failed in the same write) and IF1 (`resolve-refund-owner`
-// on a pending command right after its dispatch → 409 with its commandId, then 200 once the lease has aged; reverted
-// with commandId null, and the command released with not_applied). Session `e2e-r18`.
-//
-// Round 19 (final fix r35: typed `refundNotFound`, unshown-ID release, in-flight grace on completed commands): build
-// `/private/tmp/gcc-r35-snapshot/dist`. Round 18 (r33) was lost to a network/API outage and wrote no results. `adminCall`
-// now waits out the 409 "A dispatch of this command may still be in flight" on resolve-command and resolve-refund-owner
-// (every 5 s, up to 4 minutes; `round19.inflight` records each wait), and `adminCallRaw` keeps RA1's in-grace probes.
-// Round 18's HR1 is replaced: one dedicated, never-refunded 5.00 Moyasar order carries three refund commands whose POST
-// never reaches Moyasar. NF1: IF1 first (resolve-command `applied` naming a made-up `<uuid>:refund` right after the
-// dispatch → 409 with the commandId, retried until accepted; time recorded), then `not_applied` → 200 released with
-// `unshownRefundIds: [typo]` and `actor`. NF1b: the same with `<paymentId>:refund` of the never-refunded payment. HR1: a
-// hold naming 60 made-up IDs; the resolution's pass and two reconciles each read at most 50 (warn lines, invoice GETs);
-// `not_applied` with 60 unrecorded IDs → 409; corrected to 50, `not_applied` → released with those 50 unshown. New Tap
-// NF1T (after OW2b, on the sweeper's charge): the same IF1 + typo release with a well-formed Tap refund ID Tap never
-// issued (r35: 200 released, was 409), verify-refunds still `unreadable`. `--only tapnew` (SF1, SF2, IF1, SF1c) is kept
-// but was not run in round 19. Session `e2e-r19`. H19-1: S0's non-public probe is retried (one transient "fetch failed"
-// right after Pinggy came up failed M1). Runs: T1 71/0/7, M1 136/1/10 (H19-1), M2 137/0/11.
+// Starts a tunnel (cloudflared, falling back to Pinggy), starts server.mjs with the tunnel as Better Auth `baseURL`, and
+// drives checkout, payment, 3DS, verified return, webhooks, refunds, voids, cancels and admin actions per provider. Every
+// step prints PASS, FAIL or NOTE with evidence; results go to `.data/<run>/results.json`. Flags, variables and the
+// latest results are in RESULTS.md.
 
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -309,16 +16,13 @@ import { moyasar } from "./.dist-snapshot/payments/providers/moyasar/index.js";
 import { tap } from "./.dist-snapshot/payments/providers/tap/index.js";
 import { createPaymentClient } from "./.dist-snapshot/payments/server-client.js";
 
-// Round 7: Moyasar rate-limits the whole account (429 "Too many requests hit the API too quickly").
-// The runner's own Moyasar traffic (payment creation, the 3DS emulator, its reads) is spaced at
-// least MOYASAR_RUNNER_GAP_MS apart, like the engine's in server.mjs. The provider clients capture
-// `globalThis.fetch` when constructed, so this wraps it before anything else.
+// Moyasar rate-limits the whole account (429). The runner spaces its own Moyasar requests at least
+// MOYASAR_RUNNER_GAP_MS apart. The provider clients capture `globalThis.fetch` when constructed, so this wraps it first.
 {
 	const realFetch = globalThis.fetch;
 	const gap = Number(process.env.MOYASAR_RUNNER_GAP_MS ?? 900);
 	let last = 0;
 	let chain = Promise.resolve();
-	// Round 10: the runner's own Moyasar requests (method, path, time), for W2s and MS1.
 	globalThis.__runnerMoyasar = [];
 	globalThis.fetch = (input, init) => {
 		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -343,7 +47,6 @@ const keepWebhook = args.includes("--keep-webhook");
 const PORT = Number(process.env.PORT ?? 3210);
 const LOCAL = `http://127.0.0.1:${PORT}`;
 const MOYASAR_API = "https://api.moyasar.com";
-// Round 12: E2E_SESSION lets a Moyasar-only run go beside a Tap run without closing its browser.
 const SESSION = process.env.E2E_SESSION ?? "e2e-r19";
 const here = fileURLToPath(new URL(".", import.meta.url));
 const runId = new Date().toISOString().replace(/[:.]/g, "-");
@@ -362,7 +65,6 @@ for (const key of [
 }
 if (!process.env.MOYASAR_PUBLISHABLE_KEY.startsWith("pk_test_")) throw new Error("test keys only");
 
-// ───────────────────────────── results ─────────────────────────────
 
 const results = [];
 function log(...parts) {
@@ -371,7 +73,6 @@ function log(...parts) {
 async function step(id, name, fn) {
 	const started = Date.now();
 	const startedIso = new Date(started).toISOString();
-	// Round 15: Tap refund-detail GETs (GET /v2/refunds/re_…) the server sent during this step.
 	const tapRefundGets = () => {
 		try {
 			const n = readJsonl(LOGS_FILE).filter((l) => l.at >= startedIso && l.message === "provider request" && l.method === "GET" && /^\/v2\/refunds\/re_/.test(String(l.path))).length;
@@ -439,12 +140,10 @@ async function waitFor(label, fn, { timeoutMs = 60_000, intervalMs = 1000 } = {}
 	);
 }
 
-// ───────────────────────────── processes ─────────────────────────────
 
 const children = [];
 let tunnelKind = "none";
 let tunnelStartedAt = 0;
-/** Runs a tunnel command and resolves with the first public URL matching `pattern`. */
 function spawnTunnel(label, command, argv, pattern, timeoutMs) {
 	return new Promise((resolve, reject) => {
 		const child = spawn(command, argv, { stdio: ["ignore", "pipe", "pipe"] });
@@ -464,7 +163,6 @@ function spawnTunnel(label, command, argv, pattern, timeoutMs) {
 		);
 		const onData = (chunk) => {
 			buffer += chunk.toString();
-			// The log keeps the tool's own output with the tunnel host masked.
 			writeFileSync(
 				`${DATA}/${label}.log`,
 				buffer.replace(TUNNEL_ORIGIN, "<tunnel>").replace(TUNNEL_HOST, "<tunnel>"),
@@ -488,9 +186,8 @@ function spawnTunnel(label, command, argv, pattern, timeoutMs) {
 	});
 }
 /**
- * Round 5: Cloudflare quick tunnels are rate-limited for this machine (error 1015 / 429), so the
- * runner tries cloudflared once and falls back to Pinggy's free SSH tunnel (no account; 60-minute
- * lifetime). `--tunnel pinggy` skips cloudflared.
+ * Cloudflare quick tunnels get rate-limited (error 1015 / 429), so the runner tries cloudflared once and falls back to
+ * Pinggy's free SSH tunnel (60-minute lifetime). `--tunnel pinggy` skips cloudflared.
  */
 async function startTunnel() {
 	if (
@@ -606,10 +303,9 @@ process.on("SIGINT", () => {
 	process.exit(130);
 });
 
-// ───────────────────────────── HTTP / auth ─────────────────────────────
 
-let BASE; // tunnel origin
-let AUTH; // `${BASE}/api/auth`
+let BASE;
+let AUTH;
 
 class Jar {
 	cookies = new Map();
@@ -695,7 +391,6 @@ async function checkoutFor(provider, product, extra = {}) {
 	return res.json;
 }
 
-/** Local-only control routes on server.mjs (never reachable through the tunnel). */
 async function control(method, path, body) {
 	const res = await fetch(`${LOCAL}/e2e${path}`, {
 		method,
@@ -711,9 +406,8 @@ const sweep = (body = { staleAfterMinutes: 0 }) => control("POST", "/reconcile-p
 const fault = (rule) => control("POST", "/fault", rule);
 const faultHits = () => control("GET", "/fault-hits");
 /**
- * Round 18: `resolve-refund-owner`, waiting out the round-30 in-flight gate (409 with the commandId, "A dispatch of this
- * command may still be in flight; retry shortly", until about 60 s after the command's lease ends). Retries every 5 s for
- * up to 3 minutes and records how long the 409 lasted in `round18.inflight`.
+ * Calls `resolve-refund-owner`, waiting out the in-flight 409 (until about 60 s after the command's lease ends).
+ * Retries every 5 s for up to 3 minutes and records how long the 409 lasted.
  */
 async function ownerCallWaiting(providerOrderId, body, provider, { label = "owner", maxMs = 180_000 } = {}) {
 	const t0 = Date.now();
@@ -732,7 +426,6 @@ async function ownerCallWaiting(providerOrderId, body, provider, { label = "owne
 		await sleep(5000);
 	}
 }
-/** The order's money-command journal (private column), reduced to what the runner asserts on. */
 const journal = (providerOrderId) =>
 	JSON.parse(orderRow(providerOrderId)?.moneyCommands ?? "[]").map((e) => ({
 		id: e.id,
@@ -750,7 +443,6 @@ const journal = (providerOrderId) =>
 	}));
 const pendingOf = (providerOrderId) =>
 	journal(providerOrderId).filter((e) => e.state === "pending");
-/** Waits until the pending commands' 60 s in-flight grace (from their last dispatch end) has passed. */
 async function waitOutGrace(providerOrderIds, marginMs = 4000) {
 	const ids = Array.isArray(providerOrderIds) ? providerOrderIds : [providerOrderIds];
 	const entries = ids.flatMap((id) => pendingOf(id));
@@ -760,24 +452,18 @@ async function waitOutGrace(providerOrderIds, marginMs = 4000) {
 	if (waitMs > 0) await sleep(waitMs);
 	return Math.round(Math.max(waitMs, 0) / 1000);
 }
-/** Admin order read (getOrder); `commands` is the round-5 operator view of unresolved commands. */
 async function adminOrder(providerOrderId) {
 	const res = await adminCall("GET", `/orders/${providerOrderId}`);
 	assert(
 		res.status === 200 && Array.isArray(res.json?.commands),
 		`admin GET order → ${codeOf(res)} ${JSON.stringify(res.json).slice(0, 200)}`,
 	);
-	// Round 12: admin reads carry `refundVerifications` (audit array); recorded softly, asserted in DTO1.
 	if (!Array.isArray(res.json.refundVerifications)) (round12.dtoMissing ??= new Set()).add("refundVerifications");
 	(round12.dtoReads ??= { n: 0 }).n++;
-	// Round 13: admin reads carry `captureDecisions` (array), every open refund a `generation` key, and every
-	// `discrepancy.captures[id]` its bookedMinor/generation/decidable; recorded softly, asserted in DTO1.
 	if (!Array.isArray(res.json.captureDecisions)) (round12.dtoMissing ??= new Set()).add("captureDecisions");
 	for (const o of res.json.openRefunds ?? []) if (!("generation" in o)) (round12.dtoMissing ??= new Set()).add("openRefunds[].generation");
 	for (const c of Object.values(res.json.discrepancy?.captures ?? {}))
 		for (const k of ["bookedMinor", "generation", "decidable", "refundFloorMinor"]) if (!(k in c)) (round12.dtoMissing ??= new Set()).add(`discrepancy.captures[].${k}`);
-	// Round 15: every disputed capture carries `ceilingMinor`; with `decidable: null` it carries either `rejectable`
-	// exactly `{floor, floor}` or `shortfallMinor` with `releasableMinor`; `decidable` never exceeds the ceiling.
 	for (const c of Object.values(res.json.discrepancy?.captures ?? {})) {
 		const miss = (k) => (round12.dtoMissing ??= new Set()).add(k);
 		(round15.dtoCaptures ??= []).push({ ceilingMinor: c.ceilingMinor, refundFloorMinor: c.refundFloorMinor, decidable: c.decidable, rejectable: c.rejectable ?? null, shortfallMinor: c.shortfallMinor ?? null, releasableMinor: c.releasableMinor ?? null });
@@ -788,16 +474,12 @@ async function adminOrder(providerOrderId) {
 				if (!(c.rejectable.fromMinor === c.refundFloorMinor && c.rejectable.toMinor === c.refundFloorMinor)) miss("discrepancy.captures[].rejectable={floor,floor}");
 			} else if (!Number.isSafeInteger(c.shortfallMinor) || !Number.isSafeInteger(c.releasableMinor)) miss("discrepancy.captures[].shortfallMinor+releasableMinor");
 		} else if (c.rejectable !== undefined) miss("discrepancy.captures[].rejectable-with-decidable");
-		// Round 16: `observedMinor` (every distinct value seen, ascending); `awaitingProviderMinor` only beside a shortfall;
-		// `releasableMinor` never below `shortfallMinor` except by `awaitingProviderMinor`.
 		const obs = c.observedMinor;
 		(round16.dtoCaptures ??= []).push({ observedMinor: obs ?? null, awaitingProviderMinor: c.awaitingProviderMinor ?? null, releasableMinor: c.releasableMinor ?? null, shortfallMinor: c.shortfallMinor ?? null, rejectable: c.rejectable ?? null, decidable: c.decidable, refundFloorMinor: c.refundFloorMinor });
 		if (!Array.isArray(obs) || obs.length === 0 || !obs.every((v, i) => Number.isSafeInteger(v) && (i === 0 || v > obs[i - 1]))) miss("discrepancy.captures[].observedMinor");
 		if (c.awaitingProviderMinor !== undefined && (!Number.isSafeInteger(c.awaitingProviderMinor) || c.shortfallMinor === undefined)) miss("discrepancy.captures[].awaitingProviderMinor-with-shortfall");
 		if (Number.isSafeInteger(c.shortfallMinor) && Number.isSafeInteger(c.releasableMinor) && c.releasableMinor + (c.awaitingProviderMinor ?? 0) < c.shortfallMinor) miss("discrepancy.captures[].releasable+awaiting>=shortfall");
 	}
-	// Round 17: admin reads carry `refundOwnership` (array, usually []); each decision has actor, decidedAt, refundIds,
-	// commandId (string or null), overruledKeys and reason (README "Who owns a refund").
 	{
 		const miss = (k) => (round12.dtoMissing ??= new Set()).add(k);
 		const own = res.json.refundOwnership;
@@ -817,7 +499,6 @@ async function adminOrder(providerOrderId) {
 		}
 	}
 	if ((res.json.openRefunds ?? []).length) round13.dtoOpenRefundKeys = [...new Set([...(round13.dtoOpenRefundKeys ?? []), ...res.json.openRefunds.flatMap((o) => Object.keys(o))])];
-	// Round 7: admin reads carry `openRefunds` and `discrepancy` (null when no block stands).
 	assert(
 		Array.isArray(res.json.openRefunds) && "discrepancy" in res.json,
 		`admin GET order lacks openRefunds/discrepancy: ${Object.keys(res.json).join(",")}`,
@@ -832,10 +513,9 @@ const brieflyCommands = (commands) =>
 		amountMinor: c.amountMinor,
 		inFlight: c.inFlight,
 	}));
-/** Provider requests the server really sent (not faulted ones), from logs.jsonl. */
 const providerRequests = (pred = () => true) =>
 	logs().filter((l) => l.message === "provider request" && pred(l));
-/** Round 16 (H16-2): a message's text with provider IDs removed, so a charge ID containing "1225" is not read as Tap's throttle code. */
+/** A message's text with provider IDs removed, so a charge ID containing "1225" is not read as Tap's throttle code. */
 const throttleText = (message) => String(message ?? "").replace(/\b(re|chg|auth)_[A-Za-z0-9]+/g, "<id>").replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "<uuid>");
 /** The shared Tap sandbox rate-limits (429, or HTTP 400 code 1225): the runner's own reads back off. */
 async function tapRetry(fn, label = "tap read") {
@@ -856,7 +536,6 @@ async function tapRetry(fn, label = "tap read") {
 }
 const codeOf = (res) => `${res.status} ${res.json?.code ?? ""}`.trim();
 const deliveries = () => control("GET", "/deliveries");
-/** Round 12 (H12-1): clears the drop rules and redelivers the held webhooks whose summary names `match`. */
 async function releaseHeldWebhooks(match) {
 	await control("DELETE", "/drop");
 	const held = (await deliveries()).filter(
@@ -873,10 +552,9 @@ async function releaseHeldWebhooks(match) {
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 
 /**
- * Round 19: `resolve-command` and `resolve-refund-owner` answer 409 with the `commandId` ("A dispatch of this command may
- * still be in flight; retry shortly") while a command's dispatch may be live, including a completed command a read
- * finished during its dispatch (the grace can run about 2 minutes). adminCall waits that out (every 5 s, up to 4 minutes)
- * and records each wait in `round19.inflight`. `adminCallRaw` returns the first answer (RA1's and IF1's probes).
+ * `resolve-command` and `resolve-refund-owner` answer 409 with the `commandId` while a command's dispatch may be live,
+ * including a completed command a read finished during its dispatch (the grace can run about 2 minutes). adminCall
+ * waits that out (every 5 s, up to 4 minutes) and records each wait. `adminCallRaw` returns the first answer.
  */
 async function adminCall(method, path, body) {
 	const gated = method === "POST" && /\/resolve-(command|refund-owner)$/.test(path);
@@ -898,7 +576,6 @@ async function adminCallRaw(method, path, body) {
 	return api(ADMIN.jar, method, `/gcc-payments/admin${path}`, body);
 }
 
-/** GETs a URL without following redirects; returns status and Location. */
 async function getNoFollow(url) {
 	const res = await fetch(url, {
 		redirect: "manual",
@@ -908,7 +585,6 @@ async function getNoFollow(url) {
 	return { status: res.status, location: res.headers.get("location") };
 }
 
-// ───────────────────────────── observability ─────────────────────────────
 
 function readJsonl(file) {
 	if (!existsSync(file)) return [];
@@ -946,9 +622,7 @@ const brief = (row) =>
 		version: row.version,
 	};
 
-// ───────────────────────────── round 6: ledger helpers ─────────────────────────────
 
-/** The order's money ledger (private `appliedOperations` column) as a list of entries. */
 function ledgerEntries(row) {
 	if (!row?.appliedOperations) return [];
 	const parsed = JSON.parse(row.appliedOperations);
@@ -967,11 +641,8 @@ const briefEntry = (e) => ({
 	...(e.request ? { request: true } : {}),
 	...(e.announced ? { announced: e.announced } : {}),
 });
-/** Every ledger mismatch found during the run (order vs provider vs callbacks). */
 const ledgerMismatches = [];
-/** Round 7: refund entries tied by merchant reference alone (`request.inferred`), seen by any ledger check. */
 const referenceOnlyBindings = [];
-/** What the provider's own API says about the order's money, for our objects only. */
 async function providerMoney(row) {
 	if (row.provider === "moyasar") {
 		if (!row.providerPaymentId) return { captured: 0, refunded: 0, voided: 0, note: "no payment" };
@@ -994,8 +665,8 @@ async function providerMoney(row) {
 	const ids = (charge.refunds?.refund ?? []).map((r) => r.id ?? r);
 	let refunded = 0;
 	const states = [];
-	// Round 11 (MP1): a charge with many refunds is read through Tap's paged refund list (50 a page),
-	// not one GET per refund, to stay inside the shared sandbox's rate limit.
+	// A charge with many refunds is read through Tap's paged refund list (50 a page), not one GET per refund, to stay
+	// inside the shared sandbox's rate limit.
 	if (ids.length >= 40 || succeededRefunds(row).length >= 40) {
 		const rows = [];
 		let after;
@@ -1043,9 +714,7 @@ async function providerMoney(row) {
 		refundCount: states.filter((s) => s === "REFUNDED").length,
 	};
 }
-/** Sums of the money callbacks the merchant received for the order. */
 function callbackMoney(row) {
-	// Round 14: one delivery per callbackId (orderCallbacks dedupes), so a redelivered capture move counts once.
 	const mine = orderCallbacks(row).filter((c) => c.event);
 	const sum = (type) =>
 		mine.filter((c) => c.type === type).reduce((s, c) => s + (c.event.amountMinor ?? 0), 0);
@@ -1056,7 +725,6 @@ function callbackMoney(row) {
 		n: mine.length,
 	};
 }
-/** Round 7: every totals problem found (also recorded in `ledgerMismatches`). */
 const totalsMismatches = [];
 const TOTAL_KEYS = [
 	["captured", "capturedAmountMinor"],
@@ -1065,7 +733,6 @@ const TOTAL_KEYS = [
 ];
 const totalsOf = (c) =>
 	c.totals && Object.fromEntries(TOTAL_KEYS.map(([k, f]) => [k, c.totals[f]]));
-/** The order's callbacks (every type but payload/checkoutCreated), in delivery order. */
 const orderCallbacks = (row) => {
 	const seen = new Set();
 	// A redelivered callback (same callbackId) counts once, at its first delivery.
@@ -1078,10 +745,9 @@ const orderCallbacks = (row) => {
 	);
 };
 /**
- * Round 7: callback `totals` against the money the callbacks report. Callbacks owed by one write
- * carry the same totals and run in order, so each run of consecutive callbacks with identical totals
- * is one write: after its money deltas, the running sums must equal its totals. The last callback
- * must equal the order's final booked state. Returns problems and a short trace.
+ * Callback `totals` against the money the callbacks report. Callbacks owed by one write carry the same totals and run
+ * in order, so each run of consecutive callbacks with identical totals is one write: after its money deltas, the running
+ * sums must equal its totals. The last callback must equal the order's final booked state.
  */
 function totalsCheck(row) {
 	const cbs = orderCallbacks(row);
@@ -1133,11 +799,6 @@ function totalsCheck(row) {
 				problems.push(`last callback totals.${k} ${last[k]} ≠ order ${final[k]}`);
 	return { problems, trace: groups.join(", ") };
 }
-/**
- * Round 6: the order's booked totals and refundable amount against the provider's API and the
- * callbacks. Every mismatch is recorded in `ledgerMismatches`; the step fails on any.
- * Round 7: also the callbacks' `totals` (totalsCheck), recorded in `totalsMismatches` as well.
- */
 async function ledgerAgree(providerOrderId, label, { throwOnMismatch = true } = {}) {
 	const row = orderRow(providerOrderId);
 	assert(row, `no order for ${providerOrderId}`);
@@ -1199,14 +860,11 @@ async function ledgerAgree(providerOrderId, label, { throwOnMismatch = true } = 
 	return evidence;
 }
 
-// ───────────────────────────── Moyasar helpers ─────────────────────────────
 
 const moyasarProvider = moyasar({
 	secretKey: process.env.MOYASAR_SECRET_KEY,
-	publishableKey: process.env.MOYASAR_PUBLISHABLE_KEY,
 	webhookSecret: process.env.MOYASAR_WEBHOOK_SECRET,
 });
-/** Round 7: the runner's own Moyasar reads back off on 429 (the engine's calls are paced in server.mjs). */
 async function moyasarRetry(fn, label = "moyasar read") {
 	for (let attempt = 0; ; attempt++) {
 		try {
@@ -1234,7 +892,6 @@ async function moyasarRetry(fn, label = "moyasar read") {
 	});
 }
 const tapProvider = tap({ secretKey: process.env.TAP_SECRET_KEY, timeoutMs: 30_000 });
-/** The runner's Tap client: every call backs off on the shared sandbox's rate limit. */
 const tapc = new Proxy(tapProvider.client, {
 	get(target, prop) {
 		const value = target[prop];
@@ -1387,7 +1044,6 @@ const expectDestination = (location, kind, ref) => {
 		);
 };
 
-/** Pays a Moyasar checkout end to end and follows the return; returns what happened. */
 async function payMoyasarCheckout(co, amountMinor, result = "AUTHENTICATED") {
 	const invoice = await moyasarInvoice(co.providerOrderId);
 	if (!tokens.some((t) => t.checkoutUrl === co.checkoutUrl)) rememberMoyasar(invoice, co);
@@ -1403,18 +1059,12 @@ async function payMoyasarCheckout(co, amountMinor, result = "AUTHENTICATED") {
 	return { invoice, paymentId, redirect, before, ret, after };
 }
 
-// ───────────────────────────── Moyasar phase ─────────────────────────────
 
 let createdWebhookId;
-/** Round 7: Moyasar deliveries answered 503 PROVIDER_RATE_LIMITED (natural throttling). */
 const moyasarThrottled = [];
-/** Round 7: whether D1a's adapter-rejected read left a discrepancy block. */
 let d1aResult;
-/** Round 8: D4's invoice reads during the clean pass. */
 let d4Reads;
-/** Round 8: every discrepancy block observed by a step, for RESULTS.md. */
 const blocksSeen = [];
-/** Round 8: a short view of the stored block (generation shortened). */
 const blockView = (providerOrderId) => {
 	const d = JSON.parse(orderRow(providerOrderId)?.appliedOperations ?? "{}").discrepancy;
 	return d
@@ -1439,36 +1089,23 @@ const blockView = (providerOrderId) => {
 			}
 		: null;
 };
-/** Round 9 (N8-1): every reconcile that recorded a block, with its HTTP status and code. */
 const blockReconciles = [];
 const noteBlockReconcile = (step, res) =>
 	blockReconciles.push({ step, status: res?.status, code: res?.json?.code ?? null });
-/** Round 9: the clearing passes' read counts (F8-1 regression) and other round-9 facts for results.json. */
 const round9 = {};
-/** Round 10: facts for results.json (W2s, MS1, MS2, DT3, DT4, F72P, SR, RS2, TP2, TPEND, TI1). */
 const round10 = {};
-/** Round 11: facts for results.json (lifts with outcome/actor, new scenarios MD1, TS1, LC1, TD1). */
 const round11 = {};
-/** Round 12: facts for results.json (UX1 fixed, UN1, VF1, DS1, WH1, MI1, MO1). */
 const round12 = {};
-// Round 13: evidence for the round-13 scenarios (results.json `round13`).
 const round13 = {};
-// Round 14: evidence for the round-14 scenarios (results.json `round14`).
 const round14 = {};
-// Round 15: evidence for the round-15 scenarios (results.json `round15`).
 const round15 = {};
-// Round 16: evidence for the round-16 scenarios (results.json `round16`).
 const round16 = {};
-// Round 17: evidence for the round-17 scenarios (results.json `round17`).
 const round17 = {};
-// Round 18: evidence for the round-18 scenarios (results.json `round18`).
 const round18 = { inflight: [] };
-// Round 19: evidence for the round-19 scenarios (results.json `round19`). `inflight` lists every in-flight 409 the
-// runner waited out on resolve-command / resolve-refund-owner (adminCall) and how long it lasted.
 const round19 = { inflight: [] };
 /**
- * Round 10 (F10-1): a typed Moyasar block now keeps the rewritten payment's `refunded` as list evidence,
- * above the capture, so no honest read covers it. Lifts it with the operator exit and records the facts.
+ * A typed Moyasar block keeps the rewritten payment's `refunded` as list evidence above the capture, so no honest read
+ * covers it. Lifts it with the operator exit and records the facts.
  */
 async function liftStuck(providerOrderId, label, { expectOutcome = "lifted" } = {}) {
 	const stored = JSON.parse(orderRow(providerOrderId).appliedOperations ?? "{}").discrepancy;
@@ -1500,9 +1137,7 @@ async function liftStuck(providerOrderId, label, { expectOutcome = "lifted" } = 
 					covered: res.json.resolution.covered,
 				}
 			: null,
-		// Round 11: the response's `outcome` and the audit's `id`/`actor`.
 		outcome: res.json?.outcome ?? null,
-		// Round 12: the unshown refunds the lift acknowledged (`resolution.unshown`).
 		unshown: res.json?.resolution?.unshown ?? null,
 		storedUnexplained: stored.unexplained ?? null,
 		auditId: audit?.id ? `${String(audit.id).slice(0, 8)}…` : null,
@@ -1542,13 +1177,10 @@ const invoiceReadsFor = (invoiceId, since) =>
 	).length;
 const shortIds = (ids) =>
 	(ids ?? []).map((id) => id.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/, "<paymentId>"));
-/** Round 7: invoice GETs a Moyasar void makes before its POST (measured in M7.2b). */
 let voidPreReads = 1;
-/** Round 7: every webhook ID this run's ensureWebhook calls created (a rotation adds one). */
 const createdWebhookIds = new Set();
 let webhooksBefore = null;
 let rotatedAt = null;
-/** Return tokens and hosted checkout URLs seen in this run, for the stored-rows scan (X2). */
 const tokens = [];
 const rememberMoyasar = (invoice, co) =>
 	tokens.push({
@@ -1631,9 +1263,8 @@ async function moyasarPhase() {
 		},
 	);
 
-	// Round 10 (Moyasar review round 12, important 2): a short verification budget still reads the new
-	// webhook once. Run before W2, whose 30 s rotation then deletes everything listed before it (this
-	// rotation's webhook and any it retained), so W2 still ends with exactly one webhook.
+	// A short verification budget still reads the new webhook once. Run before W2, whose 30 s rotation then deletes
+	// everything listed before it, so W2 still ends with exactly one webhook.
 	await step(
 		"W2s",
 		"Round 10: rotation with verificationTimeoutMs 500 still makes at least one GET of the new webhook before giving up (was: slept through the budget with no read); whatever it reports is recorded; W2 below rotates again and leaves exactly one",
@@ -1727,7 +1358,7 @@ async function moyasarPhase() {
 			res.status === 400 && res.json?.code === "CHECKOUT_CLIENT_FIELDS_FORBIDDEN",
 			`got ${res.status} ${JSON.stringify(res.json)}`,
 		);
-		// Round 3: the old `data` field is stripped, so resolveCheckout sees no product.
+		// An unknown `data` field is stripped, so resolveCheckout sees no product.
 		const old = await api(BUYER.jar, "POST", "/gcc-payments/checkout", {
 			provider: "moyasar",
 			data: { product: "e2e-widget" },
@@ -1748,7 +1379,6 @@ async function moyasarPhase() {
 		return `client price → 400 ${res.json.code}; old \`data\` body → 400 ${old.json.code} (field stripped); padded orderReferenceId → 400 ${padded.json?.code ?? ""} "${String(padded.json?.message ?? "").slice(0, 80)}"`;
 	});
 
-	// ── main flow ──
 	const main = await step(
 		"M1",
 		"Sign-in buyer calls checkout and gets the invoice URL",
@@ -1939,7 +1569,6 @@ async function moyasarPhase() {
 		},
 	);
 
-	// ── refund ──
 	await step("M6", "Partial refund (3.00 of 10.00) through the admin endpoint", async () => {
 		const forbidden = await api(
 			BUYER.jar,
@@ -2058,7 +1687,6 @@ async function moyasarPhase() {
 		},
 	);
 
-	// ── failed 3DS, then success on the same invoice ──
 	const retry = await step("M7.1a", "Checkout for the failed-then-paid scenario", () =>
 		checkoutFor("moyasar", "e2e-gadget"),
 	);
@@ -2141,7 +1769,6 @@ async function moyasarPhase() {
 		);
 	}
 
-	// ── void ──
 	const toVoid = await step("M7.2a", "Checkout + payment for the void scenario", async () => {
 		const co = await checkoutFor("moyasar", "e2e-trinket");
 		const paidVoid = await payMoyasarCheckout(co, 500);
@@ -2154,7 +1781,6 @@ async function moyasarPhase() {
 			const res = await adminCall("POST", `/orders/${toVoid.providerOrderId}/void`, {
 				reason: "e2e void",
 			});
-			// Round 7: how many invoice reads a void makes before its POST (VD skips them).
 			const reqs = providerRequests((l) => l.at >= voidStartedAt);
 			const postAt = reqs.findIndex(
 				(l) => l.method === "POST" && l.path === `/v1/payments/${toVoid.paymentId}/void`,
@@ -2197,7 +1823,6 @@ async function moyasarPhase() {
 			const voided = callbacksFor(toVoid.providerOrderId, "voided");
 			assert(voided.length === 1, `voided callbacks ${voided.length}`);
 			assert(orderRow(toVoid.providerOrderId).status === "voided", "status regressed");
-			// Round 7: `<provider>:voided:<voidId>` with the signed change and the order's totals.
 			assert(
 				voided[0].callbackId ===
 					`moyasar:voided:${encodeURIComponent(`${toVoid.paymentId}:void`)}` &&
@@ -2218,7 +1843,6 @@ async function moyasarPhase() {
 		});
 	}
 
-	// ── forged returns + cancel ──
 	const unpaid = await step("M7.3a", "Checkout for the forged-return and cancel scenarios", () =>
 		checkoutFor("moyasar", "e2e-trinket"),
 	);
@@ -2229,7 +1853,6 @@ async function moyasarPhase() {
 		const parts = returnUrlParts(realReturn);
 		await step("M7.3b", "Forged returns never reach the success URL", async () => {
 			const out = [];
-			// 1. well-formed but unknown token, with a "paid" query
 			const fakeToken = randomBytes(16).toString("base64url");
 			const r1 = await getNoFollow(
 				`${AUTH}/gcc-payments/return/moyasar/${fakeToken}?id=${main.providerOrderId}&status=paid&message=Succeeded`,
@@ -2240,24 +1863,20 @@ async function moyasarPhase() {
 				"unknown token leaked a reference",
 			);
 			out.push(`unknown token → ${new URL(r1.location).pathname}`);
-			// 2. real token of an unpaid invoice, query claims paid with another invoice's paid payment
 			const paidPaymentId = orderRow(main.providerOrderId).providerPaymentId;
 			const r2 = await getNoFollow(
 				`${realReturn}?id=${paidPaymentId}&status=paid&message=Succeeded`,
 			);
 			expectDestination(r2.location, "pending", unpaid.orderReferenceId);
 			out.push(`real token + forged status=paid → ${new URL(r2.location).pathname}`);
-			// 3. real token under another provider's path
 			const r3 = await getNoFollow(
 				`${AUTH}/gcc-payments/return/tap/${parts.token}?tap_id=chg_forged`,
 			);
 			expectDestination(r3.location, "pending");
 			out.push(`moyasar token on /return/tap → ${new URL(r3.location).pathname}`);
-			// 4. malformed token
 			const r4 = await getNoFollow(`${AUTH}/gcc-payments/return/moyasar/not-a-token`);
 			expectDestination(r4.location, "pending");
 			out.push(`malformed token → ${new URL(r4.location).pathname}`);
-			// 5. a paid order's token reused with a forged query still only reflects verified state
 			const row = orderRow(unpaid.providerOrderId);
 			assert(
 				row.status === "new" && row.capturedAmountMinor === 0,
@@ -2363,7 +1982,6 @@ async function moyasarPhase() {
 		);
 	}
 
-	// ── round 4: Arabic hosted page keeps its language on replay ──
 	await step(
 		"ML1",
 		'Moyasar checkout with locale "ar": checkoutUrl has lang=ar, invoice metadata gcc_locale=ar, the replay keeps lang=ar',
@@ -2417,7 +2035,6 @@ async function moyasarPhase() {
 		},
 	);
 
-	// ── round 2: underpayment ──
 	await step(
 		"M9",
 		"Underpayment: paying a 10.00 invoice with 5.00 (expect Moyasar to refuse, else code=UNDERPAID)",
@@ -2460,7 +2077,6 @@ async function moyasarPhase() {
 		},
 	);
 
-	// ── round 2: sweeper settles an order whose webhook and return were both lost ──
 	const sw = await step(
 		"M10a",
 		"Sweeper setup: the server drops this invoice's webhooks and its return; pay via API + 3DS",
@@ -2592,7 +2208,6 @@ async function moyasarPhase() {
 		);
 	}
 
-	// ── round 2: redelivery of stored raw deliveries ──
 	await step(
 		"R1",
 		"Re-POSTing captured Moyasar deliveries (same raw body + headers, via the tunnel) is acked as duplicate; no callback fires",
@@ -2637,7 +2252,6 @@ async function moyasarPhase() {
 		},
 	);
 
-	// ── round 2: admin webhook inbox ──
 	await step(
 		"WI1",
 		"Admin webhook inbox labels Moyasar paid, refund, void and failed deliveries correctly",
@@ -2759,12 +2373,10 @@ async function moyasarPhase() {
 		},
 	);
 
-	// ── round 4/5: uncertain money commands, operator resolve-command by commandId, sweeper ──
 	const paidOrder = async (product = "e2e-widget", amount = 1000) => {
-		// Round 7: spread the seven back-to-back setups out (Moyasar's account rate limit).
+		// Spread the back-to-back setups out (Moyasar's account rate limit).
 		await sleep(Number(process.env.MOYASAR_SETUP_PAUSE_MS ?? 12_000));
-		// Round 18 (H18-1): a transient runner-side network error ("fetch failed") during setup is retried with a fresh
-		// checkout (up to twice, 20 s apart); round 18's M1 lost three setups in a row to one at 17:07 UTC.
+		// A transient runner-side "fetch failed" during setup is retried with a fresh checkout (up to twice, 20 s apart).
 		for (let attempt = 0; ; attempt++) {
 			try {
 				const c = await checkoutFor("moyasar", product);
@@ -2823,7 +2435,6 @@ async function moyasarPhase() {
 		providerRequests((l) => l.method === "POST" && l.path === `/v1/payments/${paymentId}/refund`)
 			.length;
 	const NO_PRIVATE = ["returnTokenHash", "moneyCommands", "callbacks", "rawData", "checkoutUrl"];
-	// ── round 8 helpers ──
 	const invoiceReads = (invoiceId, since) =>
 		providerRequests(
 			(l) => l.at >= since && l.method === "GET" && l.path === `/v1/invoices/${invoiceId}`,
@@ -2846,7 +2457,6 @@ async function moyasarPhase() {
 			times,
 		});
 	};
-	/** Raises a block with an inconsistent read through the admin reconcile; returns the response and the stored block. */
 	const raiseBlock = async (order, set, label) => {
 		const startedAt = new Date().toISOString();
 		await rewriteMoyasar(order, set);
@@ -3034,7 +2644,7 @@ async function moyasarPhase() {
 					`resolve inside the grace → ${codeOf(earlyNa)} / ${codeOf(earlyA)} ${JSON.stringify(earlyNa.json)}`,
 				);
 				assert(pendingOf(qa.providerOrderId).length === 1, "the command left pending");
-				// Round 6: the adapter's recovery read saw the payment still paid → an unknown result named
+				// The adapter's recovery read saw the payment still paid, so the unknown result is named
 				// `<paymentId>:refund-attempt:<requestKey>`, never `<paymentId>:refund`.
 				const rEntries = refundEntries(orderRow(qa.providerOrderId));
 				const attempt = rEntries.filter((e) =>
@@ -3259,7 +2869,6 @@ async function moyasarPhase() {
 				return `first void → ${codeOf(first)} + commandId ${commandId.slice(0, 8)}… (= the journal's pending void) "${String(first.json?.message).slice(0, 90)}"; journal 1 pending void; getOrder commands ${JSON.stringify(brieflyCommands(view.commands))}; retry inside the grace → 409 VOID_OUTCOME_UNKNOWN + same commandId "${String(retry.json.message).slice(0, 80)}"; void dispatches: 1 (faulted), 0 sent since; refund meanwhile → 409 MONEY_COMMAND_CONFLICT + the void's commandId; Moyasar payment still paid`;
 			},
 		);
-	// ── round 9: a void retry inside the grace while a block stands (VCB), on qe after VC1 ──
 	if (ids.qe)
 		await step(
 			"VCB",
@@ -3303,7 +2912,6 @@ async function moyasarPhase() {
 				return `raise → ${codeOf(rec)} "${String(rec.json?.message).slice(0, 90)}", block generation ${block.gen}, refundIds ${JSON.stringify(shortIds(block.refundIds))}, voidIds ${JSON.stringify(block.voidIds)}; void retry inside the grace → 409 PROVIDER_DISCREPANCY + the void's commandId "${String(retry.json.message).slice(0, 100)}"; 0 money POSTs; clean reconcile → 200 (${clean.reads} invoice reads), block cleared; the void command still pending`;
 			},
 		);
-	// ── round 8: error precedence (a block inside the in-flight grace) and CANCEL_OUTCOME_UNKNOWN ──
 	if (qh)
 		await step(
 			"EP1",
@@ -3384,7 +2992,7 @@ async function moyasarPhase() {
 				let retry;
 				let cleared;
 				let pendingSnapshot;
-				// Round 12 (H12-1): the invoice's webhooks are held until the state is read, then redelivered.
+				// The invoice's webhooks are held until the state is read, then redelivered.
 				await control("POST", "/drop", { kind: "webhook", match: cu.providerOrderId });
 				try {
 					first = await adminCall("POST", `/orders/${cu.providerOrderId}/cancel`, {
@@ -3441,7 +3049,6 @@ async function moyasarPhase() {
 				return `first → 200 ${JSON.stringify(first.json).replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "<inv>")}; right after it: order ${a.orderStatus}, journal ${JSON.stringify(a.journal)}, canceled callbacks ${a.canceledCallbacks}; PUT /cancel sent ${puts.length}× (HTTP ${puts.map((p) => p.status)}); ${hits} invoice GETs faulted (unused ${cleared.unused}); retry inside the grace → 200, same body; 0 pending; warn lines ${JSON.stringify(warn.slice(0, 2))}; held webhooks redelivered ${JSON.stringify(round13.cancelHeld.cu)}; canceled callbacks ${canceled}; Moyasar invoice ${inv.status}`;
 			},
 		);
-	// ── round 9: a cancel whose verifying read fails while a block stands (CUB) ──
 	const cub = await step(
 		"CU0b",
 		"Setup (round 9): a second unpaid Moyasar checkout for a cancel under a block",
@@ -3717,7 +3324,7 @@ async function moyasarPhase() {
 			async () => {
 				const commandId = ids.qc;
 				const path = `/orders/${qc.providerOrderId}/resolve-command`;
-				// Round 17 (H17-1): the limit is MAX_NAMED_REFUNDS = 1000 (was 50); 51 IDs are now accepted as a hold.
+				// The limit is MAX_NAMED_REFUNDS = 1000, so 51 IDs are accepted as a hold.
 				const fiftyOne = Array.from({ length: 1001 }, () => `${crypto.randomUUID()}:refund`);
 				const tooMany = await adminCall("POST", path, {
 					commandId,
@@ -3908,8 +3515,8 @@ async function moyasarPhase() {
 						res.json.commandId === commandId,
 					`retry → ${codeOf(res)} ${JSON.stringify(res.json)}`,
 				);
-				// Round 10 (round 12 B1/B3): before a re-send the order's balance is verified with a full read;
-				// with every invoice read failing that verification fails and nothing is re-sent.
+				// Before a re-send the order's balance is verified with a full read; with every invoice read failing, that
+				// verification fails and nothing is re-sent.
 				const verifyWarn = logs().filter(
 					(l) =>
 						l.at >= startedAt &&
@@ -4002,8 +3609,8 @@ async function moyasarPhase() {
 					qd: qd && refundPosts(qd.paymentId),
 					qh: qh && refundPosts(qh.paymentId),
 				};
-				// Round 8 (SWB): qh's block stands (EP1) and its reads stay inconsistent during the sweep, so
-				// the sweeper's re-send of qh's lost refund must be refused by the block.
+				// qh's block stands and its reads stay inconsistent during the sweep, so the block must refuse the sweeper's re-send
+				// of qh's lost refund.
 				const swbAt = new Date().toISOString();
 				if (ids.qh) await rewriteMoyasar(qh, { amount: 2000 });
 				try {
@@ -4011,8 +3618,8 @@ async function moyasarPhase() {
 				} finally {
 					if (ids.qh) await control("DELETE", "/fault");
 				}
-				// Round 10: the SR order's provider requests during the sweep, in order. Round 12 verifies the
-				// balance with a full read (reconcileOrder → fetchOrder) between findRefund and the re-send.
+				// The SR order's provider requests during the sweep, in order. The balance is verified with a full read
+				// (reconcileOrder → fetchOrder) between findRefund and the re-send.
 				if (qb)
 					round10.srSequence = providerRequests(
 						(l) =>
@@ -4219,7 +3826,6 @@ async function moyasarPhase() {
 			},
 		);
 
-	// ── round 8: the sweeper under a block, then F7-2 and the refund preflight on qh ──
 	if (swb)
 		await step(
 			"SWB",
@@ -4442,7 +4048,6 @@ async function moyasarPhase() {
 						voidRes.status < 500,
 					`refund ${codeOf(refund)} void ${codeOf(voidRes)}`,
 				);
-				// Round 10: admin reads now carry refundEvidence (README: "for support the money kept per refund").
 				assert(
 					view.discrepancy && view.discrepancy.generation === block.generation,
 					`admin read discrepancy ${JSON.stringify(view.discrepancy)}`,
@@ -4481,16 +4086,14 @@ async function moyasarPhase() {
 				return `${rewritten} reads rewritten; reconcile → ${codeOf(rec)} "${String(rec.json?.message).slice(0, 90)}"; block {generation ${block.gen}, refundIds ${JSON.stringify(shortIds(block.refundIds))}, voidIds ${JSON.stringify(block.voidIds)}, refundEvidence ${JSON.stringify(block.refundEvidence)}}; admin read discrepancy keys ${JSON.stringify(Object.keys(view.discrepancy))}; refund → ${codeOf(refund)} "${String(refund.json?.message).slice(0, 70)}"; void → ${codeOf(voidRes)}; 0 money POSTs; order ${JSON.stringify(row)}; clean reconcile → 200, ${clean.reads} invoice reads (fetchOrder + fetchRefund), ${lifted ? `block stood (F10-1), operator exit → ${lifted.status} resolution ${JSON.stringify(lifted.resolution)}` : "discrepancy null"}; ${lg}`;
 			},
 		);
-	// ── round 7: a void recorded from its own reply while the follow-up read fails ──
 	if (qf)
 		await step(
 			"VD",
 			"Direct void fact: the void reply (status voided, void ID) is recorded even though the follow-up invoice read fails (fault); 200, no 409, a warn line; voided callback once with totals",
 			async () => {
 				const startedAt = new Date().toISOString();
-				// The adapter's void reads the invoice once before its POST (loadForMutation); every later
-				// invoice read (the engine's follow-up reconcile) fails. Run 1 measured the pre-reads from
-				// M7.2b's log, which also counted a concurrent webhook's read, so the skip is fixed at 1.
+				// The adapter's void reads the invoice once before its POST (loadForMutation); every later invoice read (the engine's
+				// follow-up reconcile) fails. The skip is fixed at 1: a measured count can include a concurrent webhook's read.
 				voidPreReads = 1;
 				await fault({
 					method: "GET",
@@ -4587,7 +4190,6 @@ async function moyasarPhase() {
 			},
 		);
 
-	// ── round 7: discrepancy block and resolve-refund ──
 	if (qg) {
 		const rewrite = (urlIncludes, set) =>
 			fault({
@@ -4611,9 +4213,8 @@ async function moyasarPhase() {
 				let voidRes;
 				let view;
 				try {
-					// Round 12 (run 5, H12-3): a Moyasar 429 throttled this reconcile (503 PROVIDER_RATE_LIMITED), so no
-					// block stood and the refund below really went out. Retry the throttled reconcile, and send
-					// nothing unless the block stands.
+					// A Moyasar 429 can throttle this reconcile (503 PROVIDER_RATE_LIMITED), and then no block stands and the refund below
+					// would really go out. Retry the throttled reconcile, and send nothing unless the block stands.
 					for (let attempt = 0; attempt < 4; attempt++) {
 						rec = await adminCall("POST", `/orders/${qg.providerOrderId}/reconcile`);
 						if (!(rec.status === 503 || rec.json?.code === "PROVIDER_RATE_LIMITED")) break;
@@ -4715,8 +4316,8 @@ async function moyasarPhase() {
 						!JSON.parse(orderRow(qg.providerOrderId).appliedOperations).discrepancy,
 						"ledger still has discrepancy",
 					);
-					// Round 13 (H13-1): run 1's refund met a Moyasar 429 (PROVIDER_RATE_LIMITED; nothing sent), and D3–B1
-					// all need this refund. A throttled refund is retried after a pause with the same input.
+					// D3 to B1 all need this refund. A refund Moyasar throttled (PROVIDER_RATE_LIMITED, nothing sent) is retried after a
+					// pause with the same input.
 					let refund;
 					for (let attempt = 0; attempt < 4; attempt++) {
 						refund = await adminCall("POST", `/orders/${qg.providerOrderId}/refund`, {
@@ -4724,8 +4325,8 @@ async function moyasarPhase() {
 						merchantRefundId: `d2-${runId.slice(-12)}`,
 						reason: "e2e after the block",
 					});
-						// Round 16 (H16-1): a refund answered 429 keeps its money reserved (moyasar.md "Rate limits"), so a retry
-						// inside the 60 s grace answers 409 REFUND_OUTCOME_UNKNOWN (in flight). Wait out the grace first.
+						// A refund answered 429 keeps its money reserved, so a retry inside the 60 s grace answers 409
+						// REFUND_OUTCOME_UNKNOWN (in flight). Wait out the grace first.
 						const inFlight = refund.status === 409 && refund.json?.code === "REFUND_OUTCOME_UNKNOWN" && /in flight/.test(String(refund.json?.message));
 						if (refund.status !== 429 && refund.json?.code !== "PROVIDER_RATE_LIMITED" && !inFlight) break;
 						(round13.d2Throttled ??= []).push(codeOf(refund));
@@ -4795,10 +4396,7 @@ async function moyasarPhase() {
 					settledAmount: { amount: "0.00", currency: "SAR" },
 				});
 				assert(buyer.status === 403, `buyer → ${buyer.status}`);
-				// Run 1: the engine checks the refund (404 unknown; 409 when it reserves no money) before the
-				// amount, so 400 INVALID_AMOUNT needs a refund that still reserves money (openRefunds), which
-				// neither sandbox produces. Every refusal must be 4xx and change nothing; the order is recorded.
-				// Round 8 (F7-1 fixed): the amount is validated before the refund, so 0.00 → 400 INVALID_AMOUNT.
+				// The amount is validated before the refund, so 0.00 → 400 INVALID_AMOUNT. Every refusal must be 4xx and change nothing.
 				assert(
 					zero.status === 400 && zero.json?.code === "INVALID_AMOUNT",
 					`0.00 → ${codeOf(zero)} ${JSON.stringify(zero.json)} (F7-1 regression)`,
@@ -4811,8 +4409,8 @@ async function moyasarPhase() {
 					unknown.status === 404 && unknown.json?.code === "REFUND_NOT_FOUND",
 					`unknown → ${codeOf(unknown)} ${JSON.stringify(unknown.json)}`,
 				);
-				// Round 13 (H13-2): 0.00 is now valid input for a disputed or omitted refund, so for a refund the order
-				// does not know the engine answers 404 REFUND_NOT_FOUND (README r24); a known settled refund still 400.
+				// 0.00 is valid input for a disputed or omitted refund, so for a refund the order does not know the engine answers 404
+				// REFUND_NOT_FOUND.
 				assert(
 					unknownZero.status === 404 && unknownZero.json?.code === "REFUND_NOT_FOUND",
 					`unknown + 0.00 → ${codeOf(unknownZero)} (round 13: expected 404 REFUND_NOT_FOUND)`,
@@ -4835,7 +4433,6 @@ async function moyasarPhase() {
 				return `buyer → 403; 0.00 → ${codeOf(zero)} "${String(zero.json?.message).slice(0, 80)}"; -1.00 → ${codeOf(negative)} "${String(negative.json?.message).slice(0, 80)}"; unknown <uuid>:refund → ${codeOf(unknown)}; unknown + 0.00 → ${codeOf(unknownZero)}; unknown re_… → ${codeOf(unknownTap)}; settled refund 1.00 resolved as 0.50 → ${codeOf(less)} "${String(less.json?.message).slice(0, 90)}"; as 1.00 (not less than asked) → ${codeOf(equal)}; USD → ${codeOf(currency)}; order unchanged; openRefunds ${JSON.stringify(view.openRefunds)}`;
 			},
 		);
-		// ── round 8: block clearing by generation (D4–D6) on qg, which holds D2's 1.00 refund ──
 		await step(
 			"D4",
 			"A block on a refunded order (payment amount rewritten to 20.00: an engine-level rejection whose evidence names the refund) is cleared by a clean admin reconcile; the admin read shows discrepancy null; record whether the clean pass read the refund on its own (invoice reads)",
@@ -4967,7 +4564,6 @@ async function moyasarPhase() {
 					final.generation !== g1.generation,
 					`the block is back at generation 1 ${JSON.stringify(final)}`,
 				);
-				// Part 2: two concurrent clean reconciles on the standing block.
 				await sleep(1500);
 				const p2At = new Date().toISOString();
 				const [c1, c2] = await Promise.all([
@@ -4991,7 +4587,6 @@ async function moyasarPhase() {
 				return `generation 1 ${g1.gen}; A started, its fetchOrder read passed, its fetchRefund read held back 9 s; B → ${codeOf(b)} "${String(b.json?.message).slice(0, 80)}", raised generation 2 ${g2.gen} (refundIds ${JSON.stringify(shortIds(g2.refundIds))}); A → ${codeOf(a)} "${String(a.json?.message ?? "").slice(0, 100)}"; final block generation ${final.gen} (${final.generation === g2.generation ? "= B's" : "newer than B's: A re-planned and raised again"}); ${reads} real invoice reads + ${rewrittenReads} rewritten reads in part 1. Part 2: two concurrent clean reconciles → ${codeOf(c1)} / ${codeOf(c2)}, ${reads2} invoice reads, final block ${final2 ? `standing (generation ${final2.gen})` : "cleared"}, admin discrepancy ${view.discrepancy ? "present" : "null"}${tail}; ${lg}`;
 			},
 		);
-		// ── round 9: a weaker read must not clear a block that kept the refund's money (B1) ──
 		await step(
 			"B1",
 			"Round 9 weaker read: an engine-level block on qg (refunded 1.00) keeps the refund's money (refundEvidence, stored, not on admin reads); the next reconcile reads the payment as paid with refunded 0 (the refund looks absent): the block stays and the booked refund stays; then a clean reconcile clears it",
@@ -5039,7 +4634,6 @@ async function moyasarPhase() {
 					ev && ev.list?.state === "succeeded" && ev.list.amountMinor === 100,
 					`stored refundEvidence ${JSON.stringify(stored.refundEvidence)}`,
 				);
-				// Round 10: admin reads carry refundEvidence for support (README), matching the stored block.
 				assert(
 					Object.values(view.discrepancy?.refundEvidence ?? {}).some(
 						(e) => e.list?.state === "succeeded" && e.list.amountMinor === 100,
@@ -5064,9 +4658,9 @@ async function moyasarPhase() {
 			},
 		);
 	}
-	// Round 7: a refund-amount rewrite the Moyasar adapter itself rejects (refunded 12.00 on a 10.00
-	// payment). The design makes the adapter's discrepancy flag optional, so this records whether a
-	// block appears; it must book nothing either way. A clean read afterwards must leave no block.
+	// A refund-amount rewrite the Moyasar adapter itself rejects (refunded 12.00 on a 10.00 payment). The adapter's
+	// discrepancy flag is optional, so this records whether a block appears; it must book nothing either way. A clean read
+	// afterwards must leave no block.
 	await step(
 		"D1a",
 		"Refund-amount rewrite on a refunded Moyasar order (refunded 12.00 on a 10.00 payment): nothing is booked; round 8 (F7-2 fixed): a block is stored with a generation (refundIds recorded); refund and void are refused; a clean read clears it",
@@ -5122,7 +4716,6 @@ async function moyasarPhase() {
 				blocked && stored && typeof stored.generation === "string",
 				`no block stored after the adapter rejected the read (F7-2 regression): reconcile → ${codeOf(rec)} ${JSON.stringify(rec.json).slice(0, 200)}`,
 			);
-			// Round 9 (F8-1 fixed): the adapter's typed error names `<paymentId>:refund`.
 			const namesRefund = (stored.refundIds ?? []).includes(`${pid}:refund`);
 			// The order is partially refunded: Moyasar takes one refund per payment and no void after a refund,
 			// so the refund and void may be refused locally for that reason first; both must be refusals.
@@ -5167,11 +4760,9 @@ async function moyasarPhase() {
 		},
 	);
 
-	// ── round 9: the same typed block on a paid payment with nothing refunded (F72P) ──
-	// Moyasar's fetchRefund answers `unknown` with 0 for `<paymentId>:refund` on a paid card payment with
-	// nothing refunded (a refund that timed out can still land), and the design says such an answer
-	// covers nothing. So a typed block that names that refund is expected to stand after clean reads.
-	// Run last in the Moyasar phase, on the sweeper order (M10), which nothing else uses afterwards.
+	// Moyasar's fetchRefund answers `unknown` with 0 for `<paymentId>:refund` on a paid card payment with nothing refunded
+	// (a refund that timed out can still land), and such an answer covers nothing. So a typed block naming that refund
+	// stands after clean reads. Run last in the Moyasar phase, on the sweeper order, which nothing else uses afterwards.
 	if (sw)
 		await step(
 			"F72P",
@@ -5236,9 +4827,8 @@ async function moyasarPhase() {
 					`money moved ${JSON.stringify(before)} → ${JSON.stringify(after)}`,
 				);
 				assert(row.nextReconcileAt != null, "the blocked order is not due");
-				// Round 10: the operator exit. (a) a rewritten read during the exit still does not add up →
-				// 409 DISCREPANCY_UNRESOLVED and a new block; (b) the old generation → 409 DISCREPANCY_CHANGED;
-				// (c) a clean read with the current generation lifts it.
+				// The operator exit: (a) a rewritten read during the exit still does not add up → 409 DISCREPANCY_UNRESOLVED and a
+				// new block; (b) the old generation → 409 DISCREPANCY_CHANGED; (c) a clean read with the current generation lifts it.
 				const exitPath = `/orders/${sw.providerOrderId}/resolve-discrepancy`;
 				const genBefore = blockView(sw.providerOrderId)?.generation;
 				await sleep(1500);
@@ -5322,7 +4912,6 @@ async function moyasarPhase() {
 			},
 		);
 
-	// ── round 11: a refund made outside the engine (a dashboard refund), then an engine refund Moyasar refuses ──
 	const qi = await step(
 		"Q0i",
 		"Setup (round 11): a paid Moyasar order for the dashboard-refund refusal (MD1) and the concurrent operator exit (LC1)",
@@ -5387,7 +4976,6 @@ async function moyasarPhase() {
 				assert(pendingOf(qi.providerOrderId).length === 0 && view.commands.length === 0, `commands left ${JSON.stringify(view.commands)}`);
 				assert(view.discrepancy === null, `a block stands: ${JSON.stringify(view.discrepancy)}`);
 				const lg = await ledgerAgree(qi.providerOrderId, "MD1");
-				// The held-back payment_refunded webhook arrives late: no second callback.
 				await control("DELETE", "/drop");
 				const held = (await deliveries()).filter(
 					(d) => d.dropped && (d.summary.objectId === qi.paymentId || d.summary.invoiceId === qi.providerOrderId),
@@ -5520,7 +5108,6 @@ async function moyasarPhase() {
 			},
 		);
 
-	// ── round 13: a Moyasar capture dispute (CP1) ──
 	const qk = await step(
 		"Q0k",
 		"Setup (round 13): a paid 5.00 Moyasar order for the capture dispute (CP1)",
@@ -5572,7 +5159,6 @@ async function moyasarPhase() {
 					note("CP1-BOOKED", `the order had booked the 5.00 purchase before the dispute, so bookedMinor stays ${capA.bookedMinor} (README: "the proven amount, or more when it booked a larger capture before the dispute"); the proven 300 is booked only when the conflicting read is the first capture, which the sandbox cannot produce`);
 				const tcA = totalsCheck(rowA);
 				if (tcA.problems.length) totalsMismatches.push({ label: "CP1-raised", providerOrderId: `${inv.slice(0, 8)}…`, provider: "moyasar", problems: tcA.problems, trace: tcA.trace });
-				// (b) The next invoice-only reconcile: one payment GET, the dispute stands.
 				await sleep(1500);
 				const recAt = new Date().toISOString();
 				const rec = await adminCall("POST", `/orders/${inv}/reconcile`);
@@ -5582,8 +5168,6 @@ async function moyasarPhase() {
 				cp.reconcile = { status: codeOf(rec), invoiceGets: invoiceReads(inv, recAt), paymentGets: payGets, captureStands: Boolean(capB), sameGeneration: capB ? String(capB.generation) === String(capA.generation) : null, order: brief(orderRow(inv)), incomplete: rec.json?.remote?.incomplete ? String(rec.json.remote.incomplete).replace(pid, "<pid>").slice(0, 160) : null, corroborated: rec.json?.remote?.corroboratedCaptures ?? null };
 				assert(capB && cp.reconcile.sameGeneration, `the invoice-only reconcile cleared or re-raised the capture dispute: ${JSON.stringify(cp.reconcile)}`);
 				assert(payGets === 1, `payment GETs during the reconcile ${payGets} (expected 1)`);
-				// (b2) Round 16: observedMinor on the raise, then a NEW observed value inside the range (the payment read
-				// rewritten to captured 4.00): the generation changes, observedMinor lists both values, the old token is stale.
 				const path = `/orders/${inv}/resolve-capture`;
 				const ob = (round16.cp1Observed = { raised: capA.observedMinor ?? null, afterSameRead: capB.observedMinor ?? null });
 				assert(Array.isArray(capA.observedMinor) && capA.observedMinor.includes(300) && capA.observedMinor.includes(500), `observedMinor on the raise ${JSON.stringify(capA.observedMinor)}`);
@@ -5610,11 +5194,9 @@ async function moyasarPhase() {
 				});
 				assert(capNew && ob.capture.newGeneration && [300, 400, 500].every((v) => capNew.observedMinor?.includes(v)), `a new observed value inside the range: ${JSON.stringify(ob)}`);
 				assert(oldToken.status === 409 && oldToken.json?.code === "DECISION_STALE", `the old token after a new observed value → ${JSON.stringify(ob.oldToken)}`);
-				// Round 17 (N16-1 fixed): the DECISION_STALE scope carries `observedMinor`, the value that made the token stale.
 				round17.cp1StaleScope = { keys: oldToken.json?.scope ? Object.keys(oldToken.json.scope).sort() : null, observedMinor: oldToken.json?.scope?.observedMinor ?? null, generationIsNew: ob.oldToken.scopeGenerationIsNew };
 				assert(Array.isArray(ob.oldToken.scopeObserved) && [300, 400, 500].every((v) => ob.oldToken.scopeObserved.includes(v)) && JSON.stringify(ob.oldToken.scopeObserved) === JSON.stringify(capNew.observedMinor), `DECISION_STALE scope.observedMinor ${JSON.stringify(ob.oldToken.scopeObserved)} (admin read ${JSON.stringify(capNew.observedMinor)})`);
 				assert(orderRow(inv).capturedAmountMinor === rowA.capturedAmountMinor && ob.callbacks === 0, `the new observed value moved the booking: ${JSON.stringify(ob)}`);
-				// (c) Stale and unknown decisions.
 				const gen = capNew.generation;
 				const staleGen = typeof gen === "number" ? gen - 1 : `${String(gen)}-stale`;
 				const stale = await adminCall("POST", path, { captureId: pid, capturedAmount: { amount: "3.00", currency: "SAR" }, generation: staleGen });
@@ -5630,7 +5212,6 @@ async function moyasarPhase() {
 				assert(unknown.status === 404 && unknown.json?.code === "CAPTURE_NOT_FOUND", `unknown capture → ${codeOf(unknown)}`);
 				assert(outside.status === 400 && outside.json?.code === "INVALID_AMOUNT", `2.00 (below proven) → ${codeOf(outside)}`);
 				assert(buyer.status === 403, `buyer → ${buyer.status}`);
-				// (d) The current generation decides 3.00: below the booked amount, a correction.
 				const decideAt = new Date().toISOString();
 				const decided = await adminCall("POST", path, { captureId: pid, capturedAmount: { amount: "3.00", currency: "SAR" }, generation: gen });
 				await sleep(2500);
@@ -5654,7 +5235,6 @@ async function moyasarPhase() {
 				if (expectCorrection) {
 					assert(decided.json?.correction === true, `response correction ${decided.json?.correction}`);
 					assert(capCbsD.length === 1 && capCbsD[0].amountMinor === 300 - capA.bookedMinor && capCbsD[0].correction === true, `correction callback ${JSON.stringify(capCbsD)}`);
-					// Round 14: a correction's callback ID carries its number from the capture's sequence.
 					assert(/^moyasar:captured:<pid>:corrected:\d+$/.test(capCbsD[0].callbackId), `correction callback ID ${capCbsD[0].callbackId}`);
 				}
 				const tcD = totalsCheck(rowD);
@@ -5667,16 +5247,12 @@ async function moyasarPhase() {
 				cp.otherAmount = codeOf(otherAmt);
 				assert(again.status === 200 && again.json?.capture === "unchanged", `the same decision again → ${codeOf(again)} ${JSON.stringify(again.json).slice(0, 200)}`);
 				assert(callbacksFor(inv, "captured").filter((c) => c.at >= decideAt).length === capCbsD.length, "the repeat fired a capture callback");
-				// (e) The pending refund command (its POST never left): released after the grace.
 				const pend = pendingOf(inv);
 				if (pend.length) {
 					await waitOutGrace([inv]);
 					const rel = await adminCall("POST", `/orders/${inv}/resolve-command`, { commandId: pend[0].id, outcome: "not_applied" });
 					cp.release = codeOf(rel);
 				}
-				// (e2) Round 15: amend-capture after the decision. An increase (3.00 → 4.00) is a movement, a decrease
-				// (4.00 → 3.50) a correction with its own number; a retry of an amendment, an amount equal to the booking and the
-				// original resolve-capture generation all answer `unchanged`; a stale decisionId → 409 DECISION_STALE.
 				const amendPath = `/orders/${inv}/amend-capture`;
 				const latestDecision = async () => ((await adminOrder(inv)).captureDecisions ?? []).filter((d) => d.captureId === pid).at(-1);
 				const capCb = (since) => callbacksFor(inv, "captured").filter((c) => c.at >= since).map((c) => ({ amountMinor: c.event?.amountMinor, correction: c.correction ?? c.event?.correction ?? null, callbackId: c.callbackId.replace(pid, "<pid>") }));
@@ -5719,7 +5295,6 @@ async function moyasarPhase() {
 				am.sameAsBooking = { code: codeOf(sameAsBooking), capture: sameAsBooking.json?.capture ?? null };
 				am.oldGeneration = { code: codeOf(oldGeneration), capture: oldGeneration.json?.capture ?? null, order: brief(orderRow(inv)) };
 				assert(sameAsBooking.status === 200 && sameAsBooking.json?.capture === "unchanged", `amount equal to the booking → ${JSON.stringify(am.sameAsBooking)}`);
-				// Round 16: the booking changed since that generation, so DECISION_STALE is also correct; never a move.
 				assert(((oldGeneration.status === 200 && oldGeneration.json?.capture === "unchanged") || (oldGeneration.status === 409 && oldGeneration.json?.code === "DECISION_STALE")) && orderRow(inv).capturedAmountMinor === 350, `the original resolve-capture repeated → ${JSON.stringify(am.oldGeneration)}`);
 				(round16.cp1Observed ??= {}).oldGenerationAfterAmend = am.oldGeneration.code + (am.oldGeneration.capture ? ` ${am.oldGeneration.capture}` : "");
 				const allCaps = callbacksFor(inv, "captured");
@@ -5732,8 +5307,6 @@ async function moyasarPhase() {
 				assert(tcAm.problems.length === 0, `totals after the amendments ${JSON.stringify(tcAm.problems)}`);
 				const amended = 350;
 				round15.cp1Amend = am;
-				// (f) Round 14 (N13-1): a consistent read of the claim the operator reviewed (Moyasar paid 5.00) keeps the
-				// decision final: no new dispute, no capture callback, the order stays at the amended 350.
 				await sleep(1500);
 				const lateAt = new Date().toISOString();
 				const late = await adminCall("POST", `/orders/${inv}/reconcile`);
@@ -5751,11 +5324,10 @@ async function moyasarPhase() {
 					commands: brieflyCommands(viewF.commands ?? []),
 				};
 				assert(late.status === 200 && rowF.capturedAmountMinor === amended && !viewF.discrepancy?.captures?.[pid] && cp.after.callbacks.length === 0, `a read at the reviewed claim reopened or moved the decided capture: ${JSON.stringify(cp.after)}`);
-				// (g) Round 14: a read ABOVE the reviewed claim. Run 1 showed the only way above 5.00 on a 5.00 order is
-				// refused before any capture evidence ("reports 600 minor captured on a 500 minor order", a plain block), so
-				// this records that, lifts the block, and reopens the capture the other documented way: a typed conflict whose
-				// proven amount (2.00) is below the reviewed proven (3.00). Deciding the truth (5.00) then moves the capture
-				// +200 with a `:moved:<n>` callback ID, and the order agrees with Moyasar again.
+				// A read above the reviewed claim. On a 5.00 order any read above 5.00 is refused before any capture evidence (a plain
+				// block), so this records that, lifts the block, and reopens the capture the other way: a typed conflict whose proven
+				// amount (2.00) is below the reviewed proven (3.00). Deciding the truth (5.00) then moves the capture +200 with a
+				// `:moved:<n>` callback ID, and the order agrees with Moyasar again.
 				await sleep(1500);
 				const aboveAt = new Date().toISOString();
 				await rewriteMoyasar(qk, { amount: 600 }, 4);
@@ -5821,14 +5393,12 @@ async function moyasarPhase() {
 				assert(truth.status === 200 && rowH.capturedAmountMinor === 500 && truth.json?.correction !== true, `deciding 5.00 on the reopened capture → ${JSON.stringify(cp.truth)}`);
 				const ups = moveCbs.filter((c) => c.amountMinor > 0);
 				assert(ups.length >= 1 && ups.every((c) => /^moyasar:captured:<pid>:moved:\d+$/.test(c.callbackId)) && moveCbs.reduce((sum, c) => sum + c.amountMinor, 0) === 500 - amended, `capture move callbacks after the correction ${JSON.stringify(moveCbs)}`);
-				// The reopening refund's POST never left: release its command after the grace.
 				const pendG = pendingOf(inv);
 				if (pendG.length) {
 					await waitOutGrace([inv]);
 					cp.reopenRelease = codeOf(await adminCall("POST", `/orders/${inv}/resolve-command`, { commandId: pendG[0].id, outcome: "not_applied" }));
 				}
 				if ((await adminOrder(inv)).discrepancy) await liftStuck(inv, "CP1-reopen", { expectOutcome: null });
-				// (h) A clean read below the new reviewed claim keeps 5.00; the three-way ledger agrees again.
 				await sleep(1500);
 				const finalRec = await adminCall("POST", `/orders/${inv}/reconcile`);
 				await sleep(2000);
@@ -5840,8 +5410,6 @@ async function moyasarPhase() {
 			},
 		);
 
-	// ── round 14: the capture floor (CP2), a thrown refund reply that completed its command (TR1), and the
-	// partial-decision token round trip (PX1) ──
 	const maskPid = (v, pid) => (typeof v === "string" ? v.replaceAll(pid, "<pid>").replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "<uuid>") : v);
 	const ql = await step(
 		"Q0l",
@@ -5876,7 +5444,6 @@ async function moyasarPhase() {
 				c2.below = { code: codeOf(below), message: maskPid(String(below.json?.message ?? ""), pid).slice(0, 220), scope: below.json?.scope ?? null };
 				assert(below.status === 400 && below.json?.code === "INVALID_AMOUNT" && /at least the 400/.test(String(below.json?.message)), `3.00 below the floor → ${JSON.stringify(c2.below)}`);
 				assert(orderRow(inv).capturedAmountMinor === 500, "the refused decision moved the booking");
-				// (b) A typed block that keeps refund money above the claim (the payment rewritten to refunded 6.00).
 				await sleep(1500);
 				const typedAt = new Date().toISOString();
 				await rewriteMoyasar(ql, { refunded: 600 }, 6);
@@ -5894,14 +5461,11 @@ async function moyasarPhase() {
 					const none = await adminCall("POST", path, { captureId: pid, capturedAmount: { amount: "5.00", currency: "SAR" }, generation: capB.generation });
 					c2.belowRefunds = { code: codeOf(none), scope: none.json?.scope ? { ...none.json.scope, captureId: "<pid>" } : null, message: maskPid(String(none.json?.message ?? ""), pid).slice(0, 220) };
 					assert(none.status === 409 && none.json?.code === "CAPTURE_BELOW_REFUNDS" && Number.isSafeInteger(none.json?.scope?.refundFloorMinor) && Number.isSafeInteger(none.json?.scope?.claimedMinor) && Number.isSafeInteger(none.json?.scope?.shortfallMinor) && none.json.scope.decidable === null, `no amount fits → ${JSON.stringify(c2.belowRefunds)}`);
-					// Round 15: CAPTURE_BELOW_REFUNDS only with releasable reservations; the scope names them.
 					assert(Number.isSafeInteger(none.json.scope.releasableMinor) && Number.isSafeInteger(none.json.scope.ceilingMinor) && none.json.scope.shortfallMinor === none.json.scope.refundFloorMinor - Math.min(none.json.scope.claimedMinor, none.json.scope.ceilingMinor), `shortfall/releasable ${JSON.stringify(none.json.scope)}`);
 				} else {
-					// Round 15 (N14-2 documented): refund evidence a block keeps only for review does not raise the floor.
 					assert(capB && capB.refundFloorMinor === 400 && Number.isSafeInteger(capB.ceilingMinor), `the typed block's refund evidence changed the floor: capture ${JSON.stringify(capB)}, refundEvidence ${JSON.stringify(c2.typed.refundEvidence)}`);
 					round15.cp2Floor = { capture: capB, refundEvidence: c2.typed.refundEvidence };
 				}
-				// (c) Release the refund command (its POST never left), lift the block, decide the truth.
 				const pend = pendingOf(inv);
 				if (pend.length) {
 					await waitOutGrace([inv]);
@@ -5928,7 +5492,6 @@ async function moyasarPhase() {
 			},
 		);
 
-	// ── round 15: a capture claim above the order total (CP3): rejectable, reject at the floor, amend ──
 	const qp = await step(
 		"Q0p",
 		"Setup (round 15): a paid 5.00 Moyasar order for the above-total capture probe (CP3)",
@@ -5971,7 +5534,6 @@ async function moyasarPhase() {
 					const dRej = (vRej.captureDecisions ?? []).filter((d) => d.captureId === pid).at(-1);
 					c3.reject = { code: codeOf(rej), capture: rej.json?.capture ?? null, order: brief(orderRow(inv)), decision: dRej ? { capturedMinor: dRej.capturedMinor, rejectedEvidence: dRej.rejectedEvidence ?? null, refundFloorMinor: dRej.refundFloorMinor ?? null, ceilingMinor: dRej.ceilingMinor ?? null, reason: dRej.reason ? "set" : null } : null, callbacks: callbacksFor(inv, "captured").filter((c) => c.at >= rejAt).map((c) => ({ amountMinor: c.event?.amountMinor, callbackId: maskPid(c.callbackId, pid) })) };
 					assert(rej.status === 200 && orderRow(inv).capturedAmountMinor === cap.refundFloorMinor && dRej?.rejectedEvidence === true, `rejection at the floor → ${JSON.stringify(c3.reject)}`);
-					// Round 16: the rejection audit carries exactly the rejected values.
 					round16.cp3Rejected = { rejectedMinor: dRej?.rejectedMinor ?? null, observedMinor: cap.observedMinor ?? null };
 					assert(Array.isArray(dRej?.rejectedMinor) && JSON.stringify(dRej.rejectedMinor) === JSON.stringify(cap.observedMinor), `rejectedMinor ${JSON.stringify(round16.cp3Rejected)}`);
 					await sleep(1000);
@@ -6034,7 +5596,6 @@ async function moyasarPhase() {
 				assert(mo.refunded === 100 && hits.some((h) => h.startsWith("drop-response:POST")), `Moyasar ${mo.refunded}, faults ${JSON.stringify(hits)}`);
 				assert(res.status === 200, `lost reply with a clean recovery read → ${codeOf(res)} ${JSON.stringify(t0.reply.body).slice(0, 300)}; journal ${JSON.stringify(t0.reply.journal)}`);
 				assert(t0.reply.journal.length === 1 && t0.reply.journal[0] === "completed" && t0.reply.callbacks === 1 && orderRow(inv).refundedAmountMinor === 100, JSON.stringify(t0.reply));
-				// The same request again replays the saved result.
 				const again = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `tr0-${runId.slice(-10)}`, reason: "e2e lost reply" });
 				t0.again = { code: codeOf(again), same: JSON.stringify(again.json?.refundId ?? again.json?.refund?.id ?? null) === JSON.stringify(res.json?.refundId ?? res.json?.refund?.id ?? null) };
 				await control("DELETE", "/drop");
@@ -6092,9 +5653,8 @@ async function moyasarPhase() {
 				};
 				assert(mo.refunded === 100, `Moyasar refunded ${mo.refunded}`);
 				assert(hits.some((h) => h.startsWith("drop-response:POST")) && hits.some((h) => h.startsWith("rewrite-response:GET") && !h.endsWith(":0")), `faults ${JSON.stringify(hits)}`);
-				// Round 15 (N14-1 fix, settleThrownReply): the reply path runs the sweep's own lookup at once; Moyasar's records
-				// prove the request, so the call answers 200 with the saved result, no re-send, one callback, and the refund is
-				// counted once (the capture floor is the 100 booked, no command reserves it).
+				// The reply path runs the sweep's own lookup at once. Moyasar's records prove the request, so the call answers 200 with
+				// the saved result, no re-send, one callback, and the refund is counted once.
 				tr.requestsDuring = providerRequests((l) => l.at >= startedAt && l.at <= new Date(Date.parse(startedAt) + 60_000).toISOString()).map((l) => `${l.method} ${maskPid(l.path, pid).replace(inv, "<inv>")}`).slice(0, 12);
 				tr.commandsView = brieflyCommands(view.commands ?? []);
 				tr.ledgerSucceeded = succeededRefunds(row).reduce((a, e) => a + (e.succeeded?.amountMinor ?? 0), 0);
@@ -6111,11 +5671,10 @@ async function moyasarPhase() {
 				const sameAgain = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `tr1-${runId.slice(-10)}`, reason: "e2e thrown reply" });
 				tr.again = { code: codeOf(sameAgain), refundId: maskPid(sameAgain.json?.refundId ?? null, pid), message: maskPid(String(sameAgain.json?.message ?? ""), pid).slice(0, 140) };
 				round15.tr1.again = tr.again;
-				// Stale capture evidence dropped in this write keeps a provider read due (round 28 general rule).
+				// Stale capture evidence dropped in this write keeps a provider read due.
 				const dropLines = logs().filter((l) => l.at >= startedAt && /evidence is dropped/.test(String(l.message)) && String(l.message).includes(pid));
 				const dueLines = logs().filter((l) => l.at >= startedAt && /keeps a provider read due/.test(String(l.message)));
 				(round15.staleDrop ??= []).push({ scenario: "TR1", dropped: dropLines.length, dueWarns: dueLines.length, nextReconcileAt: row.nextReconcileAt ? "set" : null });
-				// The capture dispute (if any) is decided at the truth so the ledger agrees.
 				const cap = view.discrepancy?.captures?.[pid];
 				if (cap) {
 					const d = await adminCall("POST", `/orders/${inv}/resolve-capture`, { captureId: pid, capturedAmount: { amount: "5.00", currency: "SAR" }, generation: cap.generation });
@@ -6158,8 +5717,8 @@ async function moyasarPhase() {
 				}
 				const a = await openOf();
 				px.partial = { code: codeOf(res), body: res.json ? Object.fromEntries(Object.entries(res.json).filter(([k]) => k !== "order").map(([k, v]) => [k, maskPid(v, pid)])) : null, hits: (await faultHits()).filter((h) => h.at >= startedAt).length, order: brief(orderRow(inv)), open: a.open };
-				// Run 1: Moyasar's adapter refuses a reply that does not confirm the requested amount (409
-				// REFUND_OUTCOME_UNKNOWN), and its follow-up read books the real 2.00, so no partial success exists to decide.
+				// Moyasar's adapter refuses a reply that does not confirm the requested amount (409 REFUND_OUTCOME_UNKNOWN), and its
+				// follow-up read books the real 2.00, so no partial success exists to decide.
 				if (res.status === 409 && res.json?.code === "REFUND_OUTCOME_UNKNOWN") {
 					px.commandId = res.json.commandId;
 					px.moyasar = (await moyasarProvider.client.getPayment(pid)).refunded;
@@ -6174,7 +5733,6 @@ async function moyasarPhase() {
 				const b = await openOf();
 				px.decide = { code: codeOf(d1), basis: d1.json?.basis ?? null, refund: d1.json?.refund ?? null, released: d1.json?.releasedAmountMinor ?? null, order: brief(orderRow(inv)), open: b.open };
 				assert(d1.status === 200 && d1.json?.basis === "partial", `partial decision → ${JSON.stringify(px.decide)}`);
-				// (b) Block evidence raises the claim: the opaque token.
 				await sleep(1500);
 				await raiseBlock(qn, { refunded: 1200 }, "PX1-a");
 				const c = await openOf();
@@ -6188,7 +5746,6 @@ async function moyasarPhase() {
 				assert(retry.status === 200 && retry.json?.refund === "unchanged", `retry without generation → ${px.round1.retryNoGeneration}`);
 				assert(ext1.status === 200, `extension with the token → ${px.round1.extend} ${JSON.stringify(ext1.json).slice(0, 240)}`);
 				assert(ext1again.status === 200 && ext1again.json?.refund === "unchanged", `the same token again → ${px.round1.extendAgain}`);
-				// (c) The claim grows again: the old token is stale.
 				await sleep(1500);
 				await raiseBlock(qn, { refunded: 1300 }, "PX1-b");
 				const d = await openOf();
@@ -6200,7 +5757,6 @@ async function moyasarPhase() {
 				const ext2 = await adminCall("POST", path, { refundId, settledAmount, generation: t2 });
 				px.round2.extend = `${codeOf(ext2)} ${ext2.json?.refund ?? ""}`.trim();
 				assert(ext2.status === 200, `the new token → ${px.round2.extend} ${JSON.stringify(ext2.json).slice(0, 200)}`);
-				// (d) Lift, release the held webhooks, read clean: Moyasar's real 2.00 is booked.
 				px.lift = await liftStuck(inv, "PX1", { expectOutcome: null });
 				await control("DELETE", "/drop");
 				const held = (await deliveries()).filter((x) => x.dropped && (x.summary.objectId === pid || x.summary.invoiceId === inv));
@@ -6232,7 +5788,6 @@ async function moyasarPhase() {
 					const view = await adminOrder(o.providerOrderId);
 					t2.after.push({ order: `${o.providerOrderId.slice(0, 8)}…`, journal: journal(o.providerOrderId).map((e) => e.state), commands: brieflyCommands(view.commands ?? []), money: brief(orderRow(o.providerOrderId)), refundedCallbacks: callbacksFor(o.providerOrderId, "refunded").length, posts: refundPosts(o.paymentId), moyasar: (await moyasarProvider.client.getPayment(o.paymentId)).refunded });
 				}
-				// Release the held webhooks: nothing new may follow.
 				await control("DELETE", "/drop");
 				for (const o of [qm, qn]) {
 					const held = (await deliveries()).filter((d) => d.dropped && (d.summary.objectId === o.paymentId || d.summary.invoiceId === o.providerOrderId));
@@ -6254,7 +5809,6 @@ async function moyasarPhase() {
 			},
 		);
 
-	// ── round 12: Moyasar local invoice ID checks (0 HTTP calls) ──
 	await step(
 		"MI1",
 		"Round 12: the Moyasar adapter refuses a non-Moyasar invoice ID locally with INVALID_RESOURCE_ID (fetchOrder, refund, voidPayment, cancelCheckout, fetchRefund) and sends nothing",
@@ -6289,7 +5843,6 @@ async function moyasarPhase() {
 		},
 	);
 
-	// ── round 10: Moyasar small items (review round 12: credential fields scrubbed, amounts not quoted) ──
 	await step(
 		"MS1",
 		"Round 10: an invoice refused before dispatch (amount 1 minor unit) with metadata.password set: the client throws without sending anything, and no part of the error (message, body, cause, raw) carries the password",
@@ -6381,7 +5934,6 @@ async function moyasarPhase() {
 				after.pendingRefund === before.pendingRefund && after.refunded === before.refunded,
 				`order ${JSON.stringify(before)} → ${JSON.stringify(after)}`,
 			);
-			// Round 11: the parse failures behind a well-formed decimal answer fixed wording by code.
 			const variants = [];
 			for (const [amount, code] of [
 				// SAR has 2 decimals; the format allows 3 (KWD/BHD), so a 3-decimal SAR amount reaches parseAmount.
@@ -6416,10 +5968,8 @@ async function moyasarPhase() {
 		},
 	);
 
-	// ── round 19: NF1 (typo-ID release), IF1 (in-flight 409), HR1 (held-read cap) on one dedicated, never-refunded order ──
-	// Every command here is a refund whose POST never reaches Moyasar (drop-request), so nothing ever moves at Moyasar and
-	// `not_applied` is the honest exit. Round 18's HR1 used a refund that really landed, so the resolution's own pass found
-	// it by identity and the hold cleared at once (H18-6); round 19 replaces it.
+	// NF1, IF1 and HR1 on one dedicated, never-refunded order. Every command here is a refund whose POST never reaches
+	// Moyasar (drop-request), so nothing moves at Moyasar and `not_applied` is the honest exit.
 	const qnf = await step(
 		"Q0nf",
 		"Setup (round 19): a paid 5.00 Moyasar order that is never refunded, for NF1, NF1b, IF1 and HR1 (the last money steps of the phase)",
@@ -6441,7 +5991,6 @@ async function moyasarPhase() {
 					dispatchFields: ["token", "leaseUntil", "reservedAt"].filter((k) => e[k] !== undefined),
 				}
 			: null;
-	/** A refund whose POST never reaches Moyasar (drop-request): 409 REFUND_OUTCOME_UNKNOWN, the command pending. */
 	const nfLost = async (amount, tag) => {
 		const pid = qnf.paymentId;
 		const inv = qnf.providerOrderId;
@@ -6460,7 +6009,6 @@ async function moyasarPhase() {
 		const cmd = nfRaw().find((e) => !before.has(e.id) && e.state === "pending");
 		return { res, cmd, endedAt, first: { code: codeOf(res), droppedPosts, realPosts, pending: Boolean(cmd) } };
 	};
-	/** Money on the dedicated order: Moyasar vs the order vs callbacks, totals and the three-way ledger check. */
 	const nfMoney = async (label) => {
 		const inv = qnf.providerOrderId;
 		const mo = await moyasarProvider.client.getPayment(qnf.paymentId);
@@ -6473,7 +6021,6 @@ async function moyasarPhase() {
 	};
 	const moneyStill = (m) => m.moyasarRefunded === 0 && m.order.refunded === 0 && m.order.pendingRefund === 0 && m.refundedCallbacks === 0 && m.openCommands.length === 0;
 	const nfInvoiceGets = (since, until = "￿") => providerRequests((l) => l.at >= since && l.at <= until && l.method === "GET" && l.path === `/v1/invoices/${qnf.providerOrderId}`);
-	/** The decision's answer without its order, IDs masked. */
 	const safeAnswer = (r) => {
 		const { order: _o, ...rest } = r.json ?? {};
 		return nfMask(JSON.stringify(rest)).slice(0, 400);
@@ -6611,7 +6158,7 @@ async function moyasarPhase() {
 				const passes = [];
 				try {
 					for (const n of [1, 2]) {
-						// Moyasar's account limit (H16-1): keep each burst of up to 50 invoice GETs a minute apart.
+						// Moyasar's account limit: keep each burst of up to 50 invoice GETs a minute apart.
 						await sleep(65_000);
 						const since = new Date().toISOString();
 						const rec = await adminCall("POST", `/orders/${inv}/reconcile`);
@@ -6663,8 +6210,8 @@ async function moyasarPhase() {
 		);
 
 	/**
-	 * Round 7: a delivery answered 503 PROVIDER_RATE_LIMITED (Moyasar throttled the engine's read) is
-	 * correct when Moyasar later redelivered the same event and it got 200 (run 2 saw one).
+	 * A delivery answered 503 PROVIDER_RATE_LIMITED (Moyasar throttled the engine's read) is correct when Moyasar later
+	 * redelivered the same event and it got 200.
 	 */
 	const throttledThenRedelivered = (n) => {
 		const all = logs();
@@ -6748,7 +6295,7 @@ async function moyasarPhase() {
 					bad.length === 0,
 					`non-200 after the rotation: ${JSON.stringify(bad.map((d) => ({ n: d.n, type: d.summary.type, status: d.status, ack: d.ack })))}`,
 				);
-				// Run 1's pattern matched "401" inside UUIDs; only whole-word codes and secret failures count.
+				// Only whole-word codes and secret failures count: "401" can appear inside a UUID.
 				const unverified = logs().filter(
 					(l) =>
 						l.at >= rotatedAt &&
@@ -6771,7 +6318,6 @@ async function moyasarPhase() {
 		);
 }
 
-// ───────────────────────────── Tap phase ─────────────────────────────
 
 function ab(...cmd) {
 	const res = spawnSync("agent-browser", ["--session", SESSION, ...cmd], {
@@ -7327,7 +6873,6 @@ async function tapPhase() {
 		},
 	);
 
-	// ── round 6: Tap partial refunds, then a full reconcile ──
 	await step(
 		"TL",
 		"Tap partial refunds then a full admin reconcile: totals, ledger entries (one per re_ ID), callbacks and refundable amount agree with Tap; the reconcile changes nothing and fires no callback",
@@ -7365,12 +6910,10 @@ async function tapPhase() {
 					res.json.remote?.capturedAmountMinor === after.capturedAmountMinor,
 				`remote ${JSON.stringify({ captured: res.json.remote?.capturedAmountMinor, refunded: res.json.remote?.refundedAmountMinor })} vs order ${JSON.stringify(brief(after))}`,
 			);
-			// Round 15: a plain refresh of ordinary partial refunds (each with its own key) makes no refund-detail GET.
 			const tlRefundGets = providerRequests((l) => l.at >= tlAt && l.method === "GET" && /^\/v2\/refunds\/re_/.test(String(l.path))).length;
 			(round15.tapReadCost ??= {}).tl = { refunds: refundEntries(after).length, refundGets: tlRefundGets };
 			assert(tlRefundGets === 0, `plain refresh of ${refundEntries(after).length} ordinary partial refunds made ${tlRefundGets} refund-detail GETs`);
 			const lg = await ledgerAgree(co.providerOrderId, "TL");
-			// Round 7: every refund callback carries totals; refunded totals rise with each refund.
 			const refundCbs = callbacksFor(co.providerOrderId, "refunded");
 			assert(
 				refundCbs.every(
@@ -7385,7 +6928,6 @@ async function tapPhase() {
 		},
 	);
 
-	// ── round 2: redelivery ──
 	await step(
 		"T5",
 		"Re-POSTing captured Tap charge and refund deliveries (same raw body + hashstring) is acked as duplicate; refund inbox rows name the real charge; no callback fires",
@@ -7445,7 +6987,6 @@ async function tapPhase() {
 		},
 	);
 
-	// ── round 5: a Tap refund left pending (lost answer AND failed recovery read), re-sent by the sweeper with the same key ──
 	const tp = {
 		body: {
 			totalAmount: { amount: "0.25", currency: "SAR" },
@@ -7530,9 +7071,9 @@ async function tapPhase() {
 		},
 	);
 	if (tp.commandId) {
-		// Round 10 (round 12 B1/B3): recovery verifies the order's balance with a full read before any
-		// re-send. With the charge reads failing, Tap's lookup is inconclusive and so is the verification,
-		// so nothing is re-sent (TP2). A clean sweep then settles it from Tap's records (TP2b).
+		// Recovery verifies the order's balance with a full read before any re-send. With the charge reads failing, Tap's
+		// lookup is inconclusive and so is the verification, so nothing is re-sent (TP2). A clean sweep then settles it from
+		// Tap's records (TP2b).
 		await step(
 			"TP2",
 			"Round 10: after the grace, the sweeper with its charge reads failing does NOT re-send the refund: the lookup and the balance verification both fail, the command stays pending and reserved, a warn says it is not sent again (round 9 re-sent here)",
@@ -7683,7 +7224,6 @@ async function tapPhase() {
 		);
 	}
 
-	// ── round 8: incomplete Tap reads (TI1, TI2) and a Tap discrepancy block (DT1, DT2) on the refunded charge ──
 	const tapReconcile = () =>
 		tapRetry(async () => {
 			const r = await adminCall("POST", `/orders/${co.providerOrderId}/reconcile`);
@@ -7704,7 +7244,6 @@ async function tapPhase() {
 			times: 40,
 		});
 	const tapBlock = () => blockView(co.providerOrderId);
-	/** Round 9: Tap reads since `since` (real and rewritten): the charge, the refund list, and the target refund's own GET. */
 	const tapReads = (since, targetId) => {
 		const real = providerRequests((l) => l.at >= since);
 		return {
@@ -7722,7 +7261,7 @@ async function tapPhase() {
 			).length,
 		};
 	};
-	/** Round 9: raises a Tap block by rewriting `target`'s amount to 3.00 in the charge, the list and its own GET. */
+	/** Raises a Tap block by rewriting `target`'s amount to 3.00 in the charge, the list and its own GET. */
 	const tapRaise = async (target, label) => {
 		const startedAt = new Date().toISOString();
 		const set = { amount: 3 };
@@ -7833,8 +7372,8 @@ async function tapPhase() {
 				const rowNow = orderRow(co.providerOrderId);
 				const ledgerNow = JSON.parse(rowNow.appliedOperations);
 				const mk = ledgerNow.incompleteRead;
-				// Round 11: `spendingBound` is gone; money a read reports without a nameable operation raises
-				// `discrepancy.unexplained`. Tap lists what it totals, so null is expected here.
+				// Money a read reports without a nameable operation raises `discrepancy.unexplained`. Tap lists what it totals, so
+				// null is expected here.
 				const sb = ledgerNow.discrepancy?.unexplained ?? null;
 				round9.ti1 = {
 					marker: mk
@@ -8003,8 +7542,8 @@ async function tapPhase() {
 						...reads,
 					};
 					assert(rec.status === 200, `clean reconcile → ${codeOf(rec)} ${JSON.stringify(rec.json).slice(0, 200)}`);
-					// Round 10 (F10-1): the typed Tap error now keeps the rewritten list amount (300) as evidence;
-					// with the others at 150 the capacity is 150, above the honest 100, so the block stands.
+					// The typed Tap error keeps the rewritten list amount (300) as evidence. With the others at 150 the capacity is 150,
+					// above the honest 100, so the block stands.
 					let lifted = null;
 					if (block !== null) {
 						note(
@@ -8029,13 +7568,10 @@ async function tapPhase() {
 					return `block before: refundIds ${JSON.stringify(before?.refundIds)}; clean reconcile → 200, remote.incomplete ${JSON.stringify(rec.json.remote?.incomplete ?? null)}; reads during it ${JSON.stringify(reads)} (the required refund read on its own); ${lifted ? `block stood (F10-1), operator exit → ${lifted.status} resolution ${JSON.stringify(lifted.resolution)}` : "discrepancy null"}; ${lg}`;
 				},
 			);
-		// ── round 9: the required refund's own read still disagrees (DT3), then incomplete-read scheduling (TI3) ──
-		// Round 12: a complete read no longer clears the marker on its own. The first complete pass planned
-		// against it confirms it; only a complete pass that starts its read at least 5 minutes after that
-		// confirmation clears it (DISCOVERY_CONFIRM_MS, round 11 I1 and round 12 B2). Money a read reports
-		// beyond what it lists raises `discrepancy.unexplained` (round 11; was `spendingBound`), not on the marker. So (b) and (d) now confirm, and
-		// (e) waits out the 5 minutes once before the clearing reconcile (the harness's database handle is
-		// read-only, so it cannot age `confirmedAt` the way the engine tests do).
+		// A complete read does not clear the discovery marker on its own. The first complete pass planned against it confirms
+		// it; only a complete pass that starts its read at least 5 minutes after that confirmation clears it
+		// (DISCOVERY_CONFIRM_MS). So (b) and (d) confirm, and (e) waits out the 5 minutes once before the clearing reconcile:
+		// the harness's database handle is read-only, so it cannot age `confirmedAt` the way the engine tests do.
 		await step(
 			"TI3",
 			"Round 9/12: incomplete-read scheduling on the refunded Tap charge. (a) a faulted refund list → remote.incomplete, the stored `incompleteRead` marker, the order due now, no `discrepancy.unexplained` (Tap lists what it totals); (b) a clean sweep confirms the marker (same generation, `confirmedAt`) and keeps the order scheduled; (c) faulted again: the confirmation is withdrawn (new generation), and a faulted sweep revisits it and backs off (reconcileAttempts 1, due ≈ 5 min later); (d) a clean reconcile confirms the new generation; (e) a clean reconcile started 5+ min after that confirmation clears the marker and the schedule",
@@ -8128,7 +7664,7 @@ async function tapPhase() {
 					chargeReadsSinceC: chargeReadsInSweep,
 					...sched(),
 				};
-				// H10-1 (round 10): measure the back-off now, not after (e)'s 5-minute wait.
+				// Measure the back-off here, not after (e)'s 5-minute wait.
 				trace.c2.dueInMs =
 					trace.c2.nextReconcileAt == null ? null : Number(new Date(trace.c2.nextReconcileAt)) - Date.now();
 				// (d) a clean reconcile confirms the new generation
@@ -8212,10 +7748,9 @@ async function tapPhase() {
 				return r;
 			}, "resolve-discrepancy");
 		const ledgerJson = () => JSON.parse(orderRow(co.providerOrderId).appliedOperations ?? "{}");
-		// Round 10 (F9-1 with the operator exit): DT3 reproduces round 9's permanent block, now expected to
-		// stand after a clean reconcile (coverage cap: the honest read 100 is below the capacity, 300 minus
-		// the other refunds' 150), and lifts it with resolve-discrepancy. A Tap refund command whose request
-		// never reached Tap is left pending first, so the step can show the lift releases no reservation.
+		// The block is expected to stand after a clean reconcile (coverage cap: the honest read 100 is below the capacity, 300
+		// minus the other refunds' 150), and resolve-discrepancy lifts it. A Tap refund command whose request never reached
+		// Tap is left pending first, so the step can show the lift releases no reservation.
 		let dt3Done = false;
 		if (dt)
 			await step(
@@ -8223,7 +7758,6 @@ async function tapPhase() {
 				"Round 10 (F9-1 + operator exit): a pending refund command (request lost before Tap); a new block (the refund rewritten to 3.00 everywhere), then only its own GET still says 3.00: the block stands; a clean reconcile leaves it (coverage cap); resolve-discrepancy with a stale generation → 409 DISCREPANCY_CHANGED; with the current one → 200, audit entry, no reservation released, no unexplained hold; again → 404 DISCREPANCY_NOT_FOUND; the command is then released and the ledger agrees",
 				async () => {
 					await sleep(8000);
-					// (0) a pending refund command whose request never reaches Tap
 					await fault({
 						method: "POST",
 						urlIncludes: "/v2/refunds",
@@ -8287,7 +7821,6 @@ async function tapPhase() {
 						afterHalf !== null,
 						`the block cleared although the refund's own read still said 3.00: reconcile → ${codeOf(half)} ${JSON.stringify(half.json).slice(0, 200)}`,
 					);
-					// (2) a clean reconcile: the block is expected to stand (coverage cap)
 					await sleep(8000);
 					const cleanAt = new Date().toISOString();
 					const clean = await tapReconcile();
@@ -8304,7 +7837,6 @@ async function tapPhase() {
 						clean.status === 200 && standing !== null,
 						`clean reconcile → ${codeOf(clean)}; block ${JSON.stringify(standing)} (expected to stand: honest ${honest} < min(retained ${retained}, capacity ${capacity}))`,
 					);
-					// (3) the operator exit
 					const viewBefore = await adminOrder(co.providerOrderId);
 					const before = {
 						commands: brieflyCommands(viewBefore.commands),
@@ -8407,7 +7939,6 @@ async function tapPhase() {
 						r3.status === 404 && r3.json?.code === "DISCREPANCY_NOT_FOUND",
 						`resolve again → ${codeOf(r3)} ${JSON.stringify(r3.json)}`,
 					);
-					// (4) release the pending command (its request never reached Tap), then the three-way check
 					const waited = await waitOutGrace(co.providerOrderId);
 					const rel = await adminCall("POST", `/orders/${co.providerOrderId}/resolve-command`, {
 						commandId: pendCommand,
@@ -8421,9 +7952,8 @@ async function tapPhase() {
 					return `pending refund 0.10 (request dropped) → 409 REFUND_OUTCOME_UNKNOWN; raise → ${codeOf(rec)}; half-clean reconcile (refund GET rewritten ${hits.filter((h) => h.rewritten > 0).length}×) → ${codeOf(half)}, block ${afterHalf.generation === block.generation ? "same" : "new"} generation; clean reconcile → 200 (reads ${JSON.stringify(cleanReads)}), block STILL standing as expected: honest ${honest} < min(retained ${retained}, capacity ${capacity} = ${rowMid.capturedAmountMinor} − others ${others}); resolve-discrepancy stale → ${codeOf(r1)}; current → ${codeOf(r2)} resolution ${JSON.stringify(r2.json.resolution)} (reads ${JSON.stringify(resolveReads)}); audit entry #${after.resolutions} {generation ${audit.generation.slice(0, 8)}…, blockReason "${String(audit.blockReason).replace(/ord[-_][\w-]+/g, "<ref>").slice(0, 60)}…", reason "${audit.reason}", refunds ${JSON.stringify(audit.refunds)}}; commands before ${JSON.stringify(before.commands)} → after ${JSON.stringify(after.commands)} (the 0.10 command and its reservation kept); refunded ${after.refunded}; unexplained ${JSON.stringify(before.unexplained)} → ${JSON.stringify(after.unexplained)}, outcome ${r2.json?.outcome}, audit actor ${audit.actor ? "set" : "MISSING"}, id ${audit.id ? "set" : "MISSING"}; again → ${codeOf(r3)}; after ${waited}s, resolve-command not_applied → 200; ${lg}`;
 				},
 			);
-		// Round 10: the coverage cap clearing on its own. With the charge fully refunded, the target refund's
-		// capacity (capture minus the others) equals its honest amount, so a clean read covers the retained
-		// 3.00 and the block clears without the exit.
+		// The coverage cap clearing on its own. With the charge fully refunded, the target refund's capacity (capture minus the
+		// others) equals its honest amount, so a clean read covers the retained 3.00 and the block clears without the exit.
 		if (dt && dt3Done)
 			await step(
 				"DT4",
@@ -8444,8 +7974,9 @@ async function tapPhase() {
 							"rest refund settled",
 							() => orderRow(co.providerOrderId).refundedAmountMinor === row0.capturedAmountMinor,
 							{ timeoutMs: 90_000, intervalMs: 3000 },
-						);						// Run 6 (H11-3): the rest refund's Tap webhook took 15 s to process, and its re-planned read
-						// cleared the DT4 block (through the cap) before the half-clean step. Wait for it to finish.
+						);
+						// The rest refund's Tap webhook can take 15 s to process, and its re-planned read can clear the DT4 block (through the
+						// cap) before the half-clean step. Wait for it to finish.
 						const restId = restRefund.json?.refundId;
 						await waitFor(
 							"rest refund webhook processed",
@@ -8516,7 +8047,6 @@ async function tapPhase() {
 			);
 	}
 
-	// ── round 2: failed 3DS → declined, then a new attempt ──
 	const dec = await step(
 		"T6a",
 		"Tap failed 3DS: pay the hosted page choosing (N) Not Authenticated in the ACS emulator",
@@ -8550,7 +8080,7 @@ async function tapPhase() {
 					row.status === "declined" && row.capturedAmountMinor === 0,
 					JSON.stringify(brief(row)),
 				);
-				// Round 8: a declined charge (and a charge-level VOID) reports no providerPaymentId.
+				// A declined charge (and a charge-level VOID) reports no providerPaymentId.
 				assert(
 					row.providerPaymentId == null,
 					`providerPaymentId ${row.providerPaymentId} on a declined charge`,
@@ -8661,7 +8191,6 @@ async function tapPhase() {
 		);
 	}
 
-	// ── round 2: sweeper settles a Tap charge whose webhook and return were both lost ──
 	const tsw = await step(
 		"T7a",
 		"Tap sweeper setup: the server drops the charge's webhooks and return; pay in the browser",
@@ -8741,7 +8270,6 @@ async function tapPhase() {
 				return `${out.length ? out.join("; ") : "Tap sent no charge webhook to drop"}; payer return → /payment/success; captured callbacks still 1`;
 			},
 		);
-		// ── round 11: Tap refunds made outside the engine on the sweeper's charge (TS1, TD1, MP1) ──
 		const tswId = tsw.providerOrderId;
 		const tapReadsOf = (chargeId, since) => {
 			const real = providerRequests((l) => l.at >= since);
@@ -8774,9 +8302,8 @@ async function tapPhase() {
 			}
 			return out;
 		};
-		// Round 12 (run 2): Tap's POST /v2/refunds/list answers 400 code 1251 "Refunds not found" for a fresh
-		// charge's refunds for about 3 minutes (the list index lags the charge). Steps that need the list to
-		// show a refund wait for it first.
+		// Tap's POST /v2/refunds/list answers 400 code 1251 "Refunds not found" for a fresh charge's refunds for about
+		// 3 minutes (the list index lags the charge). Steps that need the list to show a refund wait for it first.
 		const waitListed = async (chargeId, refundIds, label) => {
 			const t0 = Date.now();
 			let last = "";
@@ -8837,8 +8364,8 @@ async function tapPhase() {
 				);
 				ts.engineId = hit.providerObject.id;
 				const firstReads = tapReadsOf(tswId, startedAt);
-				// Round 16: did the command complete in the same request (recovery's lookup), or does a later plain
-				// refresh's inline lookup (confirmObservedCommands) complete it?
+				// Did the command complete in the same request (recovery's lookup), or does a later plain refresh's inline lookup
+				// (confirmObservedCommands) complete it?
 				const pendingAfterFirst = pendingOf(tswId).length;
 				let recoveredBy = first.status === 200 && pendingAfterFirst === 0 ? "in-request search" : null;
 				let sweepResult = null;
@@ -8871,7 +8398,7 @@ async function tapPhase() {
 					}
 				}
 				const recoveryReads = tapReadsOf(tswId, startedAt);
-				// Round 15: a `found` lookup completes the command only on the owner's own detail, read in the same pass.
+				// A `found` lookup completes the command only on the owner's own detail, read in the same pass.
 				const getIds = providerRequests((l) => l.at >= startedAt && l.method === "GET" && /^\/v2\/refunds\/re_/.test(String(l.path))).map((l) => { const id = l.path.split("/").pop(); return id === ts.engineId ? "engine" : id === sibling.id ? "sibling" : "other"; });
 				(round15.tapReadCost ??= {}).ts1 = { recoveredBy, firstReads, recoveryReads, detailGets: getIds };
 				round16.ts1 = { first: codeOf(first), pendingAfterFirst, completedInSameRequest: recoveredBy === "in-request search", recoveredBy, refreshTry, firstReads, recoveryReads, detailGets: getIds };
@@ -8952,7 +8479,6 @@ async function tapPhase() {
 				return `reconcile → 200; reads ${JSON.stringify(reads)} for ${n} settled refunds (round 10's DT3 clean pass read "others 4" on their own); remote.incomplete ${JSON.stringify(rec.json?.remote?.incomplete ?? null)}`;
 			},
 		);
-		// ── round 12: F11-1 fixed (UX1), the unshown-refund hold (UN1), a disputed refund (DS1), verify-refunds (VF1) ──
 		const reconcileTap = (chargeId, label) =>
 			tapRetry(async () => {
 				const r = await adminCall("POST", `/orders/${chargeId}/reconcile`);
@@ -9070,7 +8596,6 @@ async function tapPhase() {
 					};
 					const un = (round12.un1 = {});
 					const before = brief(orderRow(tswId));
-					// (a) raise, then a clean read that shows the sibling again drops the hold.
 					await sleep(8000);
 					const a = await omittingReconcile("2", "UN1a omitting reconcile");
 					const lA = ledgerOf(tswId);
@@ -9091,7 +8616,7 @@ async function tapPhase() {
 					assert(a.hits.omitted.length >= 2 && a.hits.redirected.length >= 1, `faults did not fire as planned: ${JSON.stringify(a.hits)}`);
 					const u = lA.discrepancy?.unshown;
 					assert(u && u.refundIds?.includes(ts.siblingId) && u.shortfallMinor === 10 && u.raisedAt, `no unshown hold: discrepancy ${JSON.stringify(lA.discrepancy ? { ...lA.discrepancy, reason: un.a.reason } : null).slice(0, 300)}; reconcile ${un.a.reconcile} incomplete "${un.a.incomplete}"`);
-					// Run 2: the stored reason carries the engine's "gcc-payments: " prefix before the documented text.
+					// The stored reason carries the engine's "gcc-payments: " prefix before the documented text.
 					assert(/^(gcc-payments: )?settled refunds booked but not shown by the provider/.test(String(lA.discrepancy.reason)), `block reason "${un.a.reason}"`);
 					un.a.reasonPrefixed = String(lA.discrepancy.reason).startsWith("gcc-payments: ");
 					assert(viewA.discrepancy?.unshown?.shortfallMinor === 10, `admin read lacks discrepancy.unshown: ${JSON.stringify(un.a.admin)}`);
@@ -9103,7 +8628,6 @@ async function tapPhase() {
 					un.a.clean = { status: codeOf(cleanA), incomplete: cleanA.json?.remote?.incomplete ? maskIds(cleanA.json.remote.incomplete).slice(0, 120) : null, discrepancy: lA2.discrepancy ? { reason: maskIds(lA2.discrepancy.reason).slice(0, 120), unshown: unshownView(lA2.discrepancy.unshown) } : null };
 					assert(cleanA.status === 200 && !lA2.discrepancy, `a read showing the sibling again did not drop the hold: ${codeOf(cleanA)} ${JSON.stringify(un.a.clean)}`);
 					const lgA = await ledgerAgree(tswId, "UN1a");
-					// (b) raise again; refund refused; verify a nonexistent ID; lift.
 					await sleep(8000);
 					const b = await omittingReconcile("3", "UN1b omitting reconcile");
 					const lB = ledgerOf(tswId);
@@ -9129,8 +8653,8 @@ async function tapPhase() {
 					const stored = ledgerOf(tswId).discrepancy;
 					const lifted = await liftStuck(tswId, "UN1", { expectOutcome: "lifted" });
 					const audit = (ledgerOf(tswId).discrepancyResolutions ?? []).at(-1);
-					// Run 4: the audit entry is the resolution itself, so `unshown` sits at its top level (and on the
-					// lift response's `resolution`).
+					// The audit entry is the resolution itself, so `unshown` sits at its top level (and on the lift response's
+					// `resolution`).
 					un.b.lift = { ...lifted, responseUnshown: lifted.unshown ? { refundIds: shortIds(lifted.unshown.refundIds ?? []), shortfallMinor: lifted.unshown.shortfallMinor } : null };
 					const lastLift = (await adminOrder(tswId)).discrepancyResolutions?.at(-1);
 					const resUnshown = lastLift?.unshown ?? audit?.unshown;
@@ -9141,7 +8665,6 @@ async function tapPhase() {
 					un.b.acknowledged = sibEntry?.unshownAcknowledged ? "set" : null;
 					assert(orderRow(tswId).refundedAmountMinor === before.refunded, "the lift moved money");
 					await ledgerAgree(tswId, "UN1b-lifted");
-					// (c) an omitting read after the lift raises nothing.
 					await sleep(8000);
 					const c = await omittingReconcile("5", "UN1c omitting reconcile after the lift");
 					const lC = ledgerOf(tswId);
@@ -9162,7 +8685,6 @@ async function tapPhase() {
 				async () => {
 					await sleep(8000);
 					if (ledgerOf(tswId).discrepancy) {
-						// An earlier failed step left a block standing on the charge: lift it so DS1 starts clean.
 						round12.ds1Pre = await liftStuck(tswId, "DS1-pre", { expectOutcome: null });
 					}
 					await control("POST", "/drop", { kind: "webhook", match: tswId });
@@ -9217,18 +8739,17 @@ async function tapPhase() {
 					ds.totals = { problems: tcA.problems, trace: tcA.trace };
 					if (tcA.problems.length) totalsMismatches.push({ label: "DS1-disputed", providerOrderId: `${tswId.slice(0, 12)}…`, provider: "tap", problems: tcA.problems, trace: tcA.trace });
 					assert(tcA.problems.length === 0, `totals while disputed: ${JSON.stringify(tcA.problems)}`);
-					// Round 14 (N13-4 fix): the frozen refund's stored entry no longer says `succeeded` for the disputed
-					// amount (the provider's figure is under `reported`), so the ledger's succeeded sum equals the booked refunds.
+					// The frozen refund's stored entry keeps the provider's figure under `reported`, not `succeeded`, so the ledger's
+					// succeeded sum equals the booked refunds.
 					const ledgerSumA = succeededRefunds(rowA).reduce((sum, e) => sum + e.succeeded.amountMinor, 0);
 					ds.frozenEntry = entryA ? { succeeded: entryA.succeeded ?? null, reported: entryA.reported ?? null, open: entryA.open ?? null, disputed: entryA.disputed ?? null, keys: Object.keys(entryA) } : null;
 					ds.l1Frozen = { ledgerSucceededSum: ledgerSumA, orderRefunded: rowA.refundedAmountMinor };
 					assert(entryA && !((entryA.succeeded?.amountMinor ?? 0) >= 5), `the frozen entry still stores succeeded for the disputed 0.05: ${JSON.stringify(ds.frozenEntry)}`);
 					assert(ledgerSumA === rowA.refundedAmountMinor, `L1 during the freeze: ledger succeeded sum ${ledgerSumA} vs order refunded ${rowA.refundedAmountMinor}`);
 
-					// Round 13 (H13-3): compare money and status only; the row version moves on every write.
+					// Compare money and status only; the row version moves on every write.
 					const moneyOf = (row) => { const { version: _v, ...rest } = brief(row); return rest; };
 					await sleep(8000);
-					// (b) A consistent read no longer books or releases a disputed refund.
 					const clean = await reconcileTap(tswId, "DS1 consistent reconcile");
 					const rowB = orderRow(tswId);
 					const entryB = ledgerEntries(rowB).find((e) => e.key.includes(r.id));
@@ -9248,24 +8769,19 @@ async function tapPhase() {
 					assert(JSON.stringify(moneyOf(rowB)) === JSON.stringify(moneyOf(rowA)), `the consistent read changed the order: ${JSON.stringify(brief(rowA))} → ${JSON.stringify(brief(rowB))}`);
 					assert(openB?.disputed && String(openB.disputed.generation) === String(openA.disputed.generation), `the consistent read resolved or re-raised the dispute: ${JSON.stringify(ds.clean)}`);
 					assert(!cbsB.includes("refunded") && !cbsB.includes("refundFailed"), `terminal callback after the consistent read: ${JSON.stringify(cbsB)}`);
-					// Round 14 (N13-4 was seen here, after the consistent read): the stored entry keeps the provider's success
-					// under `reported`, not `succeeded`, and the ledger's succeeded sum still equals the booked refunds.
 					const ledgerSumB = succeededRefunds(rowB).reduce((sum, e) => sum + e.succeeded.amountMinor, 0);
 					ds.frozenEntryB = entryB ? { succeeded: entryB.succeeded ?? null, reported: entryB.reported ?? null, keys: Object.keys(entryB) } : null;
 					ds.l1FrozenB = { ledgerSucceededSum: ledgerSumB, orderRefunded: rowB.refundedAmountMinor };
 					assert(entryB && !((entryB.succeeded?.amountMinor ?? 0) >= 5), `after the consistent read the frozen entry stores succeeded for the disputed 0.05: ${JSON.stringify(ds.frozenEntryB)}`);
 					assert(ledgerSumB === rowB.refundedAmountMinor, `L1 after the consistent read: ledger succeeded sum ${ledgerSumB} vs order refunded ${rowB.refundedAmountMinor}`);
-					// (c) Refunds are refused while the dispute stands.
 					const blockedAt = new Date().toISOString();
 					const blocked = await adminCall("POST", `/orders/${tswId}/refund`, { totalAmount: { amount: "0.02", currency: "SAR" }, merchantRefundId: `ds1-${runId.slice(-10)}` });
 					ds.refundWhileDisputed = `${codeOf(blocked)}, ${tapReadsOf(tswId, blockedAt).refundPosts} POSTs`;
 					assert(blocked.status === 409 && blocked.json?.code === "PROVIDER_DISCREPANCY" && tapReadsOf(tswId, blockedAt).refundPosts === 0, `refund while disputed → ${ds.refundWhileDisputed}`);
-					// Round 14 (N13-3 fix): the 409 names each disputed refund and its generation, also while `discrepancy` is null.
 					ds.disputedRefunds = (blocked.json?.disputedRefunds ?? null) && blocked.json.disputedRefunds.map((d) => ({ refundId: maskIds(d.refundId), generation: d.generation, matches: d.refundId === r.id && String(d.generation) === String(openB.disputed.generation) }));
 					ds.discrepancyAt409 = viewB.discrepancy ?? null;
 					assert(Array.isArray(blocked.json?.disputedRefunds) && blocked.json.disputedRefunds.some((d) => d.refundId === r.id && String(d.generation) === String(openB.disputed.generation)), `409 disputedRefunds ${JSON.stringify(ds.disputedRefunds)} (expected {refundId, generation ${openB.disputed.generation}}); body keys ${JSON.stringify(Object.keys(blocked.json ?? {}))}`);
 					assert(viewB.discrepancy === null, `order discrepancy while only the dispute blocks: ${JSON.stringify(viewB.discrepancy).slice(0, 160)}`);
-					// (d) Stale and missing generations.
 					const gen = openB.disputed.generation;
 					const staleGen = typeof gen === "number" ? gen - 1 : `${String(gen)}-stale`;
 					const path = `/orders/${tswId}/resolve-refund`;
@@ -9279,7 +8795,6 @@ async function tapPhase() {
 					assert(missing.status === 409 && missing.json?.code === "DECISION_STALE", `missing generation → ${codeOf(missing)} ${JSON.stringify(missing.json).slice(0, 300)}`);
 					assert(String(stale.json.scope.generation) === String(gen), `stale scope generation ${stale.json.scope.generation} vs current ${gen}`);
 					assert(JSON.stringify(moneyOf(rowC)) === JSON.stringify(moneyOf(rowA)), `a stale decision changed the order ${JSON.stringify(brief(rowC))}`);
-					// (e) The current generation decides it.
 					const decided = await adminCall("POST", path, { refundId: r.id, settledAmount, generation: gen });
 					await sleep(2500);
 					const rowD = orderRow(tswId);
@@ -9300,7 +8815,6 @@ async function tapPhase() {
 					assert(cbsD.filter((t) => t === "refunded").length === 1 && !cbsD.includes("refundFailed"), `terminal callbacks after the decision ${JSON.stringify(cbsD)}`);
 					assert(decisions.length === 1, `refundDecisions for the refund: ${JSON.stringify(ds.decided.decisions)}`);
 					const lgD = await ledgerAgree(tswId, "DS1-decided");
-					// (f) The same decision again, then another amount.
 					const again = await adminCall("POST", path, { refundId: r.id, settledAmount, generation: gen });
 					const other = await adminCall("POST", path, { refundId: r.id, settledAmount: { amount: "0.04", currency: "SAR" }, generation: gen });
 					ds.again = { code: codeOf(again), refund: again.json?.refund ?? null };
@@ -9308,7 +8822,6 @@ async function tapPhase() {
 					assert(again.status === 200 && again.json?.refund === "unchanged", `same decision again → ${codeOf(again)} ${JSON.stringify(again.json).slice(0, 200)}`);
 					assert(other.status === 409, `another amount after the decision → ${codeOf(other)}`);
 					if (other.json?.code !== "NOTHING_TO_RESOLVE") note("DS1-OTHER", `another amount for the decided generation → ${codeOf(other)} (docs: NOTHING_TO_RESOLVE once closed, MONEY_COMMAND_CONFLICT for another amount on a decided generation)`);
-					// (g) Late webhooks and a later read change nothing.
 					const late = await redeliverHeld(tswId);
 					await sleep(4000);
 					const after = await reconcileTap(tswId, "DS1 read after the decision");
@@ -9414,7 +8927,6 @@ async function tapPhase() {
 					return JSON.stringify(out);
 				},
 			);
-		// ── round 16: a pending Tap refund command whose key a plain refresh only observes (TA1) ──
 		const ta1Ctx = {};
 		if (ts.siblingId)
 			await step(
@@ -9464,7 +8976,7 @@ async function tapPhase() {
 						}, label);
 					const entryOf = () => refundEntries(orderRow(tswId)).find((e) => e.id === refundId) ?? null;
 					const entryView = (e) => (e ? { succeeded: e.succeeded?.amountMinor ?? null, keyObserved: e.keyObserved ?? e.succeeded?.keyObserved ?? e.identity?.keyObserved ?? null, request: e.request ? "set" : e.succeeded?.request ? "set" : null } : null);
-					// (a) Residual r2: a refresh whose inline lookup is starved (the plain read's charge GET passes, the lookup's is dropped).
+					// (a) A refresh whose inline lookup is starved (the plain read's charge GET passes, the lookup's is dropped).
 					await sleep(3000);
 					const r2At = new Date().toISOString();
 					await fault({ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", skip: 1, times: 3 });
@@ -9476,7 +8988,6 @@ async function tapPhase() {
 					}
 					await sleep(2500);
 					ta.starved = { status: codeOf(r2), reads: tapReadsOf(tswId, r2At), dropped: (await faultHits()).filter((h) => h.at >= r2At).length, pending: pendingOf(tswId).length, order: brief(orderRow(tswId)), entry: entryView(entryOf()), callbacks: callbacksFor(tswId).filter((c) => c.event?.refundId === refundId).length, confirmWarns: logs().filter((l) => l.at >= r2At && /confirming refund command|stays reserved until a confirmed read/.test(String(l.message))).length };
-					// (b) A plain refresh: the inline lookup completes the command.
 					await sleep(4000);
 					const refAt = new Date().toISOString();
 					const r1 = await refresh("TA1 refresh");
@@ -9486,7 +8997,6 @@ async function tapPhase() {
 					if (ta.refresh.pending !== 0) problems.push(`the plain refresh left the command pending: ${JSON.stringify(ta.refresh)}`);
 					const lookupRan = ta.refresh.reads.charge >= 2 && ta.refresh.reads.list >= 2 && ta.refresh.reads.refundGets >= 1;
 					if (!lookupRan) note("TA1-READS", `the completing refresh's reads ${JSON.stringify(ta.refresh.reads)} do not show a plain read plus the inline lookup (charge 2, list 2, detail 1)`);
-					// (c) Repeat refreshes and a reconcile after completion: no extra lookup.
 					const repeats = [];
 					for (const kind of ["refresh", "refresh", "reconcile"]) {
 						await sleep(4000);
@@ -9496,21 +9006,18 @@ async function tapPhase() {
 					}
 					ta.repeats = repeats;
 					if (repeats.some((r) => r.reads.refundGets !== 0 || r.reads.charge !== 1 || r.reads.list !== 1)) problems.push(`repeat reads after completion ${JSON.stringify(repeats)}`);
-					// (d) The held webhook (the routing read) adds nothing.
 					const cbBefore = callbacksFor(tswId).filter((c) => c.event?.refundId === refundId).length;
 					const lateAt = new Date().toISOString();
 					const late = await redeliverHeld(tswId);
 					await sleep(5000);
 					ta.late = { statuses: late, reads: tapReadsOf(tswId, lateAt), newCallbacks: callbacksFor(tswId).filter((c) => c.event?.refundId === refundId).length - cbBefore };
 					if (ta.late.newCallbacks !== 0) problems.push(`late webhooks added ${ta.late.newCallbacks} callbacks`);
-					// (e) Totals: one refund at Tap, no re-send, one refunded callback, the order +11.
 					const tapAfter = await tapRetry(() => tapRefundIdsOf(tswId), "TA1 Tap refunds");
 					const all = tapReadsOf(tswId, startedAt);
 					const rowEnd = orderRow(tswId);
 					const cbs = callbacksFor(tswId).filter((c) => c.event?.refundId === refundId);
 					ta.end = { tapRefunds: { before: tapBefore.length, after: tapAfter.length, engineOnce: tapAfter.filter((id) => id === refundId).length }, refundPosts: all.refundPosts, detailGetsTotal: all.refundGets, order: brief(rowEnd), callbacks: cbs.map((c) => ({ type: c.type, amountMinor: c.event?.amountMinor })), journal: journal(tswId).filter((e) => e.id === cmd[0].id).map((e) => e.state) };
 					if (pendingOf(tswId).length > 0) {
-						// Cleanup for the later steps: settle what the refresh left (after the grace) with the sweep.
 						await waitOutGrace(tswId);
 						ta.cleanupSweep = (await tapRetry(() => sweep({ staleAfterMinutes: 0 }), "TA1 sweep")).commands ?? null;
 					}
@@ -9526,7 +9033,6 @@ async function tapPhase() {
 					return `refund 0.11: POST answer dropped (Tap ${ta.first.tapStatus}), recovery reads dropped → ${ta.first.code} (pending ${ta.first.pending}, reads ${JSON.stringify(ta.first.reads)}); list showed it after ${ta.waitedForList}s; (a) starved refresh → ${ta.starved.status}, reads ${JSON.stringify(ta.starved.reads)} + ${ta.starved.dropped} dropped charge GET, pending ${ta.starved.pending}, entry ${JSON.stringify(ta.starved.entry)}, refunded ${ta.starved.order.refunded}, callbacks ${ta.starved.callbacks}; (b) plain refresh → ${ta.refresh.status}, reads ${JSON.stringify(ta.refresh.reads)} (owner detail GETs ${ta.refresh.detailIds}), command ${ta.refresh.commandState}, entry ${JSON.stringify(ta.refresh.entry)}, callbacks ${JSON.stringify(ta.refresh.callbacks)}; (c) repeats ${JSON.stringify(repeats)}; (d) late webhooks ${JSON.stringify(late)} reads ${JSON.stringify(ta.late.reads)}, new callbacks ${ta.late.newCallbacks}; (e) ${JSON.stringify(ta.end)}; ${lg}`;
 				},
 			);
-		// ── round 17: Tap precision (TPREC), operator ownership (OW2, OW1, OW2b), reconcile-driven inline lookup (TA2) ──
 		const refreshTap = (label) =>
 			tapRetry(async () => {
 				const r = await adminCall("GET", `/orders/${tswId}?refresh=true`);
@@ -9559,7 +9065,6 @@ async function tapPhase() {
 		const ta2Ctx = {};
 		const ow1Ctx = {};
 
-		// TPREC: excess decimals refused locally (engine entry point and the exported TapClient's request schemas).
 		await step(
 			"TPREC",
 			"Round 17 (Tap precision): an admin refund of SAR 1.005 → 400 (VALIDATION_ERROR or INVALID_AMOUNT) with 0 Tap POSTs; the exported TapClient refuses excess decimals before dispatch (refunds: SAR 1.005, JOD 1.001, KWD 1.0005; charges: JOD 1.0001) while JOD 1.01 / KWD 1.005 refunds pass validation and reach fetch (a blocking stub, nothing sent)",
@@ -9579,8 +9084,8 @@ async function tapPhase() {
 						await fn();
 						return { label, outcome: "resolved", reachedFetch: sent > n0 };
 					} catch (e) {
-						// H17-2: the client's message is generic ("request body failed validation"); the decimal-places issue is
-						// in the error's details or cause, recorded when present.
+						// The client's message is generic ("request body failed validation"); the decimal-places issue is in the error's
+						// details or cause, recorded when present.
 						let detail = "";
 						try {
 							detail = JSON.stringify({ d: e?.details ?? null, c: e?.cause?.issues ?? e?.cause?.message ?? null, i: e?.issues ?? null, r: e?.raw ?? null });
@@ -9597,7 +9102,8 @@ async function tapPhase() {
 					probes.push({ ...(await probe(label, () => client.createCharge(chargeBody(amount, currency)))), expectRefused });
 				round17.tprec = { engine, probes, stubCalls: sent };
 				const problems = [];
-				// H17-2: the engine's body schema refuses the amount string first (400 VALIDATION_ERROR); INVALID_AMOUNT is also a local refusal.
+				// The engine's body schema refuses the amount string first (400 VALIDATION_ERROR); INVALID_AMOUNT is also a local
+				// refusal.
 				if (!(r.status === 400 && ["INVALID_AMOUNT", "VALIDATION_ERROR"].includes(r.json?.code))) problems.push(`admin refund SAR 1.005 → ${engine.code}`);
 				if (engine.refundPosts !== 0) problems.push(`${engine.refundPosts} Tap refund POSTs`);
 				if (engine.order.refunded !== before.refunded) problems.push("the order's refunds moved");
@@ -9612,7 +9118,6 @@ async function tapPhase() {
 			},
 		);
 
-		// OW2: an ownership decision on TA1's completed command naming its own refund, plus the documented refusals.
 		if (ta1Ctx.refundId && ta1Ctx.commandId)
 			await step(
 				"OW2",
@@ -9648,7 +9153,6 @@ async function tapPhase() {
 					if (!(again.status === 200 && again.json?.ownership === "unchanged")) problems.push(`repeat → ${JSON.stringify(ow.again)}`);
 					if ((afterAgain.refundOwnership ?? []).length !== (afterFirst.refundOwnership ?? []).length) problems.push("the repeat added an audit entry");
 					if ((first.json?.overruledKeys ?? []).length) problems.push(`overruledKeys ${JSON.stringify(first.json.overruledKeys)} on the command's own refund`);
-					// Refusals.
 					const unknownCmd = await ownerCall({ refundId: ta1Ctx.refundId, commandId: "00000000-0000-4000-8000-000000000000", reason });
 					const unrecorded = await ownerCall({ refundId: fakeRefundId("OW"), commandId: ta1Ctx.commandId, reason });
 					const noReason = await ownerCall({ refundId: ta1Ctx.refundId, commandId: ta1Ctx.commandId });
@@ -9660,7 +9164,6 @@ async function tapPhase() {
 					if (noReason.status !== 400) problems.push(`no reason → ${codeOf(noReason)}`);
 					if (tooMany.status !== 400) problems.push(`1,001 IDs → ${codeOf(tooMany)}`);
 					if (buyer.status !== 403 && buyer.status !== 401) problems.push(`buyer → ${buyer.status}`);
-					// The no-key dashboard sibling (TS1) belongs to no command: an audited decision for null.
 					const sibReason = "e2e r17 OW2: dashboard refund made by hand, no command";
 					const sib = await ownerCall({ refundId: ts.siblingId, commandId: null, reason: sibReason });
 					await sleep(1200);
@@ -9671,7 +9174,6 @@ async function tapPhase() {
 					if (!(sib.status === 200 && sib.json?.ownership === "updated")) problems.push(`sibling → null ${JSON.stringify(ow.sibling.first)}`);
 					if (!(sib2.status === 200 && sib2.json?.ownership === "unchanged")) problems.push(`sibling → null repeat ${JSON.stringify(ow.sibling.again)}`);
 					if (!(afterSib.refundOwnership ?? []).some((d) => d.commandId === null && d.refundIds?.includes(ts.siblingId) && d.reason === sibReason)) problems.push(`no null decision audited for the sibling: ${JSON.stringify(ow.sibling.ownership)}`);
-					// No money or callback moved.
 					const rowEnd = orderRow(tswId);
 					ow.after = { order: brief(rowEnd), newCallbacks: callbacksFor(tswId).length - before.callbacks, pending: pendingOf(tswId).length, ta1State: rawJournal(tswId).find((e) => e.id === ta1Ctx.commandId)?.state ?? null };
 					if (rowEnd.refundedAmountMinor !== before.order.refunded) problems.push(`refunded ${before.order.refunded} → ${rowEnd.refundedAmountMinor}`);
@@ -9686,7 +9188,6 @@ async function tapPhase() {
 				},
 			);
 
-		// TA2: like TA1, but the first read after Tap's list shows the refund is an admin reconcile (not a refresh).
 		if (ts.siblingId)
 			await step(
 				"TA2",
@@ -9736,13 +9237,11 @@ async function tapPhase() {
 					t.reconcile = { status: codeOf(rec), message: rec.status === 200 ? null : msg(rec), reads: tapReadsOf(tswId, recAt), ownerDetailGets: refundGetsOf(refundId, recAt).length, commandState: jr?.state ?? null, pending: pendingOf(tswId).length, order: brief(orderRow(tswId)), entry: r17Entry(refundId), callbacks: cbsOf(refundId).map((c) => ({ type: c.type, amountMinor: c.event?.amountMinor })), confirmLogs: logs().filter((l) => l.at >= recAt && /confirm/i.test(String(l.message))).map((l) => maskIds(String(l.message)).slice(0, 120)) };
 					if (t.reconcile.pending !== 0) problems.push(`the reconcile left the command pending: ${JSON.stringify(t.reconcile)}`);
 					if (!(t.reconcile.reads.charge >= 2 && t.reconcile.reads.list >= 2 && t.reconcile.ownerDetailGets >= 1)) note("TA2-READS", `the completing reconcile's reads ${JSON.stringify(t.reconcile.reads)} (owner detail ${t.reconcile.ownerDetailGets}) do not show a plain read plus the inline lookup (charge 2, list 2, detail 1)`);
-					// A repeat reconcile: no extra lookup.
 					await sleep(4000);
 					const repAt = new Date().toISOString();
 					const rep = await reconcileTap(tswId, "TA2 repeat");
 					t.repeat = { status: codeOf(rep), reads: tapReadsOf(tswId, repAt) };
 					if (t.repeat.reads.refundGets !== 0) problems.push(`repeat reconcile made ${t.repeat.reads.refundGets} detail GETs`);
-					// The held webhooks add nothing.
 					const cbBefore = cbsOf(refundId).length;
 					const lateAt = new Date().toISOString();
 					const late = await redeliverHeld(tswId);
@@ -9816,7 +9315,6 @@ async function tapPhase() {
 					ow1Ctx.commandId = commandId;
 					const key = rawJournal(tswId).find((e) => e.id === commandId)?.requestKey;
 					assert(typeof key === "string" && key.length > 0, "no request key in the journal entry");
-					// The dashboard-style refund: Tap's API, another amount, the command's key as reference.idempotent.
 					const direct = await tapRetry(() => tapc.createRefund({ charge_id: tswId, amount: 0.14, currency: "SAR", reason: "e2e r17 refund made outside the engine carrying a command's key", reference: { merchant: `dash-ow1-${runId.slice(-8)}`, idempotent: key } }), "OW1 outside refund");
 					const directId = direct.id;
 					ow1Ctx.directId = directId;
@@ -9825,7 +9323,6 @@ async function tapPhase() {
 					if (!o.direct.keyEchoed) note("OW1-KEY", `Tap did not echo reference.idempotent on the outside refund (${JSON.stringify(o.direct)})`);
 					o.waitedForList = await waitListed(tswId, [directId], "OW1");
 					o.graceWait = pendingOf(tswId).length ? await waitOutGrace(tswId) : 0;
-					// A plain refresh observes the key; the inline lookup cannot confirm it (another amount).
 					const refAt = new Date().toISOString();
 					const ref = await refreshTap("OW1 refresh");
 					await sleep(3000);
@@ -9833,7 +9330,6 @@ async function tapPhase() {
 					o.refresh = { status: codeOf(ref), reads: tapReadsOf(tswId, refAt), directDetailGets: refundGetsOf(directId, refAt).length, pending: pendingOf(tswId).length, commandState: rawJournal(tswId).find((e) => e.id === commandId)?.state ?? null, entry: r17Entry(directId), order: brief(orderRow(tswId)), block: viewR.discrepancy ? Object.keys(viewR.discrepancy) : null, commands: brieflyCommands(viewR.commands ?? []), callbacks: cbsOf(directId).map((c) => ({ type: c.type, amountMinor: c.event?.amountMinor })) };
 					if (o.refresh.commandState === "completed") problems.push(`BUG? a refund of another amount completed the command: ${JSON.stringify(o.refresh)}`);
 					if (o.refresh.order.refunded !== before.refunded + 14) note("OW1-BOOKED", `the outside refund is not booked after the refresh: refunded ${before.refunded} → ${o.refresh.order.refunded}`);
-					// A plain not_applied: 409 naming the refund and the disownRefundIds to send.
 					const plain = await resolveCmd({ commandId, outcome: "not_applied" });
 					o.plain = { code: codeOf(plain), namesId: String(plain.json?.message ?? "").includes(directId), namesField: /disownRefundIds/.test(String(plain.json?.message ?? "")), commandId: plain.json?.commandId === commandId, message: msg(plain) };
 					if (plain.status === 200) {
@@ -9843,7 +9339,6 @@ async function tapPhase() {
 						return `plain not_applied → 200 (no carrier): ${JSON.stringify(o)}`;
 					}
 					if (!(plain.status === 409 && o.plain.namesId && o.plain.namesField)) problems.push(`plain not_applied → ${JSON.stringify(o.plain)}`);
-					// Refusals.
 					const withApplied = await resolveCmd({ commandId, outcome: "applied", disownRefundIds: [directId] });
 					const wrongId = await resolveCmd({ commandId, outcome: "not_applied", disownRefundIds: [ts.siblingId] });
 					const tooMany = await resolveCmd({ commandId, outcome: "not_applied", disownRefundIds: [directId, ...Array.from({ length: 1000 }, (_, i) => `re_TS00A${String(i).padStart(6, "0")}${randomBytes(6).toString("hex").toUpperCase()}`.slice(0, 31))] });
@@ -9852,7 +9347,6 @@ async function tapPhase() {
 					if (wrongId.status !== 409) problems.push(`disowning a refund without the key → ${codeOf(wrongId)}`);
 					if (tooMany.status !== 400) problems.push(`1,001 disownRefundIds → ${codeOf(tooMany)}`);
 					if (rawJournal(tswId).find((e) => e.id === commandId)?.state !== "pending") problems.push("a refused call changed the command");
-					// Disown.
 					const disAt = new Date().toISOString();
 					const dis = await resolveCmd({ commandId, outcome: "not_applied", disownRefundIds: [directId] });
 					await sleep(2500);
@@ -9866,7 +9360,6 @@ async function tapPhase() {
 					if (!(again.status === 200 && again.json?.command === "unchanged" && JSON.stringify(again.json?.disownedRefundIds ?? null) === JSON.stringify([directId]))) problems.push(`repeat → ${JSON.stringify(o.disown.again)}`);
 					if (jr?.state !== "released" || JSON.stringify(jr?.disownedRefundIds ?? null) !== JSON.stringify([directId])) problems.push(`journal ${JSON.stringify(o.disown.journal)}`);
 					if (o.disown.callbacksSince.length) problems.push(`the release fired callbacks ${JSON.stringify(o.disown.callbacksSince)}`);
-					// The refund stays booked; one refunded callback for it; nothing reached Tap from the engine.
 					const tapAfter = await tapRetry(() => tapRefundIdsOf(tswId), "OW1 Tap refunds");
 					const rowEnd = orderRow(tswId);
 					const cbs = cbsOf(directId);
@@ -9879,7 +9372,6 @@ async function tapPhase() {
 					if (tc.problems.length) totalsMismatches.push({ label: "OW1", providerOrderId: `${tswId.slice(0, 8)}…`, provider: "tap", problems: tc.problems, trace: tc.trace });
 					const lg = await ledgerAgree(tswId, "OW1");
 					o.ledger = lg;
-					// After the release: a refresh reads, nothing reopens, no callback.
 					await sleep(3000);
 					const postAt = new Date().toISOString();
 					const post = await refreshTap("OW1 post refresh");
@@ -9917,7 +9409,6 @@ async function tapPhase() {
 					const newIds = tapMid.filter((id) => !tapBefore.includes(id));
 					if (re.status === 200 && re.json?.refundId === directId) problems.push(`BUG: the disowned refund completed the same-key reissue: ${JSON.stringify(r.reissue)}`);
 					if (reCmd?.state === "completed" && JSON.stringify(reCmd.result ?? {}).includes(directId)) problems.push(`BUG: the reissue's result names the disowned refund: ${JSON.stringify(r.reissue.command)}`);
-					// Settle what is left open by the documented route.
 					if (pendingOf(tswId).length > 0) {
 						r.graceWait = await waitOutGrace(tswId);
 						const open = pendingOf(tswId)[0];
@@ -9961,7 +9452,6 @@ async function tapPhase() {
 				},
 			);
 
-		// OW2b: the refusals that need the commands above (a released command; a refund another command's result names).
 		if (ta1Ctx.refundId && (ow1Ctx.commandId || ta2Ctx.commandId))
 			await step(
 				"OW2b",
@@ -9989,7 +9479,6 @@ async function tapPhase() {
 					return JSON.stringify(b);
 				},
 			);
-		// ── round 19: NF1 + IF1 on Tap (the round-32 adapter finding): a hold naming a refund ID Tap never issued ──
 		await step(
 			"NF1T",
 			"Round 19 (typo-ID release on Tap, with IF1): an engine refund of 0.29 whose POST never reaches Tap (drop-request) and whose recovery is starved → 409, pending. IF1: right after the dispatch, resolve-command `applied` naming a well-formed refund ID Tap never issued → 409 with the commandId (\"may still be in flight\"); retried every 5 s it is accepted once the grace has passed (time recorded) and opens a hold. NF1: `not_applied` → 200 `released` (it was 409 before r35): the typo's own read answers Tap's \"no such refund\" (typed refundNotFound), so the released record carries `unshownRefundIds: [typo]` and `actor`; a repeat → `unchanged`; verify-refunds on the typo still says `unreadable`; 0 POSTs reached Tap, Tap's refund count unchanged, no callback, nothing reserved, ledger and totals agree",
@@ -10097,13 +9586,13 @@ async function tapPhase() {
 				const need = 52;
 				const made = [];
 				const errors = [];
-				// Run 3: Tap's shared sandbox refused every refund after the 16th on one charge ("Duplicate
-				// Request", still refused 30 minutes later), and any repeated amount. After 3 such refusals in
-				// a row the step stops creating and checks single-page discovery instead (NOTE MP1-LIMIT).
+				// Tap's shared sandbox refuses every refund after the 16th on one charge ("Duplicate Request", still refused 30 minutes
+				// later), and any repeated amount. After 3 such refusals in a row the step stops creating and checks single-page
+				// discovery instead (NOTE MP1-LIMIT).
 				let dupRun = 0;
 				for (let i = 0; i < need && errors.length <= 10 && dupRun < 3; i++) {
 					await sleep(2200);
-					// Runs 4 and 5: Tap's sandbox holds a 0.13 refund PENDING for minutes, so that amount is skipped.
+					// Tap's sandbox holds a 0.13 refund PENDING for minutes, so that amount is skipped.
 					const amount = (i + 1 >= 13 ? i + 2 : i + 1) / 100;
 					try {
 						const r = await outsideTapRefund(amount, `mp${i}`, mpId);
@@ -10124,8 +9613,8 @@ async function tapPhase() {
 						"MP1-LIMIT",
 						`Tap's sandbox stopped accepting refunds on the charge after ${made.length} (0.01–${made.at(-1).amount.toFixed(2)}): ${JSON.stringify([...new Set(errors.map((e) => e.replace(/^[\d.]+: /, "")))])}; a second list page (> 50 refunds) is not reachable here, so MP1 checks single-page discovery of the ${made.length} outside refunds`,
 					);
-				// Run 4: one row was still PENDING when the reconcile read the list (the engine then read it on
-				// its own and booked it pending). Wait until Tap's list shows every outside refund settled.
+				// A row can still be PENDING when the reconcile reads the list. Wait until Tap's list shows every outside refund
+				// settled.
 				await waitFor(
 					"every outside refund settled",
 					async () => {
@@ -10187,7 +9676,6 @@ async function tapPhase() {
 		);
 	}
 
-	// ── round 10: a Tap 3DS card charge on src_card (review round 12: PENDING keeps its checkout URL) ──
 	await step(
 		"TPEND",
 		"Round 10: a Tap charge created by the adapter with defaultSourceId src_card (3DS): record Tap's status and source shape; if Tap answers PENDING with transaction.url, createCheckout must return checkoutUrl (if Tap answers INITIATED, record a NOTE: PENDING not reproducible here)",
@@ -10260,11 +9748,10 @@ async function tapPhase() {
 	);
 }
 
-// ───────────────────────────── run-wide checks ─────────────────────────────
 
 /**
- * Round 18 (`--only tapnew`): SF1 and IF1 on one fresh Tap charge, kept out of the full Tap run so that run stays inside
- * Pinggy's 60 minutes and a stuck state here cannot touch the round-17 scenarios.
+ * `--only tapnew`: SF1 and IF1 on one fresh Tap charge, kept out of the full Tap run so that run stays inside Pinggy's
+ * 60 minutes and a stuck state here cannot touch the other scenarios.
  */
 async function tapNewPhase() {
 	log("\n══ Tap (round 18: SF1, IF1) ══");
@@ -10308,7 +9795,6 @@ async function tapNewPhase() {
 		if (!e) return null;
 		return { succeeded: e.succeeded?.amountMinor ?? null, failed: e.failed ? (e.failed.amountMinor ?? "set") : null, open: e.open ? { state: e.open.state, amountMinor: e.open.amountMinor } : null, reported: e.reported ? Object.keys(e.reported) : null, disputed: e.money?.disputed ? "set" : null, owner: e.owner === undefined ? undefined : e.owner === null ? null : "set", keys: Object.keys(e).sort() };
 	};
-	/** Leaves an engine refund pending: its POST never reaches Tap, its recovery reads are starved, webhooks held. */
 	const lostCommand = async (amount, ref) => {
 		await control("POST", "/drop", { kind: "webhook", match: C });
 		await fault({ method: "POST", urlIncludes: "/v2/refunds", urlExcludes: "/v2/refunds/list", bodyIncludes: C, mode: "drop-request", times: 8 });
@@ -10327,7 +9813,6 @@ async function tapNewPhase() {
 	};
 	const callbacksSince = (at) => callbacksFor(C).filter((x) => x.at >= at).map((x) => ({ type: x.type, refund: x.event?.refundId ? "<re>" : null, amountMinor: x.event?.amountMinor ?? null }));
 
-	// ── SF1 ──
 	const sf = (r.sf1 = {});
 	await step(
 		"SF1",
@@ -10340,7 +9825,6 @@ async function tapNewPhase() {
 			if (!lost.cmd) return `could not leave the command pending: ${JSON.stringify(sf.first)}`;
 			const X1 = lost.cmd.id;
 			r.x1 = X1;
-			// Outside refunds: R1 0.21 (the command's amount, no key), R2 0.23 (for IF1). Install the FAILED rewrite for R1 at once.
 			const R1 = (await tapRetry(() => tapc.createRefund({ charge_id: C, amount: 0.21, currency: "SAR", reason: "e2e r18 SF1 outside refund", reference: { merchant: `dash-sf1-${runId.slice(-8)}` } }), "SF1 R1")).id;
 			await fault({ method: "GET", urlIncludes: "/v2/", mode: "rewrite-response", rewrite: { matchId: R1, set: { status: "FAILED" } }, times: 500 });
 			await fault({ method: "POST", urlIncludes: "/v2/refunds/list", mode: "rewrite-response", rewrite: { matchId: R1, set: { status: "FAILED" } }, times: 500 });
@@ -10372,14 +9856,12 @@ async function tapNewPhase() {
 				note("SF1-NOT-FAILED", `the order did not record R1 as a failure after the rewritten read: ${JSON.stringify(sf.refresh.r1)}`);
 			}
 			if (sf.refresh.x1 !== "pending") problems.push(`the refresh moved the command: ${sf.refresh.x1}`);
-			// `applied` naming the failed refund alone.
 			const named = await resolveCmd({ commandId: X1, outcome: "applied", refundId: R1 });
 			const m = String(named.json?.message ?? "");
 			sf.named = { code: codeOf(named), commandId: named.json?.commandId === X1, message: mask(m).slice(0, 420), exits: { resolveRefundOwner: /resolve-refund-owner/.test(m), notApplied: /not_applied/.test(m), verifyRefunds: /verify-refunds/.test(m), everyPart: /every part/.test(m) }, x1After: cmdOf(X1)?.state ?? null, awaiting: Boolean(cmdOf(X1)?.awaiting) };
 			if (!(named.status === 409 && named.json?.code === "MONEY_COMMAND_CONFLICT")) problems.push(`applied naming the failed refund → ${codeOf(named)} ${sf.named.message.slice(0, 200)}`);
 			if (!Object.values(sf.named.exits).every(Boolean)) problems.push(`the 409 does not list every exit: ${JSON.stringify(sf.named.exits)}`);
 			if (sf.named.x1After !== "pending" || sf.named.awaiting) problems.push(`the refusal changed the command: ${sf.named.x1After}`);
-			// The documented exit: record the failure as the command's.
 			const ex0 = new Date().toISOString();
 			const own = await ownerCallWaiting(C, { refundIds: [R1], commandId: X1, reason: "e2e r18 SF1: the failed refund is this command's" }, "tap", { label: "SF1" });
 			await sleep(2000);
@@ -10388,7 +9870,6 @@ async function tapNewPhase() {
 			if (own.status !== 200) problems.push(`resolve-refund-owner → ${JSON.stringify(sf.exit)}`);
 			if (!(e1?.state === "completed" && e1.result?.state === "failed" && !e1.awaiting)) problems.push(`the command did not complete as failed in the decision's write: ${JSON.stringify(sf.exit.x1)}`);
 			if (sf.exit.order.pendingRefund !== 0) problems.push(`still reserved ${sf.exit.order.pendingRefund}`);
-			// A retry of the same refund now replays the failure.
 			const replay = await adminCall("POST", `/orders/${C}/refund`, { totalAmount: { amount: "0.21", currency: "SAR" }, merchantRefundId: `sf1-${runId.slice(-10)}`, reason: "e2e r18 sf1" });
 			sf.replay = { code: codeOf(replay), state: replay.json?.state ?? null, posts: reads(ex0).refundPosts };
 			assert(problems.length === 0, problems.join("; "));
@@ -10401,7 +9882,6 @@ async function tapNewPhase() {
 		await fault({ method: "POST", urlIncludes: "/v2/refunds/list", mode: "rewrite-response", rewrite: { matchId: r.r1, set: { status: "FAILED" } }, times: 500 });
 	};
 
-	// ── SF2: SF1's command, saved as failed, named again by an operator ──
 	if (r.x1 && r.r1 && cmdOf(r.x1)?.failedTarget)
 		await step(
 			"SF2",
@@ -10420,7 +9900,8 @@ async function tapNewPhase() {
 				await sleep(1500);
 				s2.applied = { code: codeOf(a), command: a.json?.command ?? null, message: a.status === 200 ? null : mask(a.json?.message).slice(0, 240), x1: view(), order: brief(orderRow(C)), commands: (a.json?.order?.commands ?? []).map((c) => ({ state: c.state, amountMinor: c.amountMinor })) };
 				if (!(a.status === 200 && a.json?.command === "updated" && s2.applied.x1?.awaiting)) problems.push(`applied naming an unrecorded refund on the failed command → ${JSON.stringify(s2.applied)}`);
-				// H18-5: a hold's reservation is the engine's `claimed` money (claimedRefundMinor), not pendingRefundAmountMinor; the admin view lists it.
+				// A hold's reservation is the engine's `claimed` money (claimedRefundMinor), not pendingRefundAmountMinor; the admin
+				// view lists it.
 				if (!s2.applied.commands.some((c) => c.state === "awaiting_reconciliation" && c.amountMinor === 21)) problems.push(`the admin view does not list the hold reserving 21: ${JSON.stringify(s2.applied.commands)}`);
 				const replay1 = await adminCall("POST", `/orders/${C}/refund`, { totalAmount: { amount: "0.21", currency: "SAR" }, merchantRefundId: `sf1-${runId.slice(-10)}`, reason: "e2e r18 sf1" });
 				s2.replayWhileHeld = { code: codeOf(replay1), state: replay1.json?.state ?? null };
@@ -10434,8 +9915,8 @@ async function tapNewPhase() {
 					await sleep(1500);
 					s2.corrected = { code: codeOf(fix), command: fix.json?.command ?? null, message: fix.status === 200 ? null : mask(fix.json?.message).slice(0, 300), x1: view(), order: brief(orderRow(C)) };
 					if (fix.status !== 200) {
-						// N18: failureProves rejects R1's failure report (its merchant reference is the outside refund's, not the
-						// command's merchantRefundId) before it counts SF1's ownership decision, so naming R1 alone is refused.
+						// failureProves rejects R1's failure report (its merchant reference is the outside refund's, not the command's
+						// merchantRefundId) before it counts SF1's ownership decision, so naming R1 alone is refused.
 						note("SF2-REFUSED", `applied naming R1 (assigned to this command by SF1's ownership decision) on the hold → ${s2.corrected.code}: ${s2.corrected.message?.slice(0, 120)}`);
 						const own = await ownerCallWaiting(C, { refundIds: [r.r1], commandId: X1, reason: "e2e r18 SF2: R1 is this command's failed refund" }, "tap", { label: "SF2" });
 						await sleep(1500);
@@ -10450,7 +9931,6 @@ async function tapNewPhase() {
 			},
 		);
 
-	// ── IF1 ──
 	if (r.r2)
 		await step(
 			"IF1",
@@ -10491,7 +9971,6 @@ async function tapNewPhase() {
 				if (!(ok?.res.status === 200)) problems.push(`after the lease aged → ${JSON.stringify(f.gate.end)}`);
 				if (ok && leaseUntil && ok.at < leaseUntil + 50_000) problems.push(`the gate lifted ${f.gate.okAfterLeaseS}s after the lease (expected ~60 s)`);
 				f.afterDecision = { x2: cmdOf(X2)?.state ?? null, r2: entryView(R2) };
-				// Put it back and release the command (its request never reached Tap).
 				const back = await ownerCallWaiting(C, { refundIds: [R2], commandId: null, reason: "e2e r18 IF1: R2 belongs to no command" }, "tap", { label: "IF1-null" });
 				const rel = await resolveCmd({ commandId: X2, outcome: "not_applied" });
 				await sleep(2000);
@@ -10516,7 +9995,6 @@ async function tapNewPhase() {
 				return `dispatch ${JSON.stringify(f.dispatch)}; gate ${JSON.stringify(f.gate)}; tries ${JSON.stringify(tries.map((t) => `${t.s}s:${t.code}${t.inFlight ? "(in flight)" : ""}`))}; after the decision ${JSON.stringify(f.afterDecision)}; cleanup ${JSON.stringify(f.cleanup)}; late webhooks ${JSON.stringify(late)}; ${lg}`;
 			},
 		);
-	// ── SF1c: Tap's truth for R1 (REFUNDED) after the FAILED rewrite is lifted ──
 	if (r.r1 && r.x1)
 		await step(
 			"SF1c",
@@ -10541,7 +10019,6 @@ async function tapNewPhase() {
 					await sleep(2500);
 					const e2 = cmdOf(X1);
 					c1.decided = { code: codeOf(decided), message: decided.status === 200 ? null : mask(decided.json?.message).slice(0, 200), r1: entryView(R1), x1: e2 ? { state: e2.state, resultState: e2.result?.state ?? null, awaiting: Boolean(e2.awaiting) } : null, order: brief(orderRow(C)), callbacks: callbacksSince(d0) };
-					// The merchant's retry of SF1's refund after the decision.
 					const replay = await adminCall("POST", `/orders/${C}/refund`, { totalAmount: { amount: "0.21", currency: "SAR" }, merchantRefundId: `sf1-${runId.slice(-10)}`, reason: "e2e r18 sf1" });
 					c1.replay = { code: codeOf(replay), state: replay.json?.state ?? null, refundId: replay.json?.refundId ? (replay.json.refundId === R1 ? "R1" : "<re>") : null, posts: reads(d0).refundPosts };
 				}
@@ -10582,9 +10059,8 @@ async function crossChecks() {
 				`callbackIds delivered more than once: ${JSON.stringify(dupIds)}`,
 			);
 			const money = all.filter((c) => c.event);
-			// Round 7: a void total can change more than once (`:<n>` suffix), so the callback ID is the key there.
-			// Round 13: a capture correction (`correction: true`, `<id>:corrected:<n>`) is its own money event.
-			// Round 14: after a correction every later capture movement carries `:moved:<n>`; each is its own event.
+			// A void total can change more than once (`:<n>` suffix), so the callback ID is the key there. A capture correction
+			// (`correction: true`, `<id>:corrected:<n>`) is its own money event, and so is every later `:moved:<n>` movement.
 			const isCaptureMove = (c) => c.type === "captured" && (c.correction === true || /:(corrected|moved):\d+$/.test(c.callbackId));
 			const moneyKey = (c) =>
 				c.type === "voided" || isCaptureMove(c)
@@ -10595,7 +10071,6 @@ async function crossChecks() {
 				dupMoney.length === 0,
 				`money events with several callbacks: ${JSON.stringify(dupMoney)}`,
 			);
-			// Cross-check against the stored orders: one captured callback per paid order, refunded sums match.
 			const problems = [];
 			for (const row of sql('SELECT * FROM "gccPaymentOrder"')) {
 				const mine = all.filter((c) => c.orderReferenceId === row.orderReferenceId);
@@ -10604,7 +10079,6 @@ async function crossChecks() {
 					problems.push(
 						`${row.orderReferenceId}: ${of("captured").length} captured callbacks for captured=${row.capturedAmountMinor}`,
 					);
-				// Round 14: the deduped capture deltas (first announcement, corrections, `:moved:<n>`) sum to the booked capture.
 				const capturedSum = [...new Map(of("captured").map((c) => [c.callbackId, c])).values()].reduce((s, c) => s + (c.event.amountMinor ?? 0), 0);
 				if (capturedSum !== row.capturedAmountMinor)
 					problems.push(`${row.orderReferenceId}: captured callbacks sum ${capturedSum} vs captured=${row.capturedAmountMinor}`);
@@ -10617,7 +10091,6 @@ async function crossChecks() {
 					problems.push(
 						`${row.orderReferenceId}: refunded callbacks ${refundedSum} vs refunded=${row.refundedAmountMinor}`,
 					);
-				// Round 7: voided callbacks report signed changes of the void total; their sum is the total.
 				const voidedSum = of("voided").reduce((s, c) => s + c.event.amountMinor, 0);
 				if (voidedSum !== row.voidedAmountMinor)
 					problems.push(
@@ -10629,16 +10102,15 @@ async function crossChecks() {
 					);
 			}
 			assert(problems.length === 0, problems.join("; "));
-			// Round 6: `<provider>:<kind>:<nativeId>[:event][:total]`, every variable segment percent-encoded.
+			// `<provider>:<kind>:<nativeId>[:event][:total]`, every variable segment percent-encoded.
 			const OP_ID =
-				/^(moyasar|tap):(captured|refunded|voided):([^:]+)(:(pending|succeeded|failed|corrected|moved))?(:\d+)?$/; // round 14: `:moved:<n>`; round 13: `:corrected:<n>` (capture corrections, H13-4)
+				/^(moyasar|tap):(captured|refunded|voided):([^:]+)(:(pending|succeeded|failed|corrected|moved))?(:\d+)?$/; // capture changes: `:moved:<n>`, `:corrected:<n>`
 			const ORDER_ID = /^(moyasar|tap):[^:]+:v\d+:[a-z_]+$/i;
 			const badIds = [];
-			// Operation callbacks (captured/refunded/voided) use the operation shape; every other callback,
-			// including `canceled` for an unpaid checkout (it carries an event but no native money ID),
-			// uses the order shape `<provider>:<reference>:v<version>:<status>`.
-			// Round 11: a provider-pending refund's `refundPending` (and a later `refundFailed`) carries the
-			// operation shape `<provider>:refunded:<refundId>:pending|failed` (run 4, MP1's pending Tap refund).
+			// Operation callbacks (captured/refunded/voided) use the operation shape; every other callback, including `canceled`
+			// for an unpaid checkout (it carries an event but no native money ID), uses the order shape
+			// `<provider>:<reference>:v<version>:<status>`. A provider-pending refund's `refundPending` (and a later
+			// `refundFailed`) carries the operation shape `<provider>:refunded:<refundId>:pending|failed`.
 			const opCallbacks = money.filter(
 				(c) =>
 					["captured", "refunded", "voided"].includes(c.type) ||
@@ -10704,8 +10176,8 @@ async function crossChecks() {
 					);
 				}
 			}
-			// Round 13: CP1 decides 3.00 on a payment Moyasar shows captured 5.00 (a deliberate operator correction
-			// below the truth, to exercise the correction path); that order's capture mismatch is expected and noted.
+			// CP1 decides 3.00 on a payment Moyasar shows captured 5.00 (a deliberate operator correction below the truth), so that
+			// order's capture mismatch is expected and noted.
 			const cp1Order = round13.cp1Order;
 			const deliberate = ledgerMismatches.filter((m) => m.label.startsWith("L1/") && cp1Order && m.providerOrderId === `${cp1Order.slice(0, 12)}…` && m.problems.every((p) => /^(captured|refundable): order 300 vs provider 500/.test(p)));
 			if (deliberate.length) note("L1-CP1", `CP1's order books the operator's 3.00 against Moyasar's 5.00 (deliberate correction): ${JSON.stringify(deliberate[0].problems)}`);
@@ -10768,7 +10240,7 @@ async function crossChecks() {
 				for (const c of cbs) {
 					const t = totalsOf(c);
 					if (prev) {
-						// Round 13: an operator capture correction lowers the capture by design (correction: true).
+						// An operator capture correction lowers the capture by design (correction: true).
 						if (t.captured < prev.captured && c.correction === true)
 							(round13.x9Corrections ??= []).push(`${row.orderReferenceId.slice(0, 13)}…: captured ${prev.captured} → ${t.captured} (correction)`);
 						else if (t.captured < prev.captured)
@@ -10855,9 +10327,8 @@ async function crossChecks() {
 		"Round 9 (N8-1 regression): every reconcile that recorded a discrepancy block answered 409 RECONCILE_FAILED, never 502",
 		async () => {
 			assert(blockReconciles.length > 0, "no block was recorded through a reconcile");
-			// Round 12 (run 2): a reconcile that raises only the unshown-refund hold (UN1) answers 200 with the
-			// hold on the order; the docs promise 409 RECONCILE_FAILED only while a read meets impossible money.
-			// Those are recorded as NOTE N9-UNSHOWN, not checked here.
+			// A reconcile that raises only the unshown-refund hold answers 200 with the hold on the order; 409 RECONCILE_FAILED
+			// applies only while a read meets impossible money. Those are recorded as NOTE N9-UNSHOWN, not checked here.
 			const unshown = blockReconciles.filter((r) => /^UN1/.test(r.step));
 			if (unshown.length) note("N9-UNSHOWN", `reconciles that raised only discrepancy.unshown answered ${JSON.stringify(unshown.map((r) => `${r.step} ${r.status} ${r.code ?? ""}`.trim()))} (the hold is stored and refunds answer 409 PROVIDER_DISCREPANCY)`);
 			const bad = blockReconciles.filter(
@@ -10910,8 +10381,8 @@ async function crossChecks() {
 				orderLeaks.length === 0,
 				`${orderLeaks.length} engine log lines name a merchant order reference: ${JSON.stringify(orderLeaks.slice(0, 4).map((l) => `${l.level}: ${l.message.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "<uuid>").slice(0, 200)}`))}`,
 			);
-			// Round 11: `raw` copies are minimal, so no log line (any level, http included) and no stored
-			// order row carries the payer's identity (email, name).
+			// `raw` copies are minimal, so no log line (any level, http included) and no stored order row carries the payer's
+			// identity (email, name).
 			const identity = [BUYER.email, ADMIN.email, BUYER.name, ADMIN.name, "Test Buyer"];
 			const allLines = logs();
 			const anyLeaks = allLines.filter((l) => identity.some((v) => JSON.stringify(l).includes(v)));
@@ -10960,7 +10431,6 @@ async function crossChecks() {
 		return `round 17: refundOwnership an array on all ${round17.dto?.reads ?? 0} reads (${round17.dto?.nonEmpty ?? 0} non-empty; decision keys ${JSON.stringify(round17.dto?.keys ?? [])}); ${round12.dto.reads} admin order reads, all with refundVerifications and captureDecisions; open-refund keys seen ${JSON.stringify(round13.dtoOpenRefundKeys ?? [])}; disputed-capture reads ${caps.length}, every one with ceilingMinor (shapes ${JSON.stringify(shapes)}; rejectable always {floor, floor}, shortfall always with releasableMinor); round 16: observedMinor on all ${round16.dto.captureReads}, sets seen ${JSON.stringify(round16.dto.observedSets)}, awaitingProviderMinor on ${round16.dto.awaiting}, releasableMinor on ${round16.dto.releasable}`;
 	});
 
-	// ── round 12: what onPayload receives (server.mjs writes payloads.jsonl) ──
 	await step(
 		"WH1",
 		"Round 12: onPayload receives the README's minimal projection for Tap and Moyasar deliveries (only the listed fields; no payer identity, free-text message or merchant metadata), each event's raw is the same projection, a declined event's reason is the code only, and the hook runs after the delivery's money is written",
@@ -10972,7 +10442,7 @@ async function crossChecks() {
 					return Object.entries(value).flatMap(([k, v]) => pathsOf(v, prefix ? `${prefix}.${k}` : k));
 				return [prefix];
 			};
-			// Round 13 (H13-5): the r24 README adds `merchant.id` to the charge, each embedded refund and the refund.
+			// Projections carry `merchant.id` on the charge, each embedded refund and the refund.
 			const TAP_REFUND_FIELDS = ["id", "object", "live_mode", "charge_id", "amount", "currency", "status", "created", "merchant.id"];
 			const TAP_CHARGE_MERCHANT = ["merchant.id"];
 			const TAP_CHARGE = new Set([
@@ -10989,7 +10459,7 @@ async function crossChecks() {
 				new Set(
 					["id", "status", "amount", "currency", "captured", "refunded", "invoice_id", "metadata.gcc_order_reference", "metadata.gcc_request_key", "metadata.gcc_locale", "source.type", "source.company", "source.response_code"].map((f) => `${p}${f}`),
 				);
-			// Run 1: Moyasar payment events carry `metadata: null` (Moyasar's own null; nothing copied).
+			// Moyasar payment events carry `metadata: null` (Moyasar's own null; nothing copied).
 			const nullMetadata = new Set();
 			const moyAllowed = (path, payload) => {
 				if (["id", "type", "created_at", "live"].includes(path)) return true;
@@ -11100,8 +10570,8 @@ async function crossChecks() {
 		async () => {
 			const all = logs();
 			const errors = all.filter((l) => l.level === "error");
-			// H10-2 (round 10): a checkout creation that failed on the network is not a money outcome; it
-			// rightly logs at error (run 2's M7.1a), so it is excluded here.
+			// A checkout creation that failed on the network is not a money outcome; it rightly logs at error, so it is excluded
+			// here.
 			const unknownErrors = errors.filter(
 				(l) =>
 					/network error|fetch failed|outcome|void failed|refund failed|cancel failed/i.test(
@@ -11239,7 +10709,7 @@ async function crossChecks() {
 				if (Array.isArray(value)) return value.forEach((v, i) => walk(v, `${path}[${i}]`, row));
 				if (value && typeof value === "object") {
 					for (const [key, child] of Object.entries(value)) {
-						// Round 4: the scrubber drops every *_url field, so any url-named key (null included) fails.
+						// The scrubber drops every *_url field, so any url-named key (null included) fails.
 						if (
 							/^(authentication_value|authentication_token|cavv|xid|cryptogram|eci_cryptogram|tavv)$/i.test(
 								key,
@@ -11302,9 +10772,9 @@ async function crossChecks() {
 		"Server log has zero Tap refund-discovery or charge-discovery warnings",
 		async () => {
 			const all = logs();
-			// Round 8 (H8-1): TI1/TI2 fail POST /v2/refunds/list on purpose, and the adapter logs each such
-			// partial discovery at warn. A "listing refunds failed … network error" line within 60 s after an
-			// injected refund-list fault is that scenario's evidence, not a discovery problem.
+			// TI1 and TI2 fail POST /v2/refunds/list on purpose, and the adapter logs each such partial discovery at warn. A
+			// "listing refunds failed … network error" line within 60 s after an injected refund-list fault is that scenario's
+			// evidence, not a discovery problem.
 			const injectedList = all
 				.filter(
 					(l) => l.message === "provider fetch fault injected" && l.path === "/v2/refunds/list",
@@ -11318,8 +10788,8 @@ async function crossChecks() {
 					`${l.message} ${l.args ? JSON.stringify(l.args) : ""}`,
 				),
 			);
-			// Round 12: UX1, UN1 and DS1 rewrite, omit or redirect Tap reads on purpose; a discovery line within
-			// 60 s after such an injected response is that scenario's evidence (counted separately).
+			// UX1, UN1 and DS1 rewrite, omit or redirect Tap reads on purpose; a discovery line within 60 s after such an injected
+			// response is that scenario's evidence (counted separately).
 			const injectedR12 = all
 				.filter((l) => ["provider response rewritten", "provider response object omitted", "provider request redirected"].includes(l.message) && /^\/v2\/(refunds|charges)/.test(l.path ?? ""))
 				.map((l) => Date.parse(l.at));
@@ -11335,9 +10805,8 @@ async function crossChecks() {
 		},
 	);
 
-	// Round 5: a provider rate limit during webhook processing answers 503 PROVIDER_RATE_LIMITED with a
-	// warn log (it was 500 WEBHOOK_HANDLER_FAILED). It cannot be forced against the shared sandbox, so
-	// this checks whatever happened naturally.
+	// A provider rate limit during webhook processing answers 503 PROVIDER_RATE_LIMITED with a warn log. It cannot be
+	// forced against the shared sandbox, so this checks whatever happened naturally.
 	{
 		const all = logs();
 		const tapResponses = all.filter(
@@ -11443,7 +10912,6 @@ async function crossChecks() {
 	);
 }
 
-// ───────────────────────────── main ─────────────────────────────
 
 async function main() {
 	log(`run ${runId}; data in ${DATA.replace(here, "")}`);
@@ -11464,7 +10932,7 @@ async function main() {
 			},
 			{ timeoutMs: 90_000, intervalMs: 2000 },
 		);
-		// Round 19 (H19-1): the non-public probe is retried too; one transient "fetch failed" right after Pinggy came up failed M1's S0.
+		// The non-public probe is retried too: a tunnel that just came up can fail one fetch.
 		const blocked = await waitFor("non-public probe", () => fetch(`${BASE}/api/auth/get-session`), { timeoutMs: 60_000, intervalMs: 3000 });
 		return `GET ${BASE.replace(/https:\/\/([^.]+)/, "https://<tunnel>")}/payment/ping → ${res.status}; non-public path → ${blocked.status}`;
 	});
@@ -11480,8 +10948,8 @@ async function main() {
 		}
 	} finally {
 		if ((createdWebhookId || createdWebhookIds.size) && !keepWebhook) {
-			// Round 7: ensureWebhook never deletes duplicates, so delete every webhook on this run's
-			// tunnel host (and every ID this run created), whatever its path.
+			// ensureWebhook never deletes duplicates, so delete every webhook on this run's tunnel host (and every ID this run
+			// created), whatever its path.
 			await step(
 				"C1",
 				"Delete every Moyasar webhook this run created (all webhooks on this run's tunnel host)",
