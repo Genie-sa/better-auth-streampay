@@ -9,16 +9,15 @@ describe("StreamPay and gcc-payments installed together", () => {
 		const client = createMockStreamPayClient();
 		const streampayPlugin = streampay({ client, use: [streampayCheckout()] });
 		const instance = await makeInstance({ extraPlugins: [streampayPlugin] });
-		return { client, streampayPlugin, instance };
+		const plugins = instance.auth.options.plugins ?? [];
+		const payments = plugins.find((plugin) => plugin.id === "gcc-payments");
+		return { client, streampayPlugin, instance, plugins, payments };
 	}
 
 	it("registers both plugins with disjoint endpoint keys and paths", async () => {
-		const { streampayPlugin, instance } = await setup();
-		const ids = (instance.auth.options.plugins ?? []).map((plugin) => plugin.id);
-		expect(ids).toEqual(expect.arrayContaining(["streampay", "gcc-payments"]));
-
-		const payments = (instance.auth.options.plugins ?? []).find(
-			(plugin) => plugin.id === "gcc-payments",
+		const { streampayPlugin, plugins, payments } = await setup();
+		expect(plugins.map((plugin) => plugin.id)).toEqual(
+			expect.arrayContaining(["streampay", "gcc-payments"]),
 		);
 		const streampayKeys = Object.keys(streampayPlugin.endpoints);
 		const paymentKeys = Object.keys(payments?.endpoints ?? {});
@@ -36,10 +35,7 @@ describe("StreamPay and gcc-payments installed together", () => {
 	});
 
 	it("keeps StreamPay's schema and adds only the payments tables", async () => {
-		const { streampayPlugin, instance } = await setup();
-		const payments = (instance.auth.options.plugins ?? []).find(
-			(plugin) => plugin.id === "gcc-payments",
-		);
+		const { streampayPlugin, payments } = await setup();
 		expect(streampayPlugin.schema.user.fields.streampayConsumerId).toBeDefined();
 		expect(Object.keys(payments?.schema ?? {}).sort()).toEqual([
 			"gccPaymentOrder",

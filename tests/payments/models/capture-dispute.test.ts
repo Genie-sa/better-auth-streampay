@@ -157,7 +157,6 @@ function decide(row: OrderRecord, amountMinor: number, generation: string | unde
 	};
 }
 
-/** Every capture callback ID names one event, and the deduplicated deltas sum to the booking. */
 function checkCaptureCallbacks(row: OrderRecord, label: string) {
 	const byId = new Map<string, number>();
 	for (const callback of readCallbacks(row.callbacks).owed) {
@@ -493,8 +492,7 @@ it("offers a valid action in every floor state, and the 409 states only its scop
 							continue;
 						}
 						if (range.rejectable) {
-							// The rejection books exactly the floor, and only when no copy can be booked whatever is
-							// released.
+							// The rejection books exactly the floor, only when no copy fits whatever is released.
 							expect(range.rejectable, label).toEqual({ fromMinor: floor, toMinor: floor });
 							expect(floor, label).toBeLessThanOrEqual(ceiling);
 							expect(proven > ceiling || fixed > Math.min(claimed, ceiling), label).toBe(true);
@@ -505,8 +503,7 @@ it("offers a valid action in every floor state, and the 409 states only its scop
 						expect(range.releasableMinor, label).toBe(floor - fixed);
 						const releasable = range.releasableMinor ?? 0;
 						const waiting = range.awaitingProviderMinor ?? 0;
-						// Only the part of the floor beyond the ceiling that no operator can release waits for the
-						// provider.
+						// Only floor beyond the ceiling that no operator can release waits for the provider.
 						expect(short, label).toBe(Math.min(short, releasable) + waiting);
 						if (waiting > 0) expect(waiting, label).toBe(fixed - ceiling);
 						const after = decidableCapture(
@@ -573,10 +570,7 @@ const KINDS = [
 ] as const;
 type Kind = (typeof KINDS)[number];
 
-/**
- * One journal or ledger state and the oracle's split of its floor, by what the operator endpoints
- * allow: `releasable` money an operator decision can free, `fixed` money only the provider moves.
- */
+/** A floor state split into money an operator can release and money only the provider moves. */
 function floorState(kind: Kind, i: number, amount: number, other: number) {
 	const key = `key-${i}`;
 	const refund = (id: string, fields: Partial<RefundEntry>): [string, RefundEntry] => [
@@ -813,8 +807,7 @@ it("derives the fixed and releasable floors from journal states, and every state
 	}
 });
 
-// Every input to a held capture's generation is a field of the decision scope, so a DECISION_STALE
-// scope always shows the operator what moved.
+// Every input to the generation is a scope field, so a DECISION_STALE scope shows what moved.
 it("changes a held capture's generation exactly when a scope field changes", () => {
 	for (let seed = 1; seed <= 200; seed++) {
 		const { next } = seeded(seed * 2654435761);
@@ -927,6 +920,13 @@ async function model(ref: string, initial: number) {
 				generation,
 				capturedAmount: sar(minor),
 			}),
+		amend: (minor: number) =>
+			order.admin("amend-capture", {
+				captureId: capture,
+				decisionId: t.ledger().captureDecisions?.at(-1)?.id,
+				capturedAmount: sar(minor),
+				reason: "Matched the settlement statement",
+			}),
 		view: async () =>
 			((await order.admin()).body as { discrepancy?: { captures?: Record<string, Scope> } })
 				.discrepancy?.captures?.[capture],
@@ -1036,6 +1036,50 @@ for (let seed = 1; seed <= 16; seed++) {
 	});
 }
 
+for (let seed = 1; seed <= 12; seed++) {
+	it(`a replan reads the replacement block, then races a second writer, seed ${seed}`, async () => {
+		const m = await model("review", 300 + 13 * seed);
+		const start = deferred(),
+			resume = deferred(),
+			second = deferred(),
+			finish = deferred();
+		m.reads.mockImplementationOnce(async () => {
+			start.resolve();
+			await resume.promise;
+			return m.observation(m.initial);
+		});
+		const pending = seed % 2 ? m.reconcile() : m.webhook();
+		await start.promise;
+		const hi = m.initial + seed;
+		await m.freeze(m.initial, hi);
+		const token = m.held()?.generation;
+		m.reads.mockImplementationOnce(async () => {
+			second.resolve();
+			await finish.promise;
+			return m.observation(m.initial, true);
+		});
+		resume.resolve();
+		await second.promise;
+		let expected = m.initial;
+		try {
+			if (seed % 3 === 0) {
+				m.reads.mockResolvedValueOnce(m.observation(hi + 3));
+				await m.webhook();
+				expect(m.held()?.claimedMinor).toBe(hi + 3);
+			} else {
+				expected += seed;
+				expect((await m.decide(expected, token)).status).toBe(200);
+				expect((await m.decide(expected, token)).body.capture).toBe("unchanged");
+			}
+		} finally {
+			finish.resolve();
+		}
+		expect((await pending).status).toBe(200);
+		m.books(expected);
+		expect(m.held()?.claimedMinor).toBe(seed % 3 === 0 ? hi + 3 : undefined);
+	});
+}
+
 for (let seed = 1; seed <= 16; seed++) {
 	it(`four cycles of capture corrections and increases, seed ${seed}`, async () => {
 		const m = await model(`model-${seed}`, 300 + 13 * seed);
@@ -1047,8 +1091,7 @@ for (let seed = 1; seed <= 16; seed++) {
 			await m.freeze(0, high);
 			m.books(booked);
 			let token = m.held()?.generation;
-			// The dispute keeps every distinct value it has seen; an unseen value changes the generation
-			// even inside the range, and a seen one keeps it.
+			// An unseen value changes the generation even inside the range; a seen one keeps it.
 			const seen = new Set([0, high]);
 			for (let i = 0; i < 2; i++) {
 				const reported = next(2) ? high + 1 + next(50) : next(high + 1);
@@ -1074,9 +1117,7 @@ for (let seed = 1; seed <= 16; seed++) {
 	});
 }
 
-// Each write path that consumes provider evidence starts a provider call, lets a decision (odd seeds)
-// or a two-source confirmation (even seeds) settle the dispute meanwhile, then finishes with evidence
-// read under the earlier plan. That stale evidence must neither reopen, widen nor book capture money.
+// Each family lands evidence read before a decision or confirmation; it must change nothing.
 
 /** The refund every family's reads report: small, so any decision above it fits. */
 const REFUND_MINOR = 10;
@@ -1267,12 +1308,21 @@ for (let seed = 1; seed <= 16; seed++) {
 	});
 }
 
+const checkoutId = async (t: Instance, ref: string) =>
+	String((await t.startCheckout({ orderReferenceId: ref })).body.providerOrderId);
+
+/** The operator's decision on the dispute's current generation. */
+const resolveHeld = (t: Instance, id: string, captureId: string, amount: number) =>
+	t.admin(id, "resolve-capture", {
+		captureId,
+		generation: t.ledger().discrepancy?.captures?.[captureId]?.generation,
+		capturedAmount: sar(amount),
+	});
+
 /** An order paid 510 whose first read disputes the capture between `low` and `high`. */
 async function scenario(low = 410, high = 720) {
 	const t = await makeInstance();
-	const id = String(
-		(await t.startCheckout({ orderReferenceId: "amendment" })).body.providerOrderId,
-	);
+	const id = await checkoutId(t, "amendment");
 	const capture = `pay_${id}`;
 	t.gateway.pay(id, 510);
 	const p = t.fake;
@@ -1367,8 +1417,7 @@ for (const first of [350, 650])
 for (const chosen of [0, 10000]) {
 	it(`audit and replay an impossible capture reviewed at ${chosen}`, async () => {
 		const x = await scenario(10001, 10002);
-		// A rejection books only the refund floor (0 here). A positive gross capture from a verified
-		// statement is a separate reasoned amend-capture, once the rejection stands.
+		// A rejection books only the refund floor; a positive capture needs a separate amend-capture.
 		if (chosen) {
 			const refused = await x.decide(chosen);
 			expect([refused.status, refused.body.code]).toEqual([400, "INVALID_AMOUNT"]);
@@ -1451,20 +1500,14 @@ for (const receiptFirst of [false, true]) {
 	it(`feasible report and audited rejection, feasible report first = ${receiptFirst}`, async () => {
 		const x = await scenario(10001, 10002);
 		if (receiptFirst) {
-			// The feasible 510 the read books joins the observed values under a new generation, so the
-			// token read before it cannot reject it unseen.
+			// The feasible 510 joins the observed values under a new generation, so the old token is stale.
 			expect((await x.reconcile()).status).toBe(200);
 			const stale = await x.decide(0);
 			expect([stale.status, stale.body.code]).toEqual([409, "DECISION_STALE"]);
 			expect(x.t.orderRow().capturedAmountMinor).toBe(510);
 			const held = x.ledger().discrepancy?.captures?.[x.capture];
 			expect(held?.observedMinor).toEqual([510, 10001, 10002]);
-			const current = await x.t.admin(x.id, "resolve-capture", {
-				captureId: x.capture,
-				capturedAmount: sar(0),
-				generation: held?.generation,
-			});
-			expect(current.status).toBe(200);
+			expect((await resolveHeld(x.t, x.id, x.capture, 0)).status).toBe(200);
 			expect(x.ledger().captureDecisions?.at(-1)?.rejectedMinor).toEqual([510, 10001, 10002]);
 		} else {
 			expect((await x.decide(0)).status).toBe(200);
@@ -1582,13 +1625,7 @@ for (const settled of [200, 400])
 					await x.reconcile();
 				};
 				await conflict();
-				const decide = () =>
-					x.t.admin(x.id, "resolve-capture", {
-						captureId: x.capture,
-						generation: x.ledger().discrepancy?.captures?.[x.capture]?.generation,
-						capturedAmount: sar(settled),
-					});
-				expect((await decide()).status).toBe(200);
+				expect((await resolveHeld(x.t, x.id, x.capture, settled)).status).toBe(200);
 				if (repeat) await conflict();
 				books(x.t, settled);
 				expect(x.ledger().discrepancy?.captures?.[x.capture]).toBeUndefined();
@@ -1601,9 +1638,7 @@ for (const other of [4000, 6500, 10001])
 		for (const repeat of [true, false]) {
 			it(`two minima 5000 and ${other}, reverse ${reverse}, repeat ${repeat}`, async () => {
 				const t = await makeInstance();
-				const id = String(
-					(await t.startCheckout({ orderReferenceId: "two" })).body.providerOrderId,
-				);
+				const id = await checkoutId(t, "two");
 				const captures = [
 					...captureConflict("first", [5000, 5100]).captures,
 					...captureConflict("second", [other, other + 10]).captures,
@@ -1621,20 +1656,8 @@ for (const other of [4000, 6500, 10001])
 					expect(t.orderRow().capturedAmountMinor).toBe(0);
 					expect(t.callbacksOf("onCaptured")).toHaveLength(0);
 				}
-				const decide = async (captureId: string, amount: number) => {
-					const range = t.ledger().discrepancy?.captures?.[captureId];
-					expect(
-						(
-							await t.admin(id, "resolve-capture", {
-								captureId,
-								generation: range?.generation,
-								capturedAmount: sar(amount),
-							})
-						).status,
-					).toBe(200);
-				};
-				await decide("first", 5000);
-				await decide("second", other === 4000 ? other : 0);
+				expect((await resolveHeld(t, id, "first", 5000)).status).toBe(200);
+				expect((await resolveHeld(t, id, "second", other === 4000 ? other : 0)).status).toBe(200);
 				books(t, other === 4000 ? 9000 : 5000);
 			});
 		}
@@ -1643,9 +1666,7 @@ for (const inline of ["found", "timeout", "typed"])
 	for (const sweepFirst of [false, true]) {
 		it(`thrown reply inline ${inline}, sweep wins ${sweepFirst}`, async () => {
 			const t = await makeInstance();
-			const id = String(
-				(await t.startCheckout({ orderReferenceId: "throw" })).body.providerOrderId,
-			);
+			const id = await checkoutId(t, "throw");
 			t.gateway.pay(id, 500);
 			await t.admin(id, "reconcile");
 			const refund = {
@@ -1710,13 +1731,200 @@ for (const inline of ["found", "timeout", "typed"])
 		});
 	}
 
+/** Disputes the capture at 410..720, then the operator decides 510 or a corroborating read proves 410. */
+async function endDispute(t: Instance, id: string, decision: boolean) {
+	const capture = `pay_${id}`;
+	vi.spyOn(t.fake, "fetchOrder").mockRejectedValueOnce(
+		captureConflict(capture, [410, 720], "order"),
+	);
+	await t.admin(id, "reconcile");
+	expect(t.ledger().discrepancy?.captures?.[capture]?.claimedMinor).toBe(720);
+	if (decision) expect((await resolveHeld(t, id, capture, 510)).status).toBe(200);
+	else {
+		vi.spyOn(t.fake, "fetchOrder").mockResolvedValueOnce({
+			...t.gateway.snapshot(id),
+			corroboratedCaptures: [capture],
+		});
+		expect((await t.webhook({ type: "paid", orderId: id })).status).toBe(200);
+	}
+	return decision ? 510 : 410;
+}
+
+for (const recovery of [false, true])
+	for (const hint of [false, true])
+		for (const decide of [false, true]) {
+			it(`checkout recovery=${recovery}, webhook reference=${hint}, operator wins=${decide}`, async () => {
+				const t = await makeInstance();
+				const p = t.fake;
+				const read = deferred(),
+					resume = deferred();
+				const checkout = () => t.startCheckout({ orderReferenceId: "checkout-model" });
+				const competingSnapshot = (id: string) => {
+					t.gateway.pay(id, 410);
+					const base = t.gateway.snapshot(id);
+					return {
+						...base,
+						capturedAmountMinor: 930,
+						operations: base.operations?.map((o) => ({ ...o, amountMinor: 930 })) ?? [],
+					};
+				};
+				if (recovery) {
+					t.gateway.createFailure = "lost";
+					await checkout();
+					t.gateway.createFailure = null;
+					t.lapseClaim();
+					vi.spyOn(p, "findCheckoutsByReference").mockImplementationOnce(async () => {
+						const seen = competingSnapshot(t.gateway.last().providerOrderId);
+						read.resolve();
+						await resume.promise;
+						return [seen];
+					});
+				} else {
+					const create = p.createCheckout.bind(p);
+					vi.spyOn(p, "createCheckout").mockImplementationOnce(async (...args) => {
+						const result = await create(...args);
+						const seen = competingSnapshot(result.providerOrderId);
+						read.resolve();
+						await resume.promise;
+						return { ...result, order: seen };
+					});
+				}
+				const pending = checkout(),
+					id = await read.promise.then(() => t.gateway.last().providerOrderId);
+				let amount: number;
+				try {
+					const base = t.gateway.snapshot(id);
+					const reads = vi.spyOn(p, "fetchOrder");
+					if (!hint)
+						reads.mockResolvedValueOnce({
+							...base,
+							capturedAmountMinor: 830,
+							operations: base.operations?.map((o) => ({ ...o, amountMinor: 830 })) ?? [],
+						});
+					const hook = await t.webhook({
+						type: "paid",
+						orderId: id,
+						...(hint ? { orderReferenceId: "checkout-model" } : {}),
+					});
+					expect(hook.status).toBe(200);
+					expect(reads).toHaveBeenCalledTimes(hint ? 1 : 2);
+					books(t, 410);
+					amount = await endDispute(t, id, decide);
+				} finally {
+					resume.resolve();
+				}
+				expect((await pending).status).toBe(200);
+				expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
+				books(t, amount);
+				expect(t.ledger().discrepancy?.captures).toBeUndefined();
+			});
+		}
+
+for (const action of ["void", "cancel"] as const)
+	for (const decide of [false, true]) {
+		it(`verified ${action} crosses ${decide ? "decision" : "confirmation"} then replays`, async () => {
+			const t = await makeInstance();
+			const p = t.fake;
+			const id = await checkoutId(t, "command-model");
+			t.gateway.pay(id, 410);
+			if (action === "void") {
+				await t.admin(id, "reconcile");
+				vi.spyOn(p, "voidPayment").mockResolvedValue({
+					providerOrderId: id,
+					status: "voided",
+					raw: {},
+				});
+			} else
+				vi.spyOn(p, "cancelCheckout").mockResolvedValue({
+					providerOrderId: id,
+					status: "canceled",
+					raw: {},
+				});
+			const read = deferred(),
+				resume = deferred();
+			const base = t.gateway.snapshot(id);
+			vi.spyOn(p, "fetchOrder").mockImplementationOnce(async () => {
+				read.resolve();
+				await resume.promise;
+				const operations = (base.operations ?? []).map((o) => ({ ...o, amountMinor: 930 }));
+				if (action === "void")
+					return {
+						...base,
+						status: "voided",
+						capturedAmountMinor: 930,
+						voidedAmountMinor: 150,
+						operations: [
+							...operations,
+							{ kind: "voided", id: "v", currency: "SAR", amountMinor: 150 },
+						],
+					};
+				return { ...base, capturedAmountMinor: 930, operations };
+			});
+			const command = t.admin(id, action);
+			await read.promise;
+			let amount: number;
+			try {
+				amount = await endDispute(t, id, decide);
+			} finally {
+				resume.resolve();
+			}
+			expect((await command).status).toBe(200);
+			expect((await t.admin(id, action)).status).toBe(200);
+			books(t, amount);
+			expect(t.orderRow().voidedAmountMinor).toBe(action === "void" ? 150 : 0);
+		});
+	}
+
+for (const attached of [false, true])
+	for (const reversed of [false, true])
+		for (const replayBeforeDecision of [false, true]) {
+			it(`rejected verification attached=${attached}, reversed=${reversed}, replay before decision=${replayBeforeDecision}`, async () => {
+				const t = await makeInstance();
+				const id = await checkoutId(t, "rejected-model");
+				const cap = `pay_${id}`;
+				t.gateway.pay(id, 930);
+				const base = t.gateway.snapshot(id);
+				vi.spyOn(t.fake, "fetchRefund").mockImplementation(async (_, name) => {
+					if (name === "split") throw captureConflict(cap, [410, 720], "order");
+					const refund = {
+						kind: "refunded" as const,
+						id: name,
+						state: "succeeded" as const,
+						currency: "SAR" as const,
+						amountMinor: 900,
+					};
+					return {
+						...refund,
+						...(attached
+							? {
+									order: {
+										...base,
+										refundedAmountMinor: 900,
+										operations: [...(base.operations ?? []), refund],
+									},
+								}
+							: {}),
+					};
+				});
+				const verify = () =>
+					t.admin(id, "verify-refunds", { refundIds: reversed ? ["r", "split"] : ["split", "r"] });
+				expect((await verify()).status).toBe(409);
+				books(t, 410);
+				if (replayBeforeDecision) expect((await verify()).status).toBe(409);
+				expect((await resolveHeld(t, id, cap, 720)).status).toBe(200);
+				expect((await verify()).status).toBe(409);
+				books(t, 720);
+				expect(t.orderRow().refundedAmountMinor).toBe(0);
+				expect(t.callbacksOf("onRefunded")).toHaveLength(0);
+			});
+		}
+
 for (let seed = 1; seed <= 24; seed++) {
 	it(`dispute, decision, amendments and fresh reports, seed ${seed}`, async () => {
 		const m = await model(`sequence-${seed}`, 1000 + 37 * seed);
 		const { next, pick } = seeded(seed * 7919);
 		const G = m.gross;
-		// A typed conflict goes through the named reconcile: a webhook whose read raises one answers 500
-		// so the provider redelivers.
+		// A webhook whose read raises a typed conflict answers 500, so typed reads use reconcile.
 		const read = async (typed = false) => {
 			const answer = !typed && next(2) ? await m.webhook() : await m.reconcile();
 			expect(answer.status, JSON.stringify(answer.body)).toBeLessThan(500);
@@ -1759,13 +1967,7 @@ for (let seed = 1; seed <= 24; seed++) {
 
 		for (let i = next(3); i > 0; i--) {
 			const target = next(G + 1);
-			const amended = await m.admin("amend-capture", {
-				captureId: m.capture,
-				decisionId: m.t.ledger().captureDecisions?.at(-1)?.id,
-				capturedAmount: sar(target),
-				reason: "Matched the settlement statement",
-			});
-			expect(amended.status).toBe(200);
+			expect((await m.amend(target)).status).toBe(200);
 			amount = target;
 			low = Math.min(low, target);
 			high = Math.max(high, target);
@@ -1794,9 +1996,7 @@ for (let seed = 1; seed <= 24; seed++) {
 		expect(booked()).toBe(amount);
 		expect(m.t.ledger().captureDecisions?.length).toBe(before);
 
-		// An unseen feasible value is never silently absorbed. A rejection lineage covers what it
-		// rejected and the booking; a decision on evidence keeps its reviewed range, and a single clean
-		// report is unseen only above it, since one report never lowers a booked capture.
+		// An unseen feasible value is never absorbed; one clean report is unseen only above the range.
 		const typed = next(2) === 1;
 		const room = rejecting
 			? Array.from({ length: 5 }, () => 1 + next(G)).filter((v) => v !== amount)
@@ -1820,7 +2020,7 @@ for (let seed = 1; seed <= 24; seed++) {
 
 for (let seed = 1; seed <= 32; seed++) {
 	it(`fresh reports around a capture decision, seed ${seed}`, async () => {
-		const m = await model(`sequence28-${seed}`, 1000 + 41 * seed);
+		const m = await model(`reports-${seed}`, 1000 + 41 * seed);
 		const { next, pick } = seeded(seed * 104729);
 		const G = m.gross;
 		const read = async (typed = false) => {
@@ -1844,8 +2044,7 @@ for (let seed = 1; seed <= 32; seed++) {
 		let claimed = Math.max(...copies);
 		expect(m.held()?.observedMinor).toEqual([...observed].sort((a, b) => a - b));
 
-		// While the dispute stands, its generation changes exactly when a report brings an unseen value,
-		// a larger claim or a new booking, and the stale token's 409 shows what moved.
+		// The generation changes exactly when a report brings an unseen value, larger claim or booking.
 		for (let i = next(3); i > 0; i--) {
 			// A clean report never exceeds the order (a larger one is a typed discrepancy).
 			const low = Math.min(...observed);
@@ -1905,8 +2104,7 @@ for (let seed = 1; seed <= 32; seed++) {
 		let low = Math.min(...observed);
 		let high = Math.max(...observed);
 
-		// A rejection lineage keeps every value it rejected: reject a second impossible pair, then
-		// replay the first set.
+		// A rejection lineage keeps every value it rejected: reject a second pair, then replay the first.
 		if (lineage && next(2) === 1) {
 			const second = [G + 300 + next(50), G + 360 + next(50)];
 			m.reads.mockRejectedValueOnce(m.conflict(second));
@@ -1925,13 +2123,7 @@ for (let seed = 1; seed <= 32; seed++) {
 
 		for (let i = next(3); i > 0; i--) {
 			const target = next(G + 1);
-			const amended = await m.admin("amend-capture", {
-				captureId: m.capture,
-				decisionId: m.t.ledger().captureDecisions?.at(-1)?.id,
-				capturedAmount: sar(target),
-				reason: "Matched the settlement statement",
-			});
-			expect(amended.status).toBe(200);
+			expect((await m.amend(target)).status).toBe(200);
 			amount = target;
 			low = Math.min(low, target);
 			high = Math.max(high, target);

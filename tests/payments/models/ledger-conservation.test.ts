@@ -1,17 +1,34 @@
+import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { PaymentProviderError } from "../../../src/payments/core/errors";
-import type { PaymentMoneyOperation } from "../../../src/payments/core/types";
+import type { PaymentMoneyOperation, PaymentOrderState } from "../../../src/payments/core/types";
+import { decideCapture } from "../../../src/payments/plugins/capture-command";
+import { passVerdict, verdictCovers } from "../../../src/payments/plugins/discrepancy";
 import { readCallbacks } from "../../../src/payments/plugins/journals";
-import { readLedger, writeLedger } from "../../../src/payments/plugins/ledger";
+import {
+	bookedCaptureMinor,
+	captureGeneration,
+	cloneLedger,
+	type Ledger,
+	type RefundEntry,
+	readLedger,
+	refundView,
+	settledMinor,
+	writeLedger,
+} from "../../../src/payments/plugins/ledger";
+import { bookCapture } from "../../../src/payments/plugins/money-state";
 import {
 	type OrderFact,
 	type OrderRecord,
+	type ReduceOptions,
 	type ReducerProvider,
 	reduceFacts,
 	refundableMinor,
 } from "../../../src/payments/plugins/order";
 import { reconcileOrder } from "../../../src/payments/plugins/reconcile";
-import { isDiscrepancy } from "../../../src/payments/plugins/validate";
+import { decideRefund } from "../../../src/payments/plugins/refund-command";
+import { snapshotFacts } from "../../../src/payments/plugins/snapshot";
+import { isDiscrepancy, operationFact } from "../../../src/payments/plugins/validate";
 import {
 	type AdminAction,
 	type CallbackRecord,
@@ -59,7 +76,7 @@ function write(
 	row: OrderRecord,
 	facts: OrderFact[],
 	by: ReducerProvider = provider,
-	opts: typeof options = options,
+	opts: ReduceOptions = options,
 ): OrderRecord {
 	const { patch } = reduceFacts(row, by, facts, opts);
 	return patch ? ({ ...row, ...patch, version: (row.version ?? 0) + 1 } as OrderRecord) : row;
@@ -141,11 +158,7 @@ function owedSum(row: OrderRecord, type: string): number {
 		.reduce((sum, callback) => sum + (("amountMinor" in callback && callback.amountMinor) || 0), 0);
 }
 
-/**
- * One reducer write on the fixed clock, checking what every write keeps: a replay changes nothing,
- * callback IDs are unique, refund and void callbacks sum to the booked totals, new callbacks carry
- * those totals, and no balance goes negative or past the capture.
- */
+/** One reducer write on the fixed clock, checking the invariants every write keeps. */
 function checkedWrite(row: OrderRecord, facts: OrderFact[]): OrderRecord {
 	const prior = readCallbacks(row.callbacks).owed.length;
 	const next = write(row, facts, provider, fixed);
@@ -187,7 +200,7 @@ function permutations<T>(items: readonly T[]): T[][] {
 	return result;
 }
 
-/** Every way to split an ordered list into contiguous, non-empty writes. */
+/** Every way to split an ordered list into contiguous writes. */
 function splits<T>(items: readonly T[]): T[][][] {
 	if (items.length === 0) return [[]];
 	const result: T[][][] = [];
@@ -234,10 +247,7 @@ async function settled(t: Instance) {
 	};
 }
 
-/**
- * The order's balances stay non-negative and within the capture, and its callbacks have unique IDs
- * and sum to the booked captured, refunded and voided totals.
- */
+/** Balances stay within the capture and callbacks, unique by ID, sum to the booked totals. */
 function assertBooked(t: Instance, ref: string) {
 	const row = t.orderRow(ref) as unknown as OrderRecord;
 	const captured = row.capturedAmountMinor;
@@ -280,7 +290,6 @@ async function reconcileOnce(t: Instance, id: string, ref: string): Promise<Call
 	return fired;
 }
 
-/** A repeated reconcile announces nothing. */
 async function reconcileQuietly(t: Instance, id: string) {
 	const count = t.callbacks.length;
 	await t.admin(id, "reconcile");
@@ -293,11 +302,7 @@ const negativeVoids = (fired: CallbackRecord[]) =>
 			cb.type === "onVoided" && Number((cb.ctx.event as { amountMinor: number }).amountMinor) < 0,
 	).length;
 
-/**
- * One reconciliation of a read schedule: whether it plans from the row loaded before the previous
- * step, what the provider's list shows, which refund reads time out or answer a weaker copy of the
- * record, and which refunds a trigger names.
- */
+/** One reconcile: stale plan, list view, refund reads down or weaker, and the refunds named. */
 interface ReadStep {
 	stale?: true;
 	list: "current" | "previous" | "omit-a" | "none";
@@ -315,11 +320,7 @@ function weaken(op: PaymentMoneyOperation, weak: ReadStep["weak"]): PaymentMoney
 	return op;
 }
 
-/**
- * Runs every four-step plan over `kinds` while the provider opens a 3,000 refund, fails it, then
- * books a separate 9,000 refund. After every step the order never spends money a read has shown;
- * once lists and refund reads catch up it converges and the block clears.
- */
+/** Every four-step plan while a 3,000 refund opens and fails and a 9,000 refund books. */
 async function runReadSchedules(kinds: Record<string, ReadStep>) {
 	const t = await makeInstance();
 	const fake = t.fake;
@@ -427,10 +428,7 @@ async function runReadSchedules(kinds: Record<string, ReadStep>) {
 	return { runs, plans: plans.length, blocked };
 }
 
-/**
- * The callback totals invariant: the `voided` deltas sum to the final booked void total, and the
- * last callback carries the order's final booked totals.
- */
+/** Void deltas sum to the booked void total, and the last callback carries the final totals. */
 function assertTotals(row: OrderRecord, label: string): void {
 	const owed = readCallbacks(row.callbacks).owed;
 	expect(owedSum(row, "voided"), label).toBe(row.voidedAmountMinor ?? 0);
@@ -529,10 +527,7 @@ interface Scenario {
 	captures: OrderFact[];
 	facts: OrderFact[];
 	expected: Partial<ReturnType<typeof outcome>>;
-	/**
-	 * Callback types whose sums depend on what was seen in between (refundPending, statusChange, or
-	 * refundFailed when a failure precedes a partial success under the same ID).
-	 */
+	/** Callback types whose sums depend on what was seen in between. */
 	transitional?: string[];
 	start?: Partial<OrderRecord>;
 	provider?: ReducerProvider;
@@ -637,19 +632,19 @@ const SCENARIOS: Scenario[] = [
 		expected: { captured: 0, voided: 0, canceled: 10000, status: "voided", refundable: 0 },
 	},
 	{
-		name: "a sparse void quantified later under another ID (P-G)",
+		name: "a sparse void quantified later under another ID",
 		captures: [capture("cap", 10000)],
 		facts: [reversal("payment"), reversal("reversal", 10000), reversal("payment")],
 		expected: { voided: 10000, status: "voided", refundable: 0 },
 	},
 	{
-		name: "a sparse void quantified below what it booked, beside a refund (P-G)",
+		name: "a sparse void quantified below what it booked, beside a refund",
 		captures: [capture("cap", 10000)],
 		facts: [reversal("payment"), reversal("reversal", 6000), refund("a", "succeeded", 3000)],
 		expected: { refunded: 3000, voided: 6000, status: "voided", refundable: 1000 },
 	},
 	{
-		name: "a partial success completed by a later, fuller report (P-E)",
+		name: "a partial success completed by a later, fuller report",
 		captures: [capture("cap", 10000)],
 		start: pendingClaim("ours", 3000),
 		facts: [
@@ -660,7 +655,7 @@ const SCENARIOS: Scenario[] = [
 		expected: { refunded: 3000, pendingRefund: 0, status: "partially_refunded", refundable: 7000 },
 	},
 	{
-		name: "a partial success whose rest a failure releases (P-E)",
+		name: "a partial success whose rest a failure releases",
 		captures: [capture("cap", 10000)],
 		start: pendingClaim("ours", 3000),
 		facts: [
@@ -672,7 +667,7 @@ const SCENARIOS: Scenario[] = [
 		transitional: ["refundFailed"],
 	},
 	{
-		name: "a merchant reference that stops being unique reserves the command again (P-B)",
+		name: "a merchant reference that stops being unique reserves the command again",
 		captures: [capture("cap", 10000)],
 		start: pendingClaim("ours", 3000),
 		facts: [
@@ -682,7 +677,7 @@ const SCENARIOS: Scenario[] = [
 		expected: { refunded: 3000, pendingRefund: 0, refundable: 4000 },
 	},
 	{
-		// Both refunds are booked; the command is answered by its own keyed refund and its claim released.
+		// Both refunds book; the command is answered by its own keyed refund and its claim released.
 		name: "a dashboard refund under the command's reference beside its keyed refund",
 		captures: [capture("cap", 10000)],
 		start: pendingClaim("ours", 3000),
@@ -718,7 +713,7 @@ const SCENARIOS: Scenario[] = [
 		expected: { refunded: 3000, pendingRefund: 0, refundable: 4000 },
 	},
 	{
-		name: "a refund reported for two commands is booked once (P-D)",
+		name: "a refund reported for two commands is booked once",
 		captures: [capture("cap", 10000)],
 		facts: [
 			keyed("native", "succeeded", 3000, { request: { key: "a" } }),
@@ -778,8 +773,7 @@ describe("ledger order independence", () => {
 });
 
 describe("inconsistent provider reads", () => {
-	// Refund b briefly shows pending beside a 9,000 success: more refund money than was captured.
-	// The next read shows b failed. Reads are cumulative, like snapshots.
+	// Refund b briefly shows pending beside a 9,000 success, more than was captured, then fails.
 	const facts = [
 		refund("a", "succeeded", 9000),
 		refund("b", "pending", 2000),
@@ -972,9 +966,7 @@ it("conserves signed callbacks and replay identity for each committed partition"
 			row = checkedWrite(row, batch);
 			expect(accounted(row)).toBe(10000);
 		}
-		// The 2300 failure accounts for the 3200 claim only beside the 900 success. A write that judges
-		// it while only one of the claim and the success is known freezes the refund as a dispute: the
-		// floor stays what was settled before, the claim stays reserved, and the void books the rest.
+		// Judging the 2300 failure with only one of the claim and the success known freezes a dispute.
 		const batchOf = (fact: OrderFact | undefined) =>
 			batches.findIndex((batch) => fact !== undefined && batch.includes(fact));
 		const [pending, success, failure] = [facts[0], facts[1], facts[2]].map(batchOf) as [
@@ -1000,29 +992,6 @@ it("conserves signed callbacks and replay identity for each committed partition"
 	expect({ runs, consistent, frozen }).toEqual({ runs: 192, consistent: 120, frozen: 72 });
 });
 
-it("conserves booked callbacks at every boundary with two refund IDs and a reversal", async () => {
-	const initial = await settledRow();
-	const facts = [
-		refund("X", "pending", 2100),
-		refund("X", "succeeded", 2100),
-		refund("Y", "succeeded", 1300),
-		reversal("V", 8300),
-	];
-	let runs = 0;
-	for (const batches of schedules(facts)) {
-		let row = initial;
-		for (const batch of batches) {
-			row = checkedWrite(row, batch);
-			expect(accounted(row)).toBe(10000);
-		}
-		expect([row.refundedAmountMinor, row.voidedAmountMinor, row.pendingRefundAmountMinor]).toEqual([
-			3400, 6600, 0,
-		]);
-		runs++;
-	}
-	expect(runs).toBe(192);
-});
-
 it("checks signed callback totals across all fact orders and commit boundaries", async () => {
 	const initial = await settledRow();
 	const facts = [
@@ -1039,7 +1008,9 @@ it("checks signed callback totals across all fact orders and commit boundaries",
 			row = checkedWrite(row, batch);
 			expect(accounted(row)).toBe(10000);
 		}
-		expect([row.refundedAmountMinor, row.voidedAmountMinor]).toEqual([1501, 8499]);
+		expect([row.refundedAmountMinor, row.voidedAmountMinor, row.pendingRefundAmountMinor]).toEqual([
+			1501, 8499, 0,
+		]);
 		runs++;
 	}
 	expect(runs).toBe(1920);
@@ -1102,7 +1073,7 @@ it("partitions verified facts across operator denial or correction, corrected fi
 				post("resolve-refund", { refundId: "partial", settledAmount: sar(amount) });
 			expect((await finish("5.00")).status).toBe(200);
 			t.ageCommands(ref);
-			// Before the second fact arrives, the provisional match accounts for only one of two exposures.
+			// Before the second fact, the provisional match accounts for one of two exposures.
 			expect(refundableMinor(row())).toBe(3500);
 			assertBooked(t, ref);
 			const choice = await post("resolve-command", {
@@ -1185,8 +1156,7 @@ it("permutes settlement growth, a named refund and a reversal across writes and 
 			expect(t.ledger(ref).discrepancy).toBeDefined();
 			expect((await post("reconcile")).status).toBe(200);
 			expect(t.ledger(ref).discrepancy).toBeUndefined();
-			// One complete read right after an incomplete one confirms the discovery marker instead of
-			// dropping it. The marker limits no spending.
+			// A complete read after an incomplete one confirms the discovery marker (no spending limit).
 			expect(t.ledger(ref).incompleteRead?.confirmedAt).toBeDefined();
 			expect(refundableMinor(row())).toBe(5600);
 			expect((await decideFinal("9.00")).status).toBe(200);
@@ -1343,3 +1313,661 @@ it("never clears a block on weaker refund reads across generated schedules", asy
 	expect(runs).toBe(plans);
 	expect(blocked).toBeGreaterThan(0);
 }, 240000);
+
+const PAYMENT = "pay_1";
+const CAPTURE_KEY = `fake:captured:${PAYMENT}`;
+const REFUND_IDS = ["r1", "r2"] as const;
+const AMOUNTS = [50, 100, 125, 200, 250];
+
+const freshRow = (captured: number) => write(fresh(), [capture(PAYMENT, captured)]);
+
+function refundEntry(ledger: Ledger, id: string): RefundEntry | undefined {
+	const entry = ledger.entries[`fake:refunded:${id}`];
+	return entry?.kind === "refunded" ? entry : undefined;
+}
+
+function bookedCapture(ledger: Ledger): number {
+	const entry = ledger.entries[CAPTURE_KEY];
+	return entry?.kind === "captured" ? bookedCaptureMinor(entry) : 0;
+}
+
+type Step =
+	/** `whole`: every read of the pass was complete. */
+	| { kind: "read"; whole: boolean; ops: Map<string, PaymentMoneyOperation[]> }
+	| { kind: "decide"; id: string; amount: number; generation?: string | undefined }
+	| { kind: "lift"; ops: Map<string, PaymentMoneyOperation[]> }
+	| { kind: "verify"; ops: Map<string, PaymentMoneyOperation[]> }
+	| { kind: "conflict" }
+	/** A pass whose order read and payment read both show the capture at `agreed`. */
+	| { kind: "agree"; agreed: number }
+	| { kind: "captureDecide"; amount: number; generation?: string | undefined };
+
+function randomCopy(next: () => number, id: string): PaymentMoneyOperation | undefined {
+	const roll = next();
+	if (roll < 0.2) return undefined;
+	const amountMinor = AMOUNTS[Math.floor(next() * AMOUNTS.length)] ?? 100;
+	const state =
+		roll < 0.45 ? "pending" : roll < 0.7 ? "succeeded" : roll < 0.9 ? "failed" : "unknown";
+	return {
+		kind: "refunded",
+		id,
+		currency: "SAR",
+		amountMinor: state === "unknown" ? 0 : amountMinor,
+		state,
+		...(state === "pending" && next() < 0.35 ? { disputed: true } : {}),
+	};
+}
+
+function snapshot(
+	row: OrderRecord,
+	copies: readonly PaymentMoneyOperation[],
+	complete: boolean,
+	next: () => number,
+	captured = row.capturedAmountMinor,
+): PaymentOrderState {
+	const refunded = copies
+		.filter((copy) => copy.state === "succeeded")
+		.reduce((sum, copy) => sum + copy.amountMinor, 0);
+	const disputed = copies.some((copy) => copy.disputed);
+	const kind = next() < 0.5 ? ("limit" as const) : ("gap" as const);
+	return {
+		raw: {},
+		providerOrderId: "payment",
+		status: "fully_captured",
+		totalAmount: { amount: "100.00", currency: "SAR" },
+		capturedAmountMinor: captured,
+		refundedAmountMinor: refunded,
+		operations: [
+			{ kind: "captured", id: PAYMENT, currency: "SAR", amountMinor: captured },
+			...copies,
+		],
+		...(!complete || disputed
+			? {
+					incomplete: disputed ? "opposite finals" : "bounded",
+					incompleteKind: disputed ? "gap" : kind,
+				}
+			: {}),
+	};
+}
+
+function copiesById(...lists: (readonly PaymentMoneyOperation[])[]) {
+	const ops = new Map<string, PaymentMoneyOperation[]>();
+	for (const list of lists) for (const op of list) ops.set(op.id, [...(ops.get(op.id) ?? []), op]);
+	return ops;
+}
+
+interface Observed {
+	floors: Map<string, number>;
+	settled: Map<string, number>;
+	totals: number;
+	captured: number;
+	callbacks: number;
+}
+
+function reservedOf(entry: RefundEntry): number {
+	const view = refundView(entry);
+	return view.state === "succeeded"
+		? view.remainderMinor
+		: view.state === "failed"
+			? 0
+			: view.amountMinor;
+}
+
+function currentOmission(entry: RefundEntry | undefined) {
+	const money = entry?.money;
+	return money?.omitted && money.omitted.generation === money.generation
+		? money.omitted
+		: undefined;
+}
+
+/** Asserts every invariant on the row after `step`, given the row and observations before it. */
+function check(
+	label: string,
+	before: OrderRecord,
+	after: OrderRecord,
+	step: Step,
+	seen: Observed,
+	applied: boolean,
+): void {
+	const prior = readLedger(before.appliedOperations);
+	const ledger = readLedger(after.appliedOperations);
+	let floorSum = 0;
+	let reservedSum = 0;
+	for (const id of REFUND_IDS) {
+		const entry = refundEntry(ledger, id);
+		const previous = refundEntry(prior, id);
+		const was = previous?.money;
+		if (!entry) continue;
+		const view = refundView(entry);
+		const state = entry.money;
+		const floor = state?.floorMinor ?? settledMinor(view);
+		const settled = settledMinor(view);
+		expect(floor, `${label}: floor of ${id}`).toBeGreaterThanOrEqual(seen.floors.get(id) ?? 0);
+		expect(settled, `${label}: settled ${id}`).toBeGreaterThanOrEqual(seen.settled.get(id) ?? 0);
+		expect(settled, `${label}: settled is the floor of ${id}`).toBe(floor);
+		floorSum += floor;
+		const reserved = reservedOf(entry);
+		reservedSum += reserved;
+		if (state?.disputed) {
+			const decided = Math.max(floor, state.resolvedMinor ?? 0);
+			expect(reserved, `${label}: reserved ${id}`).toBe(Math.max(0, view.requestedMinor - decided));
+			expect(state.claimMinor, `${label}: stored claim ${id}`).toBeGreaterThanOrEqual(
+				state.floorMinor,
+			);
+		}
+		const decidedHere = step.kind === "decide" && step.id === id && applied;
+		// While a dispute stands only the operator moves its floor; claim and reservation only grow.
+		if (was?.disputed && state?.disputed && !decidedHere) {
+			expect(state.floorMinor, `${label}: frozen floor ${id}`).toBe(was.floorMinor);
+			expect(state.claimMinor, `${label}: frozen claim ${id}`).toBeGreaterThanOrEqual(
+				was.claimMinor,
+			);
+			expect(reserved, `${label}: frozen reservation ${id}`).toBeGreaterThanOrEqual(
+				previous ? reservedOf(previous) : 0,
+			);
+			expect(state.generation !== was.generation, `${label}: generation of ${id}`).toBe(
+				state.claimMinor > was.claimMinor,
+			);
+			if (state.generation !== was.generation) coverage.extended++;
+			else coverage.frozenSteps++;
+		}
+		if (was?.disputed && !state?.disputed) {
+			expect(decidedHere, `${label}: release of ${id} by ${step.kind}`).toBe(true);
+			if (step.kind === "decide")
+				expect(step.generation, `${label}: released generation ${id}`).toBe(was.generation);
+		}
+		if (!currentOmission(previous) && currentOmission(entry))
+			expect(
+				(step.kind === "read" && step.whole) || step.kind === "lift" || step.kind === "agree",
+				`${label}: omission of ${id} by ${step.kind}`,
+			).toBe(true);
+		// Opposite finals of one amount freeze a refund that has no earlier decision or larger claim.
+		const ops = "ops" in step ? (step.ops.get(id) ?? []) : [];
+		const succeeded = ops.filter((op) => op.state === "succeeded").map((op) => op.amountMinor);
+		const failed = ops.filter((op) => op.state === "failed").map((op) => op.amountMinor);
+		const opposite = succeeded.some((amount) => amount > 0 && failed.includes(amount));
+		if (
+			opposite &&
+			was?.resolvedMinor === undefined &&
+			view.requestedMinor === Math.max(...succeeded) &&
+			Math.max(...succeeded) >
+				(was?.floorMinor ?? settledMinor(previous ? refundView(previous) : view))
+		) {
+			expect(state?.disputed, `${label}: opposite finals freeze ${id}`).toBe(true);
+			coverage.oppositeFrozen++;
+		}
+	}
+	if (step.kind === "decide" && applied) {
+		const previous = refundEntry(prior, step.id);
+		const was = previous?.money;
+		const omission = currentOmission(previous);
+		const reservedBefore = previous ? reservedOf(previous) : 0;
+		if (was?.disputed) {
+			expect(step.generation, `${label}: dispute decision generation`).toBe(was.generation);
+			const claim = refundView(previous as RefundEntry).requestedMinor;
+			expect(step.amount, `${label}: dispute decision range`).toBeGreaterThanOrEqual(
+				was.floorMinor,
+			);
+			expect(step.amount, `${label}: dispute decision range`).toBeLessThanOrEqual(claim);
+			expect(refundEntry(ledger, step.id)?.money?.floorMinor, `${label}: decided floor`).toBe(
+				step.amount,
+			);
+			coverage.disputeDecisions++;
+		} else if (omission) {
+			expect(step.generation, `${label}: omission decision generation`).toBe(omission.generation);
+			expect(step.amount, `${label}: omission decision amount`).toBe(was?.floorMinor ?? 0);
+			coverage.omissionDecisions++;
+		} else {
+			expect(step.generation, `${label}: partial decision generation`).toBeUndefined();
+			expect(reservedBefore, `${label}: partial decision on reserving refund`).toBeGreaterThan(0);
+			expect(step.amount, `${label}: partial decision amount`).toBeGreaterThan(0);
+			coverage.partialDecisions++;
+		}
+	}
+	// Callback totals never decrease, except a capture correction the operator decided.
+	expect(after.refundedAmountMinor, `${label}: refunded total`).toBe(floorSum);
+	const owed = readCallbacks(after.callbacks).owed;
+	for (const callback of owed.slice(seen.callbacks)) {
+		const totals = callback.totals;
+		expect(totals.refundedAmountMinor, `${label}: refund callback totals`).toBeGreaterThanOrEqual(
+			seen.totals,
+		);
+		if (totals.capturedAmountMinor < seen.captured) {
+			expect(step.kind, `${label}: captured total went down`).toBe("captureDecide");
+			expect(callback.type === "captured" && callback.correction, `${label}: correction`).toBe(
+				true,
+			);
+			coverage.corrections++;
+		}
+		seen.totals = totals.refundedAmountMinor;
+		seen.captured = totals.capturedAmountMinor;
+	}
+	seen.callbacks = owed.length;
+	if (owed.length > 0)
+		expect(owed.at(-1)?.totals.refundedAmountMinor, `${label}: last totals`).toBe(floorSum);
+	// A disputed booking never rises; agreement at the proven amount or a decision clears it.
+	const disputed = ledger.discrepancy?.captures?.[PAYMENT];
+	const wasDisputed = prior.discrepancy?.captures?.[PAYMENT];
+	const booked = bookedCapture(ledger);
+	const priorBooked = bookedCapture(prior);
+	if (disputed && wasDisputed)
+		expect(booked, `${label}: disputed capture booking`).toBeLessThanOrEqual(
+			Math.max(wasDisputed.provenMinor, priorBooked),
+		);
+	const spendable = disputed ? Math.min(booked, disputed.provenMinor) : booked;
+	expect(refundableMinor(after), `${label}: capacity`).toBeLessThanOrEqual(
+		Math.max(0, spendable - floorSum - reservedSum),
+	);
+	if (wasDisputed && !disputed) {
+		if (step.kind === "agree") {
+			expect(step.agreed, `${label}: agreed at the proven amount`).toBe(wasDisputed.provenMinor);
+			expect([priorBooked, booked], `${label}: clearing books nothing new`).toEqual([
+				wasDisputed.provenMinor,
+				wasDisputed.provenMinor,
+			]);
+			coverage.agreedCleared++;
+		} else {
+			expect(step.kind, `${label}: capture dispute released by ${step.kind}`).toBe("captureDecide");
+			if (step.kind === "captureDecide") {
+				expect(step.generation, `${label}: capture decision generation`).toBe(
+					captureGeneration(prior.discrepancy as NonNullable<Ledger["discrepancy"]>, wasDisputed),
+				);
+				expect(step.amount, `${label}: capture decision range`).toBeGreaterThanOrEqual(
+					wasDisputed.provenMinor,
+				);
+				expect(step.amount, `${label}: capture decision range`).toBeLessThanOrEqual(
+					wasDisputed.claimedMinor,
+				);
+				expect(booked, `${label}: decided capture booked`).toBe(step.amount);
+				coverage.captureDecisions++;
+			}
+		}
+	}
+	if (wasDisputed && disputed && step.kind === "agree") coverage.agreedRefused++;
+	for (const id of REFUND_IDS) {
+		const entry = refundEntry(ledger, id);
+		if (!entry) continue;
+		seen.floors.set(id, entry.money?.floorMinor ?? settledMinor(refundView(entry)));
+		seen.settled.set(id, settledMinor(refundView(entry)));
+	}
+}
+
+/** How often each path ran across all sequences, so the model provably exercised it. */
+const coverage = {
+	disputes: 0,
+	frozenSteps: 0,
+	extended: 0,
+	oppositeFrozen: 0,
+	disputeDecisions: 0,
+	omissionDecisions: 0,
+	partialDecisions: 0,
+	refusedDecisions: 0,
+	omitted: 0,
+	lifts: 0,
+	acknowledged: 0,
+	captureDisputes: 0,
+	agreedCleared: 0,
+	agreedRefused: 0,
+	captureDecisions: 0,
+	corrections: 0,
+};
+
+function tally(before: OrderRecord, after: OrderRecord, step: Step, applied: boolean): void {
+	const prior = readLedger(before.appliedOperations);
+	const ledger = readLedger(after.appliedOperations);
+	for (const id of REFUND_IDS) {
+		const was = refundEntry(prior, id);
+		const now = refundEntry(ledger, id);
+		if (!was?.money?.disputed && now?.money?.disputed) coverage.disputes++;
+		if (!currentOmission(was) && currentOmission(now)) coverage.omitted++;
+		if (!was?.money?.acknowledged && now?.money?.acknowledged) coverage.acknowledged++;
+	}
+	if (step.kind === "decide" && !applied) coverage.refusedDecisions++;
+	if (step.kind === "lift" && prior.discrepancy && !ledger.discrepancy) coverage.lifts++;
+	if (!prior.discrepancy?.captures?.[PAYMENT] && ledger.discrepancy?.captures?.[PAYMENT])
+		coverage.captureDisputes++;
+}
+
+function runSequence(seed: number, steps: number): number {
+	const next = random(seed);
+	const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)] as T;
+	let row = freshRow(next() < 0.5 ? 1000 : 600);
+	const seen: Observed = {
+		floors: new Map(),
+		settled: new Map(),
+		totals: 0,
+		captured: row.capturedAmountMinor,
+		callbacks: readCallbacks(row.callbacks).owed.length,
+	};
+	const generations: string[] = [];
+	let generated = 0;
+	const mint = () => `g${seed}-${++generated}`;
+	let ran = 0;
+	for (let n = 0; n < steps; n++) {
+		const before = row;
+		const label = `seed ${seed} step ${n}`;
+		const roll = next();
+		let step: Step;
+		let applied = false;
+		const ledger = readLedger(row.appliedOperations);
+		for (const id of REFUND_IDS) {
+			const generation = refundEntry(ledger, id)?.money?.generation;
+			if (generation) generations.push(generation);
+		}
+		try {
+			if (roll < 0.4) {
+				const complete = next() < 0.6;
+				const copies = REFUND_IDS.flatMap((id) => {
+					const copy = randomCopy(next, id);
+					return copy ? [copy] : [];
+				});
+				const remote = snapshot(row, copies, complete, next);
+				const detailOps = REFUND_IDS.flatMap((id) => {
+					if (next() < 0.5) return [];
+					const copy = randomCopy(next, id);
+					if (!copy) return [];
+					const { disputed: _flag, ...plain } = copy;
+					return [plain];
+				});
+				// A refund read that failed keeps the pass from being complete as a whole.
+				const unread = next() < 0.15;
+				const whole = complete && !copies.some((copy) => copy.disputed) && !unread;
+				step = { kind: "read", whole, ops: copiesById(copies, detailOps) };
+				row = write(row, [
+					...snapshotFacts(row, remote, {
+						planned: readLedger(row.appliedOperations),
+						complete: whole,
+					}),
+					...detailOps.map((op) => operationFact(row, op)),
+				]);
+			} else if (roll < 0.6) {
+				const id = pick(REFUND_IDS);
+				const entry = refundEntry(ledger, id);
+				const money = entry?.money;
+				const current = money?.disputed
+					? money.generation
+					: currentOmission(entry)
+						? money?.generation
+						: undefined;
+				const choice = next();
+				const generation =
+					choice < 0.6
+						? current
+						: choice < 0.75 && generations.length > 0
+							? pick(generations)
+							: choice < 0.85
+								? "stale-generation"
+								: undefined;
+				// An omitted refund settles exactly its floor: offered often, so the path runs.
+				const amount =
+					currentOmission(entry) && next() < 0.6
+						? (money?.floorMinor ?? 0)
+						: pick([0, 50, 100, 125, 200, 250]);
+				step = { kind: "decide", id, amount, generation };
+				try {
+					const result = decideRefund(
+						ledger,
+						provider,
+						id,
+						amount,
+						{ actor: "model", generation },
+						mint,
+					);
+					if (result.ledger) {
+						applied = true;
+						row = write({ ...row, appliedOperations: writeLedger(result.ledger) }, []);
+					}
+				} catch {
+					// A refused decision changes nothing.
+				}
+			} else if (roll < 0.7) {
+				const copies = REFUND_IDS.flatMap((id) => {
+					const copy = randomCopy(next, id);
+					return copy && !copy.disputed ? [copy] : [];
+				});
+				step = { kind: "lift", ops: copiesById(copies) };
+				const block = ledger.discrepancy;
+				if (block)
+					row = write(
+						row,
+						snapshotFacts(row, snapshot(row, copies, true, next), {
+							planned: readLedger(row.appliedOperations),
+							complete: true,
+						}),
+						provider,
+						{
+							...options,
+							clearsDiscrepancy: block.generation,
+							coveredCaptures: new Set(),
+							resolution: {
+								id: mint(),
+								generation: block.generation,
+								blockReason: block.reason,
+								reason: "model lift",
+								actor: "model",
+								resolvedAt: new Date(0).toISOString(),
+							},
+						},
+					);
+			} else if (roll < 0.78) {
+				const copies = REFUND_IDS.flatMap((id) => {
+					const copy = randomCopy(next, id);
+					return copy && !copy.disputed ? [copy] : [];
+				});
+				step = { kind: "verify", ops: copiesById(copies) };
+				row = write(
+					row,
+					copies.map((copy) => operationFact(row, copy)),
+				);
+			} else if (roll < 0.86) {
+				step = { kind: "conflict" };
+				const booked = bookedCapture(ledger);
+				// Sometimes the order booked more before the conflict was seen.
+				const proven = next() < 0.3 ? Math.max(100, booked - 200) : booked;
+				const claimed = Math.min(10000, booked + pick([400, 900]));
+				ledger.discrepancy = {
+					reason: "capture copies disagree",
+					observedAt: new Date(0).toISOString(),
+					generation: mint(),
+					...ledger.discrepancy,
+					captures: {
+						...ledger.discrepancy?.captures,
+						[PAYMENT]: { provenMinor: proven, claimedMinor: claimed, generation: mint() },
+					},
+				};
+				row = write({ ...row, appliedOperations: writeLedger(ledger) }, [
+					{ kind: "captured", id: PAYMENT, amountMinor: claimed, currency: "SAR" },
+				]);
+			} else if (roll < 0.94) {
+				const disputed = ledger.discrepancy?.captures?.[PAYMENT];
+				const agreed = disputed
+					? next() < 0.6
+						? disputed.provenMinor
+						: disputed.claimedMinor
+					: bookedCapture(ledger);
+				step = { kind: "agree", agreed };
+				const remote = {
+					...snapshot(row, [], true, next, agreed),
+					corroboratedCaptures: [PAYMENT],
+				};
+				const facts = snapshotFacts(row, remote, {
+					planned: readLedger(row.appliedOperations),
+					complete: true,
+				});
+				const block = ledger.discrepancy;
+				let extra: Partial<ReduceOptions> = {};
+				if (block) {
+					// The verdict reconciliation would reach for this pass.
+					const committed = cloneLedger(ledger);
+					bookCapture(committed, CAPTURE_KEY, PAYMENT, agreed, {
+						now: new Date(),
+						mint: randomUUID,
+					});
+					const verdict = passVerdict(block, {
+						details: new Map(),
+						snapshot: remote,
+						readsRefunds: true,
+						captures: new Map([[PAYMENT, bookedCapture(committed)]]),
+					});
+					if (verdictCovers(verdict))
+						extra = {
+							clearsDiscrepancy: block.generation,
+							coveredCaptures: new Set(
+								Object.keys(block.captures ?? {}).filter(
+									(id) => !(verdict.captures ?? []).includes(id),
+								),
+							),
+						};
+				}
+				row = write(row, facts, provider, { ...options, ...extra });
+			} else {
+				const disputed = ledger.discrepancy?.captures?.[PAYMENT];
+				const block = ledger.discrepancy;
+				const current = block && disputed ? captureGeneration(block, disputed) : undefined;
+				const generation = next() < 0.8 ? current : "stale-generation";
+				const amount = disputed
+					? pick([
+							disputed.provenMinor,
+							disputed.claimedMinor,
+							Math.round((disputed.provenMinor + disputed.claimedMinor) / 2),
+							disputed.provenMinor - 50,
+							disputed.claimedMinor + 50,
+						])
+					: bookedCapture(ledger);
+				step = { kind: "captureDecide", amount, generation };
+				try {
+					const result = decideCapture(
+						ledger,
+						provider,
+						PAYMENT,
+						amount,
+						{ actor: "model", generation },
+						mint,
+					);
+					if (result.ledger) {
+						applied = true;
+						row = write({ ...row, appliedOperations: writeLedger(result.ledger) }, []);
+					}
+				} catch {
+					// A refused decision changes nothing.
+				}
+			}
+		} catch (error) {
+			// The reducer refuses refunds beyond the capture: the order stays as it was.
+			if (!(error instanceof Error)) throw error;
+			row = before;
+			continue;
+		}
+		check(label, before, row, step, seen, applied);
+		tally(before, row, step, applied);
+		ran++;
+	}
+	return ran;
+}
+
+describe("seeded model of the per-refund money state", () => {
+	it("keeps every money invariant across randomized sequences", () => {
+		const SEQUENCES = 4000;
+		const STEPS = 14;
+		let steps = 0;
+		for (let seed = 1; seed <= SEQUENCES; seed++) steps += runSequence(seed, STEPS);
+		// Refused reads are skipped, so slightly fewer steps run.
+		expect(steps).toBeGreaterThan(SEQUENCES * STEPS * 0.5);
+		for (const [path, count] of Object.entries(coverage))
+			expect(count, `model coverage of ${path}`).toBeGreaterThan(20);
+	}, 300_000);
+});
+
+const refundOp = (
+	state: NonNullable<PaymentMoneyOperation["state"]>,
+	amountMinor: number,
+): PaymentMoneyOperation => ({ kind: "refunded", id: "r1", currency: "SAR", amountMinor, state });
+
+/** The expected balances and callback deltas come from the generated inputs, not the ledger. */
+function balances(row: OrderRecord, floor: number, reserved: number, seed: number) {
+	const callbacks = readCallbacks(row.callbacks).owed;
+	const deltas = callbacks.reduce((sum, c) => sum + (c.type === "refunded" ? c.amountMinor : 0), 0);
+	expect([row.refundedAmountMinor, row.pendingRefundAmountMinor, deltas], `seed ${seed}`).toEqual([
+		floor,
+		reserved,
+		floor,
+	]);
+}
+
+for (const path of [
+	"stale refund plan",
+	"contested failure after decision",
+	"verification with opposite attachment",
+	"stale capture plan",
+] as const) {
+	it(path, () => {
+		for (let seed = 1; seed <= 96; seed++) {
+			const next = random(seed);
+			const claim = 50 + Math.floor(next() * 100);
+			const growth = claim + 1 + Math.floor(next() * 200);
+			let row = freshRow(1000);
+			const read = (ops: PaymentMoneyOperation[], plan = readLedger(row.appliedOperations)) =>
+				snapshotFacts(row, snapshot(row, ops, true, next), {
+					planned: plan,
+					complete: !ops.some((o) => o.disputed),
+				});
+			const attached = (op: PaymentMoneyOperation) =>
+				snapshotFacts(row, snapshot(row, [op], true, next));
+			if (path === "verification with opposite attachment") {
+				const success = refundOp("succeeded", claim);
+				const failure = refundOp("failed", claim);
+				const reverse = next() < 0.5;
+				row = write(row, [
+					...attached(reverse ? success : failure),
+					operationFact(row, reverse ? failure : success),
+				]);
+				balances(row, 0, claim, seed);
+			} else if (path === "stale capture plan") {
+				const plan = readLedger(row.appliedOperations);
+				const statement = snapshot(row, [], true, next);
+				statement.operations = [
+					{ kind: "captured", id: PAYMENT, currency: "SAR", amountMinor: 1000 + growth },
+				];
+				statement.capturedAmountMinor = 1000 + growth;
+				const facts = snapshotFacts(row, statement, { planned: plan, complete: true });
+				const blocked = readLedger(row.appliedOperations);
+				blocked.discrepancy = {
+					generation: "new",
+					observedAt: new Date(0).toISOString(),
+					reason: "different gross captures",
+					captures: { [PAYMENT]: { provenMinor: 1000, claimedMinor: 1000 + growth } },
+				};
+				row = write({ ...row, appliedOperations: writeLedger(blocked) }, facts);
+				expect(row.capturedAmountMinor, `seed ${seed}`).toBe(1000);
+			} else {
+				const contested = { ...refundOp("pending", claim), disputed: true as const };
+				row = write(row, [...read([contested]), operationFact(row, refundOp("failed", growth))]);
+				balances(row, 0, claim, seed);
+				const plan = readLedger(row.appliedOperations);
+				if (path === "stale refund plan") {
+					const stale = read([refundOp("failed", claim)], plan);
+					row = write(row, [
+						...attached(refundOp("pending", growth)),
+						operationFact(row, refundOp("succeeded", growth)),
+					]);
+					row = write(row, stale);
+					balances(row, 0, growth, seed);
+				} else {
+					const entry = plan.entries["fake:refunded:r1"];
+					if (entry?.kind !== "refunded" || !entry.money?.disputed)
+						throw new Error("missing generated dispute");
+					const floor = Math.floor(next() * claim);
+					const result = decideRefund(plan, provider, "r1", floor, {
+						actor: "review",
+						disputeGeneration: entry.money.generation,
+					});
+					if (!result.ledger) throw new Error("expected decision to commit");
+					row = write({ ...row, appliedOperations: writeLedger(result.ledger) }, []);
+					balances(row, floor, 0, seed);
+					row = write(row, read([refundOp("pending", growth)]));
+					balances(row, floor, growth - claim, seed);
+				}
+			}
+		}
+	});
+}

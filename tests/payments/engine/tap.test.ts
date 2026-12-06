@@ -4,7 +4,6 @@ import { adapterInstance, sar } from "../_harness";
 import { type TapApiOptions, tapApi } from "../_tap-api";
 import { fixture } from "../providers/tap/helpers";
 
-/** The SAR recordings (chg_TS03A4120261937Bm420212603, 10.50 SAR) behind the plugin. */
 async function tapEngine(
 	options: TapApiOptions & {
 		amountMinor?: number;
@@ -115,8 +114,7 @@ describe("Tap through the engine", () => {
 		const foreign = api.refundOnProvider(2, { merchant: "dashboard" });
 		await refresh();
 		expect(commands()[0]).toMatchObject({ state: "pending" });
-		// Past the in-flight grace and inside Tap's idempotency window, the identical request is
-		// replayed; it creates ours.
+		// Past the in-flight grace and inside Tap's idempotency window, the same request creates ours.
 		api.onRefund = null;
 		t.ageCommands();
 		const retry = await refund("2.00", "local-command");
@@ -150,20 +148,6 @@ describe("Tap through the engine", () => {
 		expect(limited.body.code).toBe("PROVIDER_RATE_LIMITED");
 	});
 
-	it("delivers onDeclined once when Tap declines at create", async () => {
-		const { api, t, start, refresh } = await tapEngine({
-			create: "charge-declined-at-create-knet",
-			amountMinor: 1000,
-			currency: "KWD",
-		});
-		const res = await start("gccpay-src-src_kw.knet");
-		expect(res.status, JSON.stringify(res.body)).toBe(200);
-		expect(res.body).toMatchObject({ outcome: "closed", status: "declined" });
-		expect(api.charges.size).toBe(1);
-		await refresh();
-		expect(t.callbacksOf("onDeclined")).toHaveLength(1);
-	});
-
 	it("keeps the return token and hosted page out of every persisted row", async () => {
 		const { api, t, start } = await tapEngine();
 		const started = await start();
@@ -177,19 +161,14 @@ describe("Tap through the engine", () => {
 		expect(persisted).not.toContain("checkout.tap.company");
 	});
 
-	it("answers paid for a charge Tap captured at creation", async () => {
-		const { t, start } = await tapEngine({ create: "charge-captured-sar" });
+	it("answers paid for a charge Tap captured at creation, and stores no return token", async () => {
+		const { api, t, start } = await tapEngine({ create: "charge-captured-sar" });
 		const res = await start("gccpay-captured-at-create");
 		expect(res.status, JSON.stringify(res.body)).toBe(200);
 		expect(res.body).toMatchObject({ outcome: "paid", status: "fully_captured" });
 		expect(res.body.checkoutUrl).toBeUndefined();
 		expect(t.orderRow().capturedAmountMinor).toBe(1050);
 		expect(t.callbacksOf("onCaptured")).toHaveLength(1);
-	});
-
-	it("stores no return token when Tap captures the charge at creation", async () => {
-		const { api, t, start } = await tapEngine({ create: "charge-captured-sar" });
-		await start("gccpay-captured-at-create");
 		const sent = api.requests.find((r) => r.path === "/v2/charges")?.body as {
 			redirect: { url: string };
 		};
@@ -234,7 +213,6 @@ describe("Tap through the engine", () => {
 		api.show("charge-cancelled", cancelled.id);
 		await refresh();
 		expect(t.orderRow().status).toBe("canceled");
-		// The cancellation webhook arrives while the retry is answered; nothing is created.
 		const recorded = api.webhook("charge-cancelled");
 		const [second, delivered] = await Promise.all([start(), deliver(recorded)]);
 		expect(delivered.status).toBe(200);
@@ -313,11 +291,9 @@ describe("Tap create results with no payer page", () => {
 		expect(res.status, JSON.stringify(res.body)).toBe(200);
 		expect(res.body).toMatchObject({ outcome: "closed", status: "declined" });
 		expect(res.body).not.toHaveProperty("checkoutUrl");
-		// The same request again answers the same, without a second charge.
 		expect((await start("gccpay-src-src_kw.knet")).body).toMatchObject({ outcome: "closed" });
 		expect(t.orderRow()).toMatchObject({ status: "declined" });
 		expect(t.callbacksOf("onDeclined")).toHaveLength(1);
-		// A later read of the same charge records nothing new.
 		expect((await refresh()).status).toBe(200);
 		expect(t.callbacksOf("onDeclined")).toHaveLength(1);
 		expect(api.charges.size).toBe(1);
@@ -373,8 +349,7 @@ describe("Tap deadlines never grow through the engine", () => {
 		const created = Number((api.render(api.lastId()).transaction as { created: string }).created);
 		const deadline = created + 5 * MINUTE;
 		expect(new Date(t.orderRow().expiresAt as Date).getTime()).toBe(deadline);
-		// Tap lets merchants edit charge metadata: later reads carry neither the record nor an
-		// expiry, so the adapter can only assume Tap's 30-minute default.
+		// Merchants can edit charge metadata: later reads lose the record and the expiry.
 		api.patch((charge) => {
 			const { gcc_expiry_minutes: _dropped, ...rest } = charge.metadata as Record<string, string>;
 			charge.metadata = rest;

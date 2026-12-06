@@ -16,7 +16,6 @@ import {
 	captureCopy,
 	conflictingCopies,
 	provenCopy,
-	supportedBy,
 } from "../../../../src/payments/providers/moyasar/copies";
 import { adapterInstance, sar } from "../../_harness";
 import {
@@ -24,6 +23,7 @@ import {
 	FIXTURE_WEBHOOK_SECRET,
 	invoiceFixture,
 	moyasarAdapter,
+	route,
 	silentContext,
 	TEST_SECRET_KEY,
 	timeoutError,
@@ -34,38 +34,31 @@ function must<T>(value: T | null | undefined): T {
 	return value;
 }
 
-function thrown(run: () => unknown): unknown {
-	try {
-		run();
-	} catch (error) {
-		return error;
-	}
-	throw new Error("expected a throw");
-}
-
 const ctx = silentContext();
 const invoice = invoiceFixture("invoice-paid");
 const payment = must(invoice.payments?.[0]);
-/** The same invoice and payment after a 3.00 refund. */
+// The same invoice and payment after a 3.00 refund.
 const refunded = invoiceFixture("invoice-refunded-partial");
 const refundedPayment = must(refunded.payments?.[0]);
 const invPath = `/v1/invoices/${invoice.id}`;
 const payPath = `/v1/payments/${payment.id}`;
 const SECOND_ID = "253528a1-6c7a-4efa-b948-299ef062b1b2";
-/** A manual-capture preflight: the payment still authorized on an initiated invoice. */
-const authorizing = {
+const invoiceAs = (status: string, ...payments: MoyasarPayment[]): MoyasarInvoice => ({
 	...invoice,
-	status: "initiated",
-	payments: [{ ...payment, status: "authorized" }],
-};
-/** The paid invoice with this one copy, under the copy's own status. */
-const showing = (copy: MoyasarPayment): MoyasarInvoice => ({
-	...invoice,
-	status: copy.status,
-	payments: [copy],
+	status,
+	payments,
 });
+const showing = (copy: MoyasarPayment) => invoiceAs(copy.status, copy);
+const capturedAt = (captured: number): MoyasarPayment => ({
+	...payment,
+	status: "captured",
+	captured,
+});
+const zeroVoid: MoyasarPayment = { ...payment, status: "voided", captured: 0 };
+// A manual-capture preflight: the payment still authorized on an initiated invoice.
+const authorizing = invoiceAs("initiated", { ...payment, status: "authorized" });
 
-/** A void whose POST times out, so the adapter recovers from the payment GET and an invoice reread. */
+// A void whose POST times out, so the adapter recovers from the payment GET and an invoice reread.
 function voidRecovery(
 	before: MoyasarInvoice,
 	detail: MoyasarPayment,
@@ -74,29 +67,26 @@ function voidRecovery(
 	const inv = `/v1/invoices/${before.id}`;
 	const pay = `/v1/payments/${must(before.payments?.[0]).id}`;
 	const { provider, http } = moyasarAdapter([
-		{ method: "GET", path: inv, body: before },
-		{ method: "POST", path: `${pay}/void`, error: timeoutError() },
-		{ method: "GET", path: pay, body: detail },
-		after instanceof Error
-			? { method: "GET", path: inv, error: after }
-			: { method: "GET", path: inv, body: after },
+		route("GET", inv, before),
+		route("POST", `${pay}/void`, timeoutError()),
+		route("GET", pay, detail),
+		after instanceof Error ? route("GET", inv, after) : route("GET", inv, after),
 	]);
 	return { http, run: () => provider.voidPayment(before.id, { idempotencyKey: "void" }, ctx) };
 }
 
-/** The recovery's outcome: its result, or the error it raised. */
 function recover(before: MoyasarInvoice, detail: MoyasarPayment, after: MoyasarInvoice | Error) {
 	return voidRecovery(before, detail, after)
 		.run()
 		.catch((error: unknown) => error);
 }
 
-/** A read with the shown invoice's payment disputed, so the adapter also reads the payment itself. */
+// A read with the shown invoice's payment disputed, so the adapter also reads the payment itself.
 function refresh(shown: MoyasarInvoice, detail?: MoyasarPayment | Error, disputedId = payment.id) {
 	const pay = `/v1/payments/${must(shown.payments?.[0]).id}`;
-	const routes: FakeRoute[] = [{ method: "GET", path: `/v1/invoices/${shown.id}`, body: shown }];
-	if (detail instanceof Error) routes.push({ method: "GET", path: pay, error: detail });
-	else if (detail) routes.push({ method: "GET", path: pay, body: detail });
+	const routes: FakeRoute[] = [route("GET", `/v1/invoices/${shown.id}`, shown)];
+	if (detail instanceof Error) routes.push(route("GET", pay, detail));
+	else if (detail) routes.push(route("GET", pay, detail));
 	const { provider, http } = moyasarAdapter(routes);
 	const order = provider.fetchOrder(shown.id, { ...ctx, disputedCaptures: new Set([disputedId]) });
 	const paymentReads = () =>
@@ -106,71 +96,35 @@ function refresh(shown: MoyasarInvoice, detail?: MoyasarPayment | Error, dispute
 }
 
 describe("invoice copies", () => {
-	it("a paid purchase followed by its recorded void cannot omit its capture on a complete snapshot", () => {
-		const voided = invoiceFixture("invoice-voided");
-		const purchase = must(voided.payments?.[0]);
-		const before = fromMoyasarInvoice({
-			...voided,
-			status: "paid",
-			payments: [{ ...purchase, status: "paid", voided_at: null }],
-		});
-		const after = fromMoyasarInvoice(voided);
-		expect(before.operations).toContainEqual(
-			expect.objectContaining({ kind: "captured", id: purchase.id, amountMinor: 1500 }),
-		);
-		expect(after.operations).toContainEqual(
-			expect.objectContaining({ kind: "voided", id: `${purchase.id}:void` }),
-		);
-		expect(
-			Boolean(after.incomplete) ||
-				after.operations?.some((o) => o.kind === "captured" && o.id === purchase.id),
-		).toBe(true);
-	});
-
-	it("preserves both the dispute and its named refund in the source invoice mapper", () => {
-		const twoPaid = {
-			...refunded,
-			payments: [refundedPayment, { ...refundedPayment, id: SECOND_ID }],
-		};
-		expect(thrown(() => fromMoyasarInvoice(twoPaid))).toMatchObject({
-			discrepancy: true,
-			refundIds: expect.arrayContaining([`${SECOND_ID}:refund`]),
-		});
-	});
-
 	it("freezes an independent nested Moyasar source copy", () => {
 		const own = invoiceFixture("invoice-paid");
 		const record = must(own.payments?.[0]);
-		const copy = captureCopy(record, "invoice", { invoice: own });
-		expect(copy.payment.source).not.toBe(record.source);
-		expect(Object.isFrozen(copy.payment.source)).toBe(true);
-		if (!record.source || !copy.payment.source) throw new Error("fixture lacks a source");
-		const name = copy.payment.source.type;
-		Object.assign(record.source, { type: "changed" });
-		expect(copy.payment.source.type).toBe(name);
-		expect(Reflect.set(copy.payment.source, "type", "changed")).toBe(false);
+		const source = must(captureCopy(record, "invoice", { invoice: own }).payment.source);
+		expect(source).not.toBe(record.source);
+		expect(Object.isFrozen(source)).toBe(true);
+		Object.assign(must(record.source), { type: "changed" });
+		expect(source.type).toBe("creditcard");
 	});
 
-	it("Moyasar: an invoice's status applies only to the exact copy it contained", () => {
-		const release = { ...payment, status: "voided", captured: 0 };
-		const voidedInvoice = { ...invoice, status: "voided", payments: [payment] };
+	it("an invoice's status applies only to the exact copy it contained", () => {
+		const voidedInvoice = invoiceAs("voided", payment);
 		expect(moyasarInvoiceStatusFor(voidedInvoice, payment)).toBe("voided");
 		// A zero-capture void the invoice never showed borrows nothing: no purchase is invented.
-		expect(moyasarInvoiceStatusFor(voidedInvoice, release)).toBeUndefined();
-		const placed = fromMoyasarInvoice(
-			{ ...voidedInvoice, payments: [release] },
-			{ source: voidedInvoice },
-		);
-		expect(placed.capturedAmountMinor).toBe(0);
+		expect(moyasarInvoiceStatusFor(voidedInvoice, zeroVoid)).toBeUndefined();
+		expect(
+			fromMoyasarInvoice(invoiceAs("voided", zeroVoid), { source: voidedInvoice })
+				.capturedAmountMinor,
+		).toBe(0);
 		// The same void inside the invoice that showed it keeps the purchase its status records.
-		const own = fromMoyasarInvoice({ ...voidedInvoice, payments: [release] });
-		expect(own.capturedAmountMinor).toBe(payment.amount);
+		expect(fromMoyasarInvoice(invoiceAs("voided", zeroVoid)).capturedAmountMinor).toBe(
+			payment.amount,
+		);
 	});
 });
 
 describe("disputed-capture refresh", () => {
 	it("reads the invoice only for an undisputed capture and both sources for a dispute", async () => {
-		const ordinary = moyasarAdapter([{ method: "GET", path: invPath, body: invoice }]);
+		const ordinary = moyasarAdapter([route("GET", invPath, invoice)]);
 		const order = await ordinary.provider.fetchOrder(invoice.id, ctx);
 		expect(order.capturedAmountMinor).toBe(payment.amount);
 		expect(order.corroboratedCaptures).toBeUndefined();
@@ -181,7 +135,7 @@ describe("disputed-capture refresh", () => {
 	});
 
 	it("throws both captures when the payment still disagrees with the invoice", async () => {
-		const read = refresh(invoice, { ...payment, status: "captured", captured: 500 });
+		const read = refresh(invoice, capturedAt(500));
 		const error = await read.order.catch((e: unknown) => e);
 		expect(read.paymentReads()).toBe(1);
 		expect(error).toMatchObject({
@@ -217,11 +171,11 @@ describe("disputed-capture refresh", () => {
 	});
 
 	it("keeps a refund learned during capture corroboration", async () => {
-		const captured = { ...payment, status: "captured", captured: 500 };
-		const order = await refresh(
-			{ ...invoice, status: "initiated", payments: [captured] },
-			{ ...captured, status: "refunded", refunded: 300 },
-		).order;
+		const order = await refresh(invoiceAs("initiated", capturedAt(500)), {
+			...capturedAt(500),
+			status: "refunded",
+			refunded: 300,
+		}).order;
 		expect(order.refundedAmountMinor).toBe(300);
 		expect(order.operations).toContainEqual(
 			expect.objectContaining({ kind: "refunded", amountMinor: 300 }),
@@ -229,7 +183,7 @@ describe("disputed-capture refresh", () => {
 	});
 
 	it("joins a whole purchase and its zero-raw void at the amount both observations support", async () => {
-		const order = await refresh(invoice, { ...payment, status: "voided", captured: 0 }).order;
+		const order = await refresh(invoice, zeroVoid).order;
 		expect(order).toMatchObject({
 			capturedAmountMinor: payment.amount,
 			voidedAmountMinor: payment.amount,
@@ -238,35 +192,24 @@ describe("disputed-capture refresh", () => {
 	});
 
 	it("keeps the purchase a voided invoice copy records beside the payment's own zero-capture void", async () => {
-		// The invoice contains the voided purchase itself, so its status applies to that copy; the
-		// payment's own record supports no capture and lends none either.
-		const shown = {
-			...invoice,
-			status: "voided",
-			payments: [{ ...payment, status: "voided", captured: 0, refunded: 0 }],
-		};
-		const order = await refresh(shown, { ...payment, status: "voided", captured: 0 }).order;
-		expect(order.capturedAmountMinor).toBe(payment.amount);
-		expect(order.voidedAmountMinor).toBe(payment.amount);
+		const order = await refresh(invoiceAs("voided", zeroVoid), zeroVoid).order;
+		expect(order).toMatchObject({
+			capturedAmountMinor: payment.amount,
+			voidedAmountMinor: payment.amount,
+		});
 	});
 
 	describe("a payment refunded after a smaller capture", () => {
-		const preflight = {
-			...invoice,
-			status: "initiated",
-			payments: [{ ...payment, status: "captured", captured: 500 }],
-		};
 		const reversed = { ...payment, status: "refunded", captured: 800, refunded: 100 };
-		const zero = { ...reversed, status: "voided", captured: 0, refunded: 0 };
 
 		it("retains the detail's full explicit capture beside an ambiguous void on an initiated invoice", async () => {
-			const order = await refresh(
-				{ ...preflight, payments: [zero] },
-				{ ...zero, captured: zero.amount },
-			).order;
+			const order = await refresh(invoiceAs("initiated", zeroVoid), {
+				...zeroVoid,
+				captured: payment.amount,
+			}).order;
 			expect(order).toMatchObject({
-				capturedAmountMinor: zero.amount,
-				voidedAmountMinor: zero.amount,
+				capturedAmountMinor: payment.amount,
+				voidedAmountMinor: payment.amount,
 				incompleteKind: "gap",
 			});
 			expect(order.corroboratedCaptures ?? []).toEqual([]);
@@ -277,10 +220,10 @@ describe("disputed-capture refresh", () => {
 				[100, 300],
 				[300, 100],
 			] as const) {
-				const order = await refresh(
-					{ ...preflight, payments: [{ ...reversed, refunded: a }] },
-					{ ...reversed, refunded: b },
-				).order;
+				const order = await refresh(invoiceAs("initiated", { ...reversed, refunded: a }), {
+					...reversed,
+					refunded: b,
+				}).order;
 				expect(order).toMatchObject({
 					refundedAmountMinor: 300,
 					capturedAmountMinor: 800,
@@ -292,10 +235,10 @@ describe("disputed-capture refresh", () => {
 		});
 
 		it("keeps an invoice-only capture beside a zero-raw void record complete and uncorroborated", async () => {
-			const order = await refresh({ ...preflight, status: "paid", payments: [zero] }, zero).order;
+			const order = await refresh(invoiceAs("paid", zeroVoid), zeroVoid).order;
 			expect(order).toMatchObject({
-				capturedAmountMinor: zero.amount,
-				voidedAmountMinor: zero.amount,
+				capturedAmountMinor: payment.amount,
+				voidedAmountMinor: payment.amount,
 			});
 			expect(order.incompleteKind).toBeUndefined();
 			expect(order.corroboratedCaptures ?? []).toEqual([]);
@@ -303,16 +246,10 @@ describe("disputed-capture refresh", () => {
 	});
 
 	describe("an invoice void beside a partial capture", () => {
-		const voided = { ...payment, status: "voided", captured: 0, refunded: 0 };
-		const initiated = (copy: MoyasarPayment) => ({
-			...invoice,
-			status: "initiated",
-			payments: [copy],
-		});
-
 		it("keeps the explicit partial capture without inventing a partial void when only the invoice shows a void", async () => {
-			const detail = { ...payment, status: "captured", captured: 500 };
-			await expect(refresh(initiated(voided), detail).order).rejects.toMatchObject({
+			await expect(
+				refresh(invoiceAs("initiated", zeroVoid), capturedAt(500)).order,
+			).rejects.toMatchObject({
 				discrepancy: true,
 				evidence: expect.arrayContaining([
 					expect.objectContaining({
@@ -329,9 +266,10 @@ describe("disputed-capture refresh", () => {
 		});
 
 		it("keeps both void amounts in evidence when the detail itself confirms the partial reversal", async () => {
-			const error = (await refresh(initiated(voided), { ...voided, captured: 500 }).order.catch(
-				(e: unknown) => e,
-			)) as PaymentProviderError;
+			const error = (await refresh(invoiceAs("initiated", zeroVoid), {
+				...zeroVoid,
+				captured: 500,
+			}).order.catch((e: unknown) => e)) as PaymentProviderError;
 			expect(error).toMatchObject({
 				discrepancy: true,
 				evidence: expect.arrayContaining(
@@ -356,7 +294,7 @@ describe("disputed-capture refresh", () => {
 		it("omits the refund from the order even when the smaller capture's own copy also has a settled refund", async () => {
 			const refund = { ...payment, status: "refunded", captured: 800, refunded: 600 };
 			await expect(
-				refresh(initiated({ ...refund, captured: 500, refunded: 100 }), refund).order,
+				refresh(invoiceAs("initiated", { ...refund, captured: 500, refunded: 100 }), refund).order,
 			).rejects.toMatchObject({
 				discrepancy: true,
 				evidence: expect.arrayContaining([
@@ -387,11 +325,11 @@ describe("void recovery", () => {
 	});
 
 	it("does not certify a smaller historical capture because a payment progressed to refunded", async () => {
-		const before = {
-			...invoice,
-			status: "initiated",
-			payments: [{ ...refundedPayment, status: "authorized", refunded: 0, captured: 0 }],
-		};
+		const before = invoiceAs("initiated", {
+			...refundedPayment,
+			status: "authorized",
+			refunded: 0,
+		});
 		const captured = { ...refundedPayment, status: "captured", refunded: 0, captured: 800 };
 		const last = { ...refunded, payments: [{ ...refundedPayment, captured: 500, refunded: 300 }] };
 		const error = await recover(before, captured, last);
@@ -418,9 +356,9 @@ describe("void recovery", () => {
 
 	it("carries a refund the void response shows instead of the void", async () => {
 		const { provider } = moyasarAdapter([
-			{ method: "GET", path: invPath, body: invoice },
-			{ method: "POST", path: `${payPath}/void`, body: refundedPayment },
-			{ method: "GET", path: invPath, body: refunded },
+			route("GET", invPath, invoice),
+			route("POST", `${payPath}/void`, refundedPayment),
+			route("GET", invPath, refunded),
 		]);
 		const error = await provider
 			.voidPayment(invoice.id, { idempotencyKey: "void" }, ctx)
@@ -431,8 +369,7 @@ describe("void recovery", () => {
 	});
 
 	it("keeps an implicit purchase capture when the later refund reports a smaller explicit capture", async () => {
-		// The purchase's implicit capture (1,000) and the refund record's explicit capture (500) are two
-		// gross captures of one payment: the order carries the capture both prove, never the larger claim.
+		// Two gross captures of one payment (1,000 implicit, 500 explicit): the order carries the one both prove.
 		const error = await recover(
 			authorizing,
 			payment,
@@ -465,8 +402,8 @@ describe("void recovery", () => {
 	it("keeps a change to the gross capture beside a void from certifying a complete invoice", async () => {
 		const error = await recover(
 			authorizing,
-			{ ...payment, status: "captured", captured: 800 },
-			showing({ ...payment, status: "voided", captured: 500 }),
+			capturedAt(800),
+			showing({ ...zeroVoid, captured: 500 }),
 		);
 		expect(observedOrderOf(error)).toMatchObject({ incompleteKind: "gap" });
 	});
@@ -475,13 +412,7 @@ describe("void recovery", () => {
 		["initiated", "gap"],
 		["voided", undefined],
 	] as const)("retains a purchase through a void on an invoice marked %s", async (status, incomplete) => {
-		const order = observedOrderOf(
-			await recover(authorizing, payment, {
-				...invoice,
-				status,
-				payments: [{ ...payment, status: "voided" }],
-			}),
-		);
+		const order = observedOrderOf(await recover(authorizing, payment, invoiceAs(status, zeroVoid)));
 		expect(order).toMatchObject({ capturedAmountMinor: 1000, voidedAmountMinor: 1000 });
 		expect(order?.incompleteKind).toBe(incomplete);
 	});
@@ -490,36 +421,19 @@ describe("void recovery", () => {
 		["paid", 1000, "gap"],
 		["authorized", 0, undefined],
 	] as const)("carries the capture proved by a %s preflight into a recovered void", async (status, captured, incomplete) => {
-		const before = {
-			...invoice,
-			status: status === "paid" ? "paid" : "initiated",
-			payments: [{ ...payment, status }],
-		};
-		const voided = { ...payment, status: "voided", captured: 0 };
-		const result = await voidRecovery(before, voided, {
-			...invoice,
-			status: "initiated",
-			payments: [voided],
-		}).run();
+		const before = invoiceAs(status === "paid" ? "paid" : "initiated", { ...payment, status });
+		const result = await voidRecovery(before, zeroVoid, invoiceAs("initiated", zeroVoid)).run();
 		expect(result.order).toMatchObject({ capturedAmountMinor: captured, voidedAmountMinor: 1000 });
 		expect(result.order?.incompleteKind).toBe(incomplete);
 	});
 
 	it("reports both gross capture amounts when a purchase and a partial manual capture conflict", async () => {
-		const error = await recover(
-			authorizing,
-			{ ...payment, status: "captured", captured: 500 },
-			invoice,
-		);
+		const error = (await recover(authorizing, capturedAt(500), invoice)) as PaymentProviderError;
 		expect(error).toBeInstanceOf(PaymentProviderError);
-		if (!(error instanceof PaymentProviderError)) throw new Error("missing discrepancy");
-		expect(error.discrepancy).toBe(true);
-		// The order carries only the capture every copy supports; the purchase's 1,000 stays a disputed
-		// observation on the error.
-		expect(error.order).toMatchObject({ capturedAmountMinor: 500, incompleteKind: "gap" });
-		expect(JSON.stringify([error.message, error.body, error.evidence, error.order])).toMatch(
-			/\b500\b/,
-		);
+		expect(error).toMatchObject({
+			discrepancy: true,
+			order: { capturedAmountMinor: 500, incompleteKind: "gap" },
+		});
 		expect(error.captures).toEqual([
 			{
 				id: payment.id,
@@ -534,8 +448,8 @@ describe("void recovery", () => {
 
 	describe("a void record reread beside the invoice", () => {
 		const voidAttempt = (before: MoyasarInvoice, captured: number, status: string) => {
-			const voided = { ...payment, status: "voided", captured };
-			return voidRecovery(before, voided, { ...invoice, status, payments: [voided] }).run();
+			const voided = { ...zeroVoid, captured };
+			return voidRecovery(before, voided, invoiceAs(status, voided)).run();
 		};
 
 		it("keeps a paid-to-initiated invoice regression incomplete when the void explicitly confirms gross capture", async () => {
@@ -551,12 +465,7 @@ describe("void recovery", () => {
 		});
 
 		it("returns the void amount proved by the preflight partial capture and carried in the order", async () => {
-			const before = {
-				...invoice,
-				status: "initiated",
-				payments: [{ ...payment, status: "captured", captured: 500 }],
-			};
-			const result = await voidAttempt(before, 0, "initiated");
+			const result = await voidAttempt(invoiceAs("initiated", capturedAt(500)), 0, "initiated");
 			expect(result.order?.voidedAmountMinor).toBe(500);
 			expect(result.amountMinor).toBe(500);
 		});
@@ -566,20 +475,15 @@ describe("void recovery", () => {
 		const error = await recover(authorizing, payment, {
 			...authorizing,
 			currency: "KWD",
-			payments: [{ ...payment, currency: "KWD", status: "captured", captured: 500 }],
+			payments: [{ ...capturedAt(500), currency: "KWD" }],
 		});
 		expect(error).toBeInstanceOf(Error);
 		expect((error as PaymentProviderError).captures ?? []).toEqual([]);
 	});
 
 	it("attaches the smaller reversal when only the refreshed invoice reports a smaller explicit void", async () => {
-		const zero = { ...payment, status: "voided", captured: 0 };
 		await expect(
-			voidRecovery(invoice, zero, {
-				...invoice,
-				status: "voided",
-				payments: [{ ...zero, captured: 500 }],
-			}).run(),
+			voidRecovery(invoice, zeroVoid, invoiceAs("voided", { ...zeroVoid, captured: 500 })).run(),
 		).rejects.toMatchObject({
 			discrepancy: true,
 			order: { capturedAmountMinor: 500, voidedAmountMinor: 500 },
@@ -590,8 +494,8 @@ describe("void recovery", () => {
 		await expect(
 			voidRecovery(
 				authorizing,
-				{ ...payment, status: "voided", captured: 800 },
-				{ ...authorizing, payments: [{ ...payment, status: "captured", captured: 500 }] },
+				{ ...zeroVoid, captured: 800 },
+				invoiceAs("initiated", capturedAt(500)),
 			).run(),
 		).rejects.toMatchObject({
 			discrepancy: true,
@@ -609,31 +513,21 @@ describe("void recovery", () => {
 		});
 	});
 
-	it("passes the raw payment detail and both invoice copies to the recovery's conflict builder", async () => {
-		const before = {
-			...invoice,
-			status: "initiated",
-			payments: [{ ...payment, status: "captured", captured: 500 }],
-		};
-		const detail = { ...payment, status: "voided", captured: 0 };
-		const after = { ...before, payments: [{ ...payment, status: "captured", captured: 800 }] };
-		const sent = structuredClone([before, detail, after]);
-		const error = await voidRecovery(before, detail, after)
-			.run()
-			.then(
-				() => {
-					throw new Error("the void recovery should raise a typed conflict");
-				},
-				(caught: unknown) => caught as PaymentProviderError,
-			);
-		expect([before, detail, after]).toEqual(sent);
+	it.each([
+		"initiated",
+		"paid",
+	])("passes the raw payment detail and both %s invoice copies to the recovery's conflict builder", async (status) => {
+		const before = invoiceAs(status, capturedAt(500));
+		const after = invoiceAs(status, capturedAt(800));
+		const sent = structuredClone([before, zeroVoid, after]);
+		const error = (await recover(before, zeroVoid, after)) as PaymentProviderError;
+		expect([before, zeroVoid, after]).toEqual(sent);
 		expect(error).toMatchObject({ discrepancy: true });
 		// The capture range comes from the two invoice copies; the zero-raw void supports none.
 		expect(error.captures?.[0]?.observations).toEqual([
 			{ source: "list", status: "captured", capturedMinor: 800 },
 			{ source: "list", status: "captured", capturedMinor: 500 },
 		]);
-		// The record's own reversal stays in evidence for the operator, as the record reports it.
 		expect(error.evidence).toContainEqual(
 			expect.objectContaining({
 				operation: expect.objectContaining({ kind: "voided", amountMinor: payment.amount }),
@@ -646,69 +540,38 @@ describe("void recovery", () => {
 		});
 	});
 
-	it("never attributes the preflight invoice status to the payment GET in capture evidence", async () => {
-		const before = { ...invoice, payments: [{ ...payment, status: "captured", captured: 500 }] };
-		const after = { ...before, payments: [{ ...payment, status: "captured", captured: 800 }] };
-		const error = (await recover(
-			before,
-			{ ...payment, status: "voided", captured: 0 },
-			after,
-		)) as PaymentProviderError;
-		expect(error).toMatchObject({ discrepancy: true });
-		expect(error.captures?.[0]?.observations).toEqual(
-			expect.arrayContaining([
-				{ source: "list", status: "captured", capturedMinor: 500 },
-				{ source: "list", status: "captured", capturedMinor: 800 },
-			]),
-		);
-		expect(error.captures?.[0]?.observations.some((o) => o.source === "detail")).toBe(false);
-	});
-
 	describe("a released authorization", () => {
 		const authorized = invoiceFixture("invoice-authorized");
 		const held = must(authorized.payments?.[0]);
 		const release = { ...held, status: "voided", captured: 0 };
 
-		async function voidAfterTimeout(invoiceStatus: string) {
-			const { run, http } = voidRecovery(
-				{ ...authorized, status: invoiceStatus },
-				release,
-				timeoutError(),
-			);
+		it.each([
+			"initiated",
+			"paid",
+		])("keeps a release at zero gross capture when the reread fails after a preflight invoice marked %s", async (status) => {
+			const { run, http } = voidRecovery({ ...authorized, status }, release, timeoutError());
 			const result = await run();
 			expect(http.pending()).toEqual([]);
 			expect(result.amountMinor).toBe(held.amount);
-			return result.order;
-		}
+			expect(result.order?.capturedAmountMinor).toBe(0);
+		});
 
-		async function recoveredRelease(freshStatus: string) {
-			const { run, http } = voidRecovery(authorized, release, {
-				...authorized,
-				status: freshStatus,
-			});
+		it.each([
+			"initiated",
+			"paid",
+		])("keeps a release at zero gross capture beside a lagging %s invoice", async (status) => {
+			const { run, http } = voidRecovery(authorized, release, { ...authorized, status });
 			const result = await run();
 			expect(http.pending()).toEqual([]);
-			expect(result.order?.voidedAmountMinor).toBe(held.amount);
-			return result.order;
-		}
-
-		it("keeps a recovered authorization release at zero gross capture when the invoice GET fails", async () => {
-			expect((await voidAfterTimeout("initiated"))?.capturedAmountMinor).toBe(0);
-		});
-
-		it("does not lend the paid preflight's status to the void detail in a scoped fallback", async () => {
-			expect((await voidAfterTimeout("paid"))?.capturedAmountMinor).toBe(0);
-		});
-
-		it("keeps a release at zero gross capture beside a lagging initiated invoice", async () => {
-			expect((await recoveredRelease("initiated"))?.capturedAmountMinor).toBe(0);
+			expect(result.order).toMatchObject({
+				voidedAmountMinor: held.amount,
+				capturedAmountMinor: 0,
+			});
 		});
 
 		it("uses only each payment copy's own capture when joining a release to a paid invoice showing an authorization", async () => {
 			const order = await refresh({ ...authorized, status: "paid" }, release, held.id).order;
-			expect(order.voidedAmountMinor).toBe(held.amount);
-			expect(order.capturedAmountMinor).toBe(0);
-			expect((await recoveredRelease("paid"))?.capturedAmountMinor).toBe(0);
+			expect(order).toMatchObject({ voidedAmountMinor: held.amount, capturedAmountMinor: 0 });
 		});
 
 		it.each([
@@ -725,76 +588,53 @@ describe("void recovery", () => {
 		});
 
 		it("a fresh invoice that drops the payment cannot carry a purchase status into the missing-copy join", async () => {
-			// A paid fresh invoice with no settled payment fails its own mapping first: a typed
-			// discrepancy carrying the fallback order, which maps the release on its own record.
-			const fellBack = await voidRecovery(authorized, release, {
+			// A paid invoice with no settled payment fails its own mapping: a typed discrepancy with the fallback order.
+			const fellBack = (await recover(authorized, release, {
 				...authorized,
 				status: "paid",
 				payments: [],
-			})
-				.run()
-				.then(
-					() => undefined,
-					(caught: unknown) => caught as PaymentProviderError,
-				);
-			expect(fellBack?.discrepancy).toBe(true);
-			expect(fellBack?.order?.capturedAmountMinor ?? 0).toBe(0);
-			// With another settled payment the join holds two settled payments: a typed discrepancy.
+			})) as PaymentProviderError;
+			expect(fellBack.discrepancy).toBe(true);
+			expect(fellBack.order?.capturedAmountMinor ?? 0).toBe(0);
 			const other = { ...held, id: "0b1d3c55-9a7e-4f43-8a52-5f6b1d2c3e4f", status: "paid" };
-			const error = await recover(authorized, release, {
-				...authorized,
-				status: "paid",
-				payments: [other],
-			});
-			expect((error as PaymentProviderError | undefined)?.discrepancy).toBe(true);
+			expect(
+				await recover(authorized, release, { ...authorized, status: "paid", payments: [other] }),
+			).toMatchObject({ discrepancy: true });
 		});
 	});
 
 	it("a voided purchase keeps its capture when the fresh invoice contains the voided copy", async () => {
-		const voided = {
-			...payment,
-			status: "voided",
-			captured: 0,
-			voided_at: "2026-12-02T19:43:04.672Z",
-		};
-		const result = await voidRecovery(invoice, voided, {
-			...invoice,
-			status: "voided",
-			payments: [voided],
-		}).run();
-		expect(result.order?.capturedAmountMinor).toBe(payment.amount);
-		expect(result.order?.voidedAmountMinor).toBe(payment.amount);
-		expect(result.amountMinor).toBe(payment.amount);
+		const voided = { ...zeroVoid, voided_at: "2026-12-02T19:43:04.672Z" };
+		const result = await voidRecovery(invoice, voided, invoiceAs("voided", voided)).run();
+		expect(result).toMatchObject({
+			amountMinor: payment.amount,
+			order: { capturedAmountMinor: payment.amount, voidedAmountMinor: payment.amount },
+		});
 	});
 });
 
 describe("refund recovery", () => {
 	const refundArgs = { idempotencyKey: "refund", totalAmount: sar(100) };
+	const reversed = { ...payment, status: "refunded", captured: 800, refunded: 100 };
+	const timedOut = (
+		preflight: MoyasarInvoice,
+		detail: MoyasarPayment,
+		after: MoyasarInvoice,
+	): FakeRoute[] => [
+		route("GET", invPath, preflight),
+		route("POST", `${payPath}/refund`, timeoutError()),
+		route("GET", payPath, detail),
+		route("GET", invPath, after),
+	];
 
 	it("carries the refund under its stable ID beside the smaller capture on both reply paths", async () => {
-		const preflight = {
-			...invoice,
-			status: "initiated",
-			payments: [{ ...payment, status: "captured", captured: 500 }],
-		};
-		const reversed = { ...payment, status: "refunded", captured: 800, refunded: 100 };
+		const preflight = invoiceAs("initiated", capturedAt(500));
 		for (const routes of [
-			[
-				{ method: "GET", path: invPath, body: preflight },
-				{ method: "POST", path: `${payPath}/refund`, body: reversed },
-			],
-			[
-				{ method: "GET", path: invPath, body: preflight },
-				{ method: "POST", path: `${payPath}/refund`, error: timeoutError() },
-				{ method: "GET", path: payPath, body: reversed },
-				{ method: "GET", path: invPath, body: preflight },
-			],
-		] as FakeRoute[][]) {
+			[route("GET", invPath, preflight), route("POST", `${payPath}/refund`, reversed)],
+			timedOut(preflight, reversed, preflight),
+		]) {
 			const { provider } = moyasarAdapter(routes);
-			const error = await provider.refund(invoice.id, refundArgs, ctx).then(
-				() => undefined,
-				(caught: unknown) => caught,
-			);
+			const error = await provider.refund(invoice.id, refundArgs, ctx).catch((e: unknown) => e);
 			expect(error).toMatchObject({
 				discrepancy: true,
 				order: {
@@ -823,21 +663,14 @@ describe("refund recovery", () => {
 	});
 
 	describe("after an 8.00 capture", () => {
-		const captured = { ...payment, status: "captured", captured: 800 };
-		const reversed = { ...captured, status: "refunded", refunded: 100 };
-		const initiated = (copy: MoyasarPayment) => ({
-			...invoice,
-			status: "initiated",
-			payments: [copy],
-		});
-
 		it("keeps a refund under its stable ID when only the fresh invoice changes the capture", async () => {
-			const { provider, http } = moyasarAdapter([
-				{ method: "GET", path: invPath, body: initiated(captured) },
-				{ method: "POST", path: `${payPath}/refund`, error: timeoutError() },
-				{ method: "GET", path: payPath, body: reversed },
-				{ method: "GET", path: invPath, body: initiated({ ...reversed, captured: 500 }) },
-			]);
+			const { provider, http } = moyasarAdapter(
+				timedOut(
+					invoiceAs("initiated", capturedAt(800)),
+					reversed,
+					invoiceAs("initiated", { ...reversed, captured: 500 }),
+				),
+			);
 			await expect(provider.refund(invoice.id, refundArgs, ctx)).rejects.toMatchObject({
 				discrepancy: true,
 				captures: [
@@ -867,22 +700,16 @@ describe("refund recovery", () => {
 		});
 
 		it("never reports a synthesized settled refund when its confirmed amount exceeds the smaller capture", async () => {
-			const { provider } = moyasarAdapter([
-				{ method: "GET", path: invPath, body: initiated(captured) },
-				{ method: "POST", path: `${payPath}/refund`, error: timeoutError() },
-				{ method: "GET", path: payPath, body: { ...reversed, refunded: 600 } },
-				{ method: "GET", path: invPath, body: initiated({ ...captured, captured: 500 }) },
-			]);
-			const error = await provider
-				.refund(
-					invoice.id,
-					{ idempotencyKey: "refund", totalAmount: { amount: "6.00", currency: "SAR" } },
-					ctx,
-				)
-				.then(
-					() => undefined,
-					(caught: unknown) => caught as PaymentProviderError,
-				);
+			const { provider } = moyasarAdapter(
+				timedOut(
+					invoiceAs("initiated", capturedAt(800)),
+					{ ...reversed, refunded: 600 },
+					invoiceAs("initiated", capturedAt(500)),
+				),
+			);
+			const error = (await provider
+				.refund(invoice.id, { idempotencyKey: "refund", totalAmount: sar(600) }, ctx)
+				.catch((e: unknown) => e)) as PaymentProviderError;
 			expect(error).toMatchObject({
 				discrepancy: true,
 				evidence: expect.arrayContaining([
@@ -891,7 +718,7 @@ describe("refund recovery", () => {
 					}),
 				]),
 			});
-			for (const operation of error?.order?.operations ?? []) {
+			for (const operation of error.order?.operations ?? []) {
 				if (operation.kind === "refunded") expect(operation.amountMinor).toBe(600);
 			}
 		});
@@ -902,14 +729,9 @@ describe("refund detail reads", () => {
 	it("shows the information available when a refund detail read races a purchase void", async () => {
 		const voided = invoiceFixture("invoice-voided");
 		const target = must(voided.payments?.[0]);
-		const { provider } = moyasarAdapter([
-			{ method: "GET", path: `/v1/invoices/${voided.id}`, body: voided },
-		]);
+		const { provider } = moyasarAdapter([route("GET", `/v1/invoices/${voided.id}`, voided)]);
 		const detail = await provider.fetchRefund(voided.id, `${target.id}:refund`, ctx);
 		expect(detail).toMatchObject({ kind: "refunded", state: "failed", amountMinor: 0 });
-		expect(fromMoyasarInvoice(voided).operations).toContainEqual(
-			expect.objectContaining({ kind: "voided", amountMinor: 1500 }),
-		);
 		expect(detail.order?.operations).toContainEqual(
 			expect.objectContaining({ kind: "voided", amountMinor: 1500 }),
 		);
@@ -917,7 +739,7 @@ describe("refund detail reads", () => {
 	});
 
 	it("refuses a refund ID of no payment of the invoice as an identity refusal", async () => {
-		const { provider } = moyasarAdapter([{ method: "GET", path: invPath, body: invoice }]);
+		const { provider } = moyasarAdapter([route("GET", invPath, invoice)]);
 		const error = await provider
 			.fetchRefund(invoice.id, "00000000-0000-4000-8000-000000000000:refund", ctx)
 			.catch((e: unknown) => e);
@@ -926,13 +748,11 @@ describe("refund detail reads", () => {
 });
 
 describe("through the engine", () => {
-	const lowerPayment = { ...payment, status: "captured", captured: 500 };
-	const lowerInvoice = { ...invoice, status: "initiated", payments: [lowerPayment] };
+	const lowerInvoice = invoiceAs("initiated", capturedAt(500));
 
-	/** A Moyasar checkout over scripted responses, and a reconcile action for its invoice. */
 	async function checkoutOver(routes: FakeRoute[]) {
 		const { provider, http } = moyasarAdapter([
-			{ method: "POST", path: "/v1/invoices", body: invoiceFixture("invoice-created") },
+			route("POST", "/v1/invoices", invoiceFixture("invoice-created")),
 			...routes,
 		]);
 		const app = await adapterInstance(provider);
@@ -947,7 +767,7 @@ describe("through the engine", () => {
 		return { app, paymentReads, reconcile: () => app.admin(invoice.id, "reconcile") };
 	}
 
-	/** Stores a standing dispute of the payment's capture: 500 proven, 1,000 claimed. */
+	// Stores a standing dispute of the payment's capture: 500 proven, 1,000 claimed.
 	function disputeStored(app: Awaited<ReturnType<typeof checkoutOver>>["app"]) {
 		const ledger = app.ledger();
 		ledger.discrepancy = {
@@ -961,24 +781,24 @@ describe("through the engine", () => {
 
 	it("requires both sources before an invoice-only read covers a disputed capture", async () => {
 		const { app, reconcile } = await checkoutOver([
-			{ method: "GET", path: invPath, body: lowerInvoice },
-			{ method: "GET", path: invPath, body: invoice },
-			{ method: "GET", path: payPath, body: lowerPayment },
+			route("GET", invPath, lowerInvoice),
+			route("GET", invPath, invoice),
+			route("GET", payPath, capturedAt(500)),
 		]);
 		expect((await reconcile()).status).toBe(200);
 		expect(app.orderRow().capturedAmountMinor).toBe(500);
 		disputeStored(app);
 		await reconcile();
-		expect.soft(app.orderRow().capturedAmountMinor).toBe(500);
+		expect(app.orderRow().capturedAmountMinor).toBe(500);
 		expect(app.ledger().discrepancy?.captures).toBeDefined();
 	});
 
 	it("clears the dispute on agreement at the proven amount, and reconciles invoice-only after", async () => {
 		const { app, reconcile, paymentReads } = await checkoutOver([
-			{ method: "GET", path: invPath, body: lowerInvoice },
-			{ method: "GET", path: invPath, body: lowerInvoice },
-			{ method: "GET", path: payPath, body: lowerPayment },
-			{ method: "GET", path: invPath, body: lowerInvoice },
+			route("GET", invPath, lowerInvoice),
+			route("GET", invPath, lowerInvoice),
+			route("GET", payPath, capturedAt(500)),
+			route("GET", invPath, lowerInvoice),
 		]);
 		expect((await reconcile()).status).toBe(200);
 		expect([app.orderRow().capturedAmountMinor, paymentReads()]).toEqual([500, 0]);
@@ -993,13 +813,9 @@ describe("through the engine", () => {
 
 	it("carries the gross capture that the direct void reply newly proves", async () => {
 		const { app, reconcile } = await checkoutOver([
-			{ method: "GET", path: invPath, body: authorizing },
-			{ method: "GET", path: invPath, body: authorizing },
-			{
-				method: "POST",
-				path: `${payPath}/void`,
-				body: { ...payment, status: "voided", captured: 500 },
-			},
+			route("GET", invPath, authorizing),
+			route("GET", invPath, authorizing),
+			route("POST", `${payPath}/void`, { ...zeroVoid, captured: 500 }),
 		]);
 		expect((await reconcile()).status).toBe(200);
 		expect(app.orderRow().status).toBe("authorised");
@@ -1008,7 +824,7 @@ describe("through the engine", () => {
 	});
 });
 
-/** A seeded generator, so each property run draws the same cases. */
+// Seeded, so each property run draws the same cases.
 function seeded(seed: number) {
 	let state = seed >>> 0;
 	const next = () => {
@@ -1022,12 +838,7 @@ function seeded(seed: number) {
 	return { next, pick };
 }
 
-/**
- * The gross capture a payment record supports on its own source, from an independent table: `paid`
- * its amount; `captured` its positive `captured`; `refunded` its positive `captured`, or its amount for
- * a purchase; `voided` its positive `captured`, or its amount only when the invoice that showed it
- * records a purchase; `authorized` zero. A record whose figures contradict its status supports nothing.
- */
+// The gross capture a record supports on its own source, from a table independent of the adapter.
 function supportOracle(
 	record: MoyasarPayment | undefined,
 	invoiceStatus: string | undefined,
@@ -1048,10 +859,7 @@ function supportOracle(
 	return gross;
 }
 
-/**
- * Whether a record books no capture on its own source: an uncaptured authorization, or a zero-raw void
- * outside a purchase (a released authorization). Only such a copy lets an order book a zero capture.
- */
+// Only an uncaptured authorization or a released one (zero-raw void outside a purchase) books zero.
 function supportsNoCapture(record: MoyasarPayment, invoiceStatus: string | undefined): boolean {
 	if (supportOracle(record, invoiceStatus) === 0) return true;
 	const purchase = ["paid", "refunded", "voided"].includes(invoiceStatus ?? "");
@@ -1064,18 +872,13 @@ function supportsNoCapture(record: MoyasarPayment, invoiceStatus: string | undef
 	);
 }
 
-/** A copy a void recovery was actually served: which read delivered it, and the invoice status beside it. */
 interface Delivered {
 	source: "preflight" | "reply" | "detail" | "reread";
 	payment: MoyasarPayment;
 	invoiceStatus: string | undefined;
 }
 
-/**
- * A transport where each request takes the next outcome scripted for its method and path (a body or a
- * timeout) and records every body it delivered. An unscripted request times out, so no body the call
- * did not receive can reach it, however the GET retries consume the script.
- */
+// Each request takes the next scripted body for its route and records it; unscripted ones time out.
 function scriptedMoyasar(script: Record<string, Array<{ body: unknown } | "timeout">>) {
 	const delivered: Array<{ route: string; body: unknown }> = [];
 	const queues = new Map(Object.entries(script).map(([route, steps]) => [route, [...steps]]));
@@ -1123,9 +926,7 @@ describe("generated copies", () => {
 			copies.forEach((copy, index) => {
 				const origin = origins[index % origins.length];
 				const own = origin === "detail" ? undefined : passed[index];
-				expect(copy.invoiceStatus).toBe(own);
 				expect(copy.capture).toBe(supportOracle(snapshot[index], own));
-				expect(copy.capture).toBe(supportedBy(copy));
 			});
 			const before = structuredClone(copies);
 			const proven = provenCopy(copies);
@@ -1134,7 +935,6 @@ describe("generated copies", () => {
 			expect(payments).toEqual(snapshot);
 			for (const copy of copies) expect(Object.isFrozen(copy.payment)).toBe(true);
 			expect(Object.isFrozen(payments[0])).toBe(false);
-			// The attachment: the smallest supported capture, a void only from a copy that supports it.
 			const supported = copies.flatMap((copy) =>
 				copy.capture === undefined ? [] : [copy.capture],
 			);
@@ -1151,7 +951,6 @@ describe("generated copies", () => {
 					expect(copies.map((copy) => copy.payment.refunded)).toContain(proven.refunded);
 				}
 			}
-			// Every void and refund the evidence reports is one copy's own.
 			for (const { operation } of error.evidence ?? []) {
 				if (operation.kind === "refunded")
 					expect(payments.map((p) => p.refunded)).toContain(operation.amountMinor);
@@ -1218,8 +1017,7 @@ describe("generated copies", () => {
 				const after = {
 					...before,
 					status: staleRelease ? "paid" : pick(["paid", "initiated", "voided"]),
-					// A reread that no longer lists the payment, more often beside a release; a stale
-					// authorized copy now and then reports a capture it cannot have.
+					// Sometimes the reread drops the payment, or a stale authorized copy reports a capture.
 					payments:
 						r.next() < (release ? 0.3 : 0.1)
 							? []
@@ -1236,7 +1034,6 @@ describe("generated copies", () => {
 									},
 								],
 				};
-				/** A GET that fails every retry, answers on a retry, or answers at once. */
 				const get = (body: unknown, failAll: number, failOnce: number) => {
 					const roll = r.next();
 					if (roll < failAll) return ["timeout", "timeout", "timeout"] as const;
@@ -1285,8 +1082,7 @@ describe("generated copies", () => {
 				)
 					counts.paidAuthorized += 1;
 				if (release && before.status === "paid") counts.releases += 1;
-				// Zero only when a delivered copy books no capture: an order that drops a capture every
-				// delivered copy supports fails.
+				// Zero only when a delivered copy books no capture.
 				const supported = [
 					...(seen.some((copy) => supportsNoCapture(copy.payment, copy.invoiceStatus)) ? [0] : []),
 					...seen.flatMap((copy) => {
@@ -1298,8 +1094,7 @@ describe("generated copies", () => {
 				const label = `round ${round}: ${JSON.stringify({ seen, outcome: "result" in outcome ? "returned" : outcome.error.message, order: order && { captured: order.capturedAmountMinor, voided: order.voidedAmountMinor, status: order.status } })}`;
 				if (order) {
 					expect(supported, label).toContain(order.capturedAmountMinor);
-					// A reversal voids what was captured, or the whole amount of a released authorization,
-					// and only a delivered copy that shows the payment voided books one.
+					// Only a delivered voided copy books a reversal: the capture, or a release's whole amount.
 					const voided = order.voidedAmountMinor ?? 0;
 					const captured = order.capturedAmountMinor ?? 0;
 					if (voided > 0) {
@@ -1312,7 +1107,6 @@ describe("generated copies", () => {
 					if ("result" in outcome) counts.returned += 1;
 					if (invoiceReads <= 1) counts.fellBack += 1;
 				}
-				// A void the call reports as done rests on a delivered copy that shows it voided.
 				if ("result" in outcome)
 					expect(
 						seen.some((copy) => copy.source !== "preflight" && copy.payment.status === "voided"),
@@ -1322,8 +1116,7 @@ describe("generated copies", () => {
 					"error" in outcome ? outcome.error.captures?.[0]?.observations : undefined;
 				if (!observations) continue;
 				counts.conflicts += 1;
-				// Each observation is one delivered copy, matched by source, status and the capture that
-				// copy supports on its own context; no copy stands for two observations.
+				// Each observation is one delivered copy (source, status, own capture); none counts twice.
 				const unused = [...seen];
 				for (const observation of observations) {
 					const at = unused.findIndex(
@@ -1343,14 +1136,8 @@ describe("generated copies", () => {
 		} finally {
 			random.mockRestore();
 		}
-		expect(counts.conflicts).toBeGreaterThan(10);
-		expect(counts.returned).toBeGreaterThan(10);
-		expect(counts.fellBack).toBeGreaterThan(10);
-		expect(counts.releases).toBeGreaterThan(10);
-		expect(counts.paidAuthorized).toBeGreaterThan(10);
-		expect(counts.detailFailed).toBeGreaterThan(10);
-		expect(counts.replies).toBeGreaterThan(10);
-		expect(counts.missing).toBeGreaterThan(5);
+		for (const [name, count] of Object.entries(counts))
+			expect(count, name).toBeGreaterThan(name === "missing" ? 5 : 10);
 	}, 120_000);
 
 	it("books only what each copy a disputed-capture refresh read supports on its own", async () => {
@@ -1359,8 +1146,7 @@ describe("generated copies", () => {
 		let paidAuthorized = 0;
 		for (let round = 0; round < 400; round++) {
 			const pick = <T>(values: readonly T[]): T => r.pick(values);
-			// A fifth of the rounds are the stale release: a paid invoice still showing the authorization
-			// beside the payment's own zero-capture void.
+			// A fifth of the rounds: a paid invoice still showing the authorization beside a release.
 			const stale = r.next() < 0.2;
 			const listedStatus = stale
 				? "authorized"

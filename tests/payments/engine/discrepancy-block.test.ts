@@ -19,7 +19,6 @@ import {
 } from "../../../src/payments/plugins/discrepancy";
 import { type Discrepancy, readLedger, writeLedger } from "../../../src/payments/plugins/ledger";
 import {
-	type OrderRecord,
 	reduceFacts,
 	refundAllowanceUsed,
 	refundableMinor,
@@ -40,7 +39,7 @@ import {
 	silentLogger,
 } from "../_harness";
 import { moyasarOrder } from "../_moyasar-api";
-import { tapOrder } from "../_tap-api";
+import { type TapApi, tapOrder } from "../_tap-api";
 import { refundFixture } from "../providers/tap/helpers";
 
 type RefundState = NonNullable<PaymentMoneyOperation["state"]>;
@@ -54,7 +53,6 @@ const request = { merchantRefundId: "r", totalAmount: sar("30.00") };
 const engine = { callbacks: undefined };
 const ctx = { logger: silentLogger };
 
-/** A fake-provider order paid and settled through the payer return. */
 async function settled(options: InstanceOptions = {}) {
 	const t = await makeInstance(options);
 	const { providerOrderId: id, orderReferenceId: ref } = await settledCheckout(t);
@@ -64,12 +62,19 @@ async function settled(options: InstanceOptions = {}) {
 		ref,
 		admin: (action?: AdminAction, body?: Record<string, unknown>) => t.admin(id, action, body),
 		ops: t.gateway.order(id).operations,
-		row: () => t.orderRow(ref) as unknown as OrderRecord,
+		row: () => t.record(ref),
 		block: () => t.ledger(ref).discrepancy,
 	};
 }
 
-/** The fake provider's own refund read, for wrapping. */
+/** Serves the charge with no embedded refunds, so only the refund list and GETs show them. */
+function showWithoutRefunds(api: TapApi, fixture: string) {
+	api.show(fixture);
+	api.patch((charge) => {
+		delete charge.refunds;
+	});
+}
+
 function ownRefundRead(t: Instance) {
 	const read = t.fake.fetchRefund?.bind(t.fake);
 	if (!read) throw new Error("the fake provider reads refunds");
@@ -125,7 +130,7 @@ describe("the discrepancy lifecycle", () => {
 		const named = await t.webhook({ type: "refund", orderId: id, refundId: "detail" });
 		expect(named.status).toBeGreaterThanOrEqual(400);
 		expect(block()).toMatchObject({ refundIds: ["detail"] });
-		// A sweep names no refund, yet reads the evidence again; while that read fails the block stays.
+		// A sweep names no refund, yet reads the evidence again.
 		const asked: string[] = [];
 		t.fake.fetchRefund = async (_order, refundId) => {
 			asked.push(refundId);
@@ -155,7 +160,6 @@ it("answers a reconcile discrepancy with 409 whether the engine or the adapter r
 	const typed = await admin("reconcile");
 	expect([typed.status, typed.body.code]).toEqual([409, "RECONCILE_FAILED"]);
 	expect(block()?.refundIds).toEqual(expect.arrayContaining(["bad", "typed"]));
-	// A provider outage stays a 502: a retry may fix it.
 	t.gateway.fetchFailure = new PaymentProviderError("fake", "upstream down", { status: 503 });
 	const outage = await admin("reconcile");
 	expect([outage.status, outage.body.code]).toEqual([502, "RECONCILE_FAILED"]);
@@ -172,7 +176,6 @@ describe("a typed discrepancy names the refunds and voids in the money it reject
 		expect((await admin("reconcile")).status).toBeGreaterThanOrEqual(400);
 		expect(t.ledger().discrepancy?.reason).toMatch(/payment amounts are inconsistent/);
 		expect(t.ledger().discrepancy?.refundIds).toContain(`${paymentId}:refund`);
-		// The next pass reads that refund on its own, and its read still shows the excess.
 		await admin("reconcile");
 		expect(t.ledger().discrepancy?.refundIds).toContain(`${paymentId}:refund`);
 	});
@@ -202,7 +205,6 @@ describe("a typed discrepancy names the refunds and voids in the money it reject
 		await admin("reconcile");
 		expect(fetchRefund.mock.calls.some(([, id]) => id === "re_hidden")).toBe(true);
 		expect(block()).toBeDefined();
-		// Nor does a pass whose read of the named refund fails.
 		t.fake.fetchRefund = async (orderId, refundId, context) => {
 			if (refundId === "re_hidden") throw new Error("unavailable");
 			return readRefund(orderId, refundId, context);
@@ -248,17 +250,12 @@ it("evidence carried by a typed error and a snapshot the engine rejects record t
 });
 
 it("typed evidence joins the block through the same rule as observed operations, sources included", () => {
-	const detail = { id: "re_d", kind: "refunded", amountMinor: 1100, currency: "SAR" } as const;
-	const listed = {
-		id: "re_l",
-		kind: "refunded",
-		amountMinor: 400,
-		currency: "SAR",
-		state: "pending",
-	} as const;
 	const observed = [
-		{ operation: detail, source: "detail" as const },
-		{ operation: listed, source: "list" as const },
+		{
+			operation: { id: "re_d", kind: "refunded", amountMinor: 1100, currency: "SAR" } as const,
+			source: "detail" as const,
+		},
+		{ operation: refund("re_l", 400, "pending"), source: "list" as const },
 	];
 	const error = new PaymentProviderError("fake", "x", {
 		discrepancy: true,
@@ -327,11 +324,9 @@ it("reads a typed discrepancy's scope before the IDs it names", () => {
 			refundIds,
 			...(scope ? { scope } : {}),
 		});
-	// Unscoped: about the refund when it names nothing or names this refund.
 	expect(discrepancyAbout(named(), "receipt")).toBe(true);
 	expect(discrepancyAbout(named(undefined, []), "receipt")).toBe(true);
 	expect(discrepancyAbout(named(undefined, ["other"]), "receipt")).toBe(false);
-	// A custom adapter's scope decides, whatever IDs it names.
 	expect(discrepancyAbout(named("order"), "receipt")).toBe(false);
 	expect(discrepancyAbout(named("refund", ["other"]), "receipt")).toBe(true);
 	const wide = orderWideDiscrepancy(named(undefined, []));
@@ -343,7 +338,7 @@ it("reads a typed discrepancy's scope before the IDs it names", () => {
 });
 
 it("keeps the IDs a typed refund-reply or refund-read error names in the block", async () => {
-	const { t, id, admin, block } = await settled();
+	const { t, id, admin, row, block } = await settled();
 	const send = t.fake.refund.bind(t.fake);
 	t.fake.refund = async () => {
 		throw new PaymentProviderError("fake", "the reply refunds more than was captured", {
@@ -353,14 +348,16 @@ it("keeps the IDs a typed refund-reply or refund-read error names in the block",
 		});
 	};
 	const sent = await admin("refund", request);
-	expect([sent.status, sent.body.code, typeof sent.body.commandId]).toEqual([
+	const [pending] = t.commands();
+	expect([sent.status, sent.body.code, sent.body.commandId, pending?.state]).toEqual([
 		409,
 		"PROVIDER_DISCREPANCY",
-		"string",
+		pending?.id,
+		"pending",
 	]);
 	expect(block()).toMatchObject({ refundIds: ["reply-refund"], voidIds: ["reply-void"] });
+	expect(refundableMinor(row())).toBe(7000);
 	t.fake.refund = send;
-	// A refund's own read that names another refund in the same rejected money.
 	t.fake.fetchRefund = async (_order, refundId) => {
 		throw new PaymentProviderError("fake", "the refund contradicts its charge", {
 			discrepancy: true,
@@ -411,8 +408,7 @@ it("a refused normalized snapshot retains evidence from a simultaneous typed det
 	};
 	ops.push(refund("excess", 11000));
 	await t.webhook({ type: "refund", orderId: id, refundId: "detail" });
-	// The aggregate write throws first; the typed detail still joins the block, beside every live
-	// refund of the rejected observation.
+	// The aggregate write throws first; the typed detail still joins the block.
 	expect(block()?.refundIds).toEqual(["detail", "excess"]);
 	ops.pop();
 	await admin("reconcile");
@@ -421,7 +417,6 @@ it("a refused normalized snapshot retains evidence from a simultaneous typed det
 
 it("carries a rejected open-refund lookup's sibling evidence and incomplete marker into the block", async () => {
 	const { api, t, admin } = await tapOrder();
-	const row = () => t.orderRow() as unknown as OrderRecord;
 	api.onRefund = (body) => {
 		const created = api.refundOnProvider(8, body.reference as Record<string, unknown>);
 		created.status = "PENDING";
@@ -436,7 +431,7 @@ it("carries a rejected open-refund lookup's sibling evidence and incomplete mark
 	vi.spyOn(api.provider, "fetchOrder").mockResolvedValueOnce(old);
 	prior.status = "FAILED";
 	const sibling = api.refundOnProvider(3, { merchant: "dashboard" });
-	// The charge identifies the sibling. The list and detail temporarily omit the original.
+	// The charge identifies the sibling; the list and detail omit the original.
 	api.patch((c) => {
 		const rows = c.refunds as { refund: Array<Record<string, unknown>> };
 		rows.refund = rows.refund.filter((r) => r.id !== prior.id);
@@ -449,7 +444,6 @@ it("carries a rejected open-refund lookup's sibling evidence and incomplete mark
 	expect
 		.soft([t.ledger().discrepancy?.refundIds, !!t.ledger().incompleteRead])
 		.toEqual([expect.arrayContaining([sibling.id]), true]);
-	// The next pass sees a coherent prefix after the failure, before the dashboard refund.
 	api.show("charge-captured-sar");
 	api.patch((c) => {
 		const rows = c.refunds as { refund: Array<Record<string, unknown>> };
@@ -457,7 +451,8 @@ it("carries a rejected open-refund lookup's sibling evidence and incomplete mark
 	});
 	vi.mocked(api.provider.client.retrieveRefund).mockRestore();
 	expect((await admin("reconcile")).status).toBe(200);
-	expect([row().refundedAmountMinor, !!t.ledger().discrepancy, !!row().nextReconcileAt]).toSatisfy(
+	const row = t.record();
+	expect([row.refundedAmountMinor, !!t.ledger().discrepancy, !!row.nextReconcileAt]).toSatisfy(
 		([money, blocked, due]: [number, boolean, boolean]) => money === 300 || blocked || due,
 	);
 });
@@ -511,7 +506,6 @@ it("records a typed discrepancy encountered mapping a Tap lookup order", async (
 	expect(error.unexplained.refundMinor).toBe(1100);
 	const lookup = vi.spyOn(api.provider, "findRefund");
 	const reply = await admin("refund", mine);
-	// The lookup throws the typed discrepancy its order mapping raised, as `fetchOrder` does.
 	const seen = await (lookup.mock.results[0]?.value as Promise<unknown>).catch((e: unknown) => e);
 	expect(seen).toMatchObject({ discrepancy: true });
 	expect({
@@ -567,15 +561,14 @@ it("records a block when a recovered refund outcome meets a stale local reservat
 	});
 	const ops = t.gateway.order(id).operations;
 	const block = () => t.ledger(ref).discrepancy;
-	const row = () => t.orderRow(ref) as unknown as OrderRecord;
+	const row = () => t.record(ref);
 	const landed = ops.findIndex((op) => op.kind === "refunded");
 	const [own] = ops.splice(landed, 1);
 	if (!own) throw new Error("expected the lost refund on the provider");
-	// The order's lists lag the lost request's refund; a dashboard refund is pending there.
+	// The lists lag the lost refund; a dashboard refund is pending there.
 	ops.push(refund("dashboard", 3000, "pending"));
 	await admin("reconcile");
 	expect(row().pendingRefundAmountMinor).toBe(3000);
-	// The dashboard refund fails on the provider; the identity lookup finds the 9,000 refund.
 	ops.splice(-1, 1, own, refund("dashboard", 0, "failed"));
 	t.ageCommands(ref);
 	t.gateway.refundMode = "succeeded";
@@ -588,7 +581,6 @@ it("records a block when a recovered refund outcome meets a stale local reservat
 	expect(block()?.refundIds).toEqual([own.id]);
 	expect(t.commands(ref)[0]).toMatchObject({ state: "pending" });
 	expect(t.gateway.callsOf("refund")).toHaveLength(1);
-	// The next read sees the failure and the refund: the block clears and the 9,000 is booked.
 	await admin("reconcile");
 	expect([block(), row().refundedAmountMinor, row().pendingRefundAmountMinor]).toEqual([
 		undefined,
@@ -630,7 +622,6 @@ it("journals a Tap refund reply rejected by the reducer while another refund is 
 });
 
 describe("an inconsistent provider read blocks new money movement", () => {
-	/** An order whose provider reports more refunded and pending than it captured. */
 	async function excessive() {
 		const order = await settled();
 		order.ops.push(refund("first", 9000), refund("second", 2000, "pending"));
@@ -649,8 +640,6 @@ describe("an inconsistent provider read blocks new money movement", () => {
 		const voided = await admin("void");
 		expect([voided.status, voided.body.code]).toEqual([409, "PROVIDER_DISCREPANCY"]);
 		expect(t.gateway.callsOf("refund")).toHaveLength(0);
-		// The provider's next read adds up (refund second failed): the block clears in the write that
-		// applies it. Every refund the rejected read showed is read again on its own first.
 		const second = ops.findIndex((operation) => operation.id === "second");
 		ops[second] = refund("second", 0, "failed");
 		expect((await admin("reconcile")).status).toBe(200);
@@ -726,38 +715,31 @@ it("returns the recorded discrepancy when an apparently lagging void read has ex
 	expect([result.status, result.body.code]).toEqual([409, "PROVIDER_DISCREPANCY"]);
 });
 
-it("returns the cancel command ID when its verifying fetch throws a typed discrepancy", async () => {
+it.each<[string, (t: Instance, id: string) => Promise<void> | void]>([
+	["returns the cancel command ID when its verifying fetch throws a typed discrepancy", () => {}],
+	[
+		"answers a cancel its read cannot settle with a standing block and its command ID",
+		async (t, id) => {
+			await t.admin(id, "reconcile");
+			t.gateway.fetchFailure = null;
+			// The provider accepts the cancel but still reports the checkout payable.
+			t.fake.cancelCheckout = async () => ({ providerOrderId: id, status: "canceled", raw: {} });
+		},
+	],
+])("%s", async (_title, arrange) => {
 	const t = await makeInstance();
 	const id = String((await t.startCheckout()).body.providerOrderId);
 	t.gateway.fetchFailure = new PaymentProviderError("fake", "contradictory checkout money", {
 		discrepancy: true,
 	});
+	await arrange(t, id);
 	const result = await t.admin(id, "cancel");
 	const saved = t.commands()[0];
-	expect(saved?.state).toBe("pending");
-	expect([result.status, result.body.code, result.body.commandId]).toEqual([
+	expect([result.status, result.body.code, result.body.commandId, saved?.state]).toEqual([
 		409,
 		"PROVIDER_DISCREPANCY",
 		saved?.id,
-	]);
-});
-
-it("answers a cancel its read cannot settle with a standing block and its command ID", async () => {
-	const t = await makeInstance();
-	const id = String((await t.startCheckout()).body.providerOrderId);
-	t.gateway.fetchFailure = new PaymentProviderError("fake", "contradictory checkout money", {
-		discrepancy: true,
-	});
-	await t.admin(id, "reconcile");
-	t.gateway.fetchFailure = null;
-	// The provider accepts the cancel but still reports the checkout payable.
-	t.fake.cancelCheckout = async () => ({ providerOrderId: id, status: "canceled", raw: {} });
-	const result = await t.admin(id, "cancel");
-	const saved = t.commands()[0];
-	expect([result.status, result.body.code, result.body.commandId]).toEqual([
-		409,
-		"PROVIDER_DISCREPANCY",
-		saved?.id,
+		"pending",
 	]);
 });
 
@@ -814,45 +796,6 @@ it("keeps a typed identity-lookup discrepancy from permitting a first effective 
 	]).toEqual([0, true, "PROVIDER_DISCREPANCY"]);
 });
 
-it("blocks on a typed discrepancy in a refund reply and keeps the command reserved", async () => {
-	const { t, admin, row, block } = await settled();
-	t.fake.refund = async () => {
-		throw new PaymentProviderError("fake", "the reply reports more refunded than captured", {
-			discrepancy: true,
-		});
-	};
-	const result = await admin("refund", request);
-	const [pending] = t.commands();
-	expect([result.status, result.body.code, result.body.commandId, pending?.state]).toEqual([
-		409,
-		"PROVIDER_DISCREPANCY",
-		pending?.id,
-		"pending",
-	]);
-	expect(block()).toBeDefined();
-	expect(refundableMinor(row())).toBe(7000);
-});
-
-it("keeps a discrepancy that only the Tap refund collection can answer when that collection fails", async () => {
-	const { api, t, admin } = await tapOrder();
-	api.refundOnProvider(11);
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
-	await admin("reconcile");
-	expect(t.ledger().discrepancy?.reason).toMatch(/exceed/i);
-	vi.spyOn(api.provider.client, "listRefunds").mockRejectedValue(
-		new Error("collection unavailable"),
-	);
-	await admin("reconcile");
-	const blocked = Boolean(t.ledger().discrepancy);
-	const sent = () =>
-		api.requests.filter((r) => r.method === "POST" && r.path === "/v2/refunds").length;
-	const before = sent();
-	await admin("refund", { merchantRefundId: "after-incomplete-read", totalAmount: sar("1.00") });
-	expect({ blocked, dispatched: sent() - before }).toEqual({ blocked: true, dispatched: 0 });
-});
-
 it("persists a money contradiction first observed during Moyasar's refund preflight", async () => {
 	const { api, t, admin } = await moyasarOrder();
 	api.patch((invoice) => {
@@ -867,7 +810,6 @@ it("persists a money contradiction first observed during Moyasar's refund prefli
 		code: result.body.code,
 		commandId: result.body.commandId,
 		blocked: Boolean(t.ledger().discrepancy),
-		// Nothing was sent: the command was released as a refused first dispatch.
 		commands: t.commands().length,
 	}).toEqual({
 		status: 409,
@@ -886,7 +828,6 @@ it("holds an unexplained refunded total against the single refund on a single-re
 		incomplete: "detail page unavailable",
 	}));
 	await admin("reconcile");
-	// The block holding the unexplained 4,000 refuses the refund before any allowance check.
 	const sent = await admin("refund", { merchantRefundId: "rest", totalAmount: sar("60.00") });
 	expect(sent.body.code).toBe("PROVIDER_DISCREPANCY");
 	expect(refundAllowanceUsed(row())).toBe(true);
@@ -899,7 +840,7 @@ it("drops an anonymous failure from a conflicting reply instead of releasing the
 	const first = await admin("refund", { ...request, merchantRefundId: "first" });
 	expect(first.status).toBe(200);
 	const refundId = String(first.body.refundId);
-	// The reply carries no operations: the reference on its operation is the engine's assumption.
+	// The reply carries no operations, so the reference on its operation is only assumed.
 	t.fake.refund = async () => ({
 		providerOrderId: id,
 		refundId,
@@ -922,14 +863,11 @@ it("shows the block's unexplained money and retained evidence on the admin read"
 	await admin("reconcile");
 	ops.push(refund("big", 9000, "pending"), refund("x", 3000, "pending"));
 	expect((await admin("reconcile")).status).toBe(409);
-	// A pass that cannot clear the block (the unexplained 4,000 is not listed) books what it read
-	// without the retained request; another pending refund keeps this read rejected too.
 	ops[ops.length - 1] = refund("x", 500);
 	ops.push(refund("y", 1000, "pending"));
 	expect((await admin("reconcile")).status).toBe(409);
 	const block = (await admin()).body.discrepancy as PaymentOrderDiscrepancy;
 	expect(block.unexplained?.refunds).toMatchObject({ requiredMinor: 4000, unexplainedMinor: 4000 });
-	// The partial success keeps its larger request beside it, per source.
 	expect(block.refundEvidence?.x).toEqual({
 		detail: { state: "succeeded", amountMinor: 500, requestedMinor: 3000 },
 		list: { state: "succeeded", amountMinor: 500, requestedMinor: 3000 },
@@ -1005,7 +943,7 @@ it("a rejected incomplete snapshot keeps its missing money across block clearanc
 	const { t, admin, ops, row } = await settled({ fake: { without: ["fetchRefund"] } });
 	ops.push(refund("old", 9500, "pending"));
 	expect((await admin("reconcile")).status).toBe(200);
-	// Old has failed at the provider. This partial page omits old and the successful 8,500.
+	// Old has failed at the provider; this partial page omits old and the successful 8,500.
 	ops.splice(
 		-1,
 		1,
@@ -1045,19 +983,6 @@ it("the block's write records an incomplete observation and withdraws a confirma
 	expect(t.ledger().incompleteRead?.generation).not.toBe(confirmed?.generation);
 });
 
-it("keeps a discrepancy caused by named detail until that detail can be verified again", async () => {
-	const { t, id, block } = await settled();
-	t.fake.fetchRefund = async () => refund("detail", 11000);
-	const named = () => t.webhook({ type: "refund", orderId: id, refundId: "detail" });
-	expect((await named()).status).toBeGreaterThanOrEqual(400);
-	expect(block()).toBeDefined();
-	t.fake.fetchRefund = async () => {
-		throw new Error("temporarily unavailable");
-	};
-	expect((await named()).status).toBeGreaterThanOrEqual(400);
-	expect(block()).toBeDefined();
-});
-
 it("keeps the block on repeated missing detail or caller-supplied evidence, then clears on the engine's own full read", async () => {
 	const { t, id, admin, ops, row, block } = await settled();
 	ops.push(refund("bad", 11000));
@@ -1070,7 +995,6 @@ it("keeps the block on repeated missing detail or caller-supplied evidence, then
 		expect(block()?.generation).toBe(gen);
 	}
 	ops.push(refund("bad", 0, "failed"));
-	// A caller's snapshot travels with the plan taken before its read.
 	const context = await t.context();
 	const plan = evidencePlan(row());
 	const remote = await t.fake.fetchOrder(id, { logger: context.context.logger });
@@ -1086,12 +1010,10 @@ it("clears a block only by the generation a read planned against, whatever the c
 	await admin("reconcile");
 	const blocked = block();
 	expect(blocked?.generation).toEqual(expect.any(String));
-	// The provider corrects the impossible refund: its own read now verifies it as failed.
 	ops[ops.length - 1] = refund("excess", 0, "failed");
 	const consistent = row();
 	const options = { owes: () => false, logger: { warn: () => {} } };
 	const provider = { id: "fake" };
-	// A write planned against another (or no) generation leaves the block, even with a clock far ahead.
 	for (const clearsDiscrepancy of [undefined, "an-older-generation"]) {
 		const stale = reduceFacts(consistent, provider, [], {
 			...options,
@@ -1100,14 +1022,12 @@ it("clears a block only by the generation a read planned against, whatever the c
 		});
 		expect(stale.patch?.appliedOperations, String(clearsDiscrepancy)).toBeUndefined();
 	}
-	// The matching generation clears it, even with a clock far behind the block's recording time.
 	const cleared = reduceFacts(consistent, provider, [], {
 		...options,
 		now: new Date(0),
 		clearsDiscrepancy: String(blocked?.generation),
 	});
 	expect(readLedger(String(cleared.patch?.appliedOperations ?? null)).discrepancy).toBeUndefined();
-	// The next reconciliation planned from the blocked row clears it at once, with no wait.
 	expect((await admin("reconcile")).status).toBe(200);
 	expect(block()).toBeUndefined();
 	expect(refundableMinor(row())).toBe(10000);
@@ -1123,8 +1043,7 @@ it("ignores clock skew in both directions when a block clears", async () => {
 	ops[ops.length - 1] = refund("excess", 0, "failed");
 	vi.useFakeTimers({ toFake: ["Date"] });
 	try {
-		// A worker whose clock runs an hour ahead, holding a row loaded before the block, whose
-		// re-plan cannot verify the required refund: the block stays.
+		// A worker an hour ahead, holding a row from before the block, cannot verify the refund.
 		vi.setSystemTime(Date.now() + 3_600_000);
 		const read = ownRefundRead(t);
 		t.fake.fetchRefund = async () => {
@@ -1133,8 +1052,7 @@ it("ignores clock skew in both directions when a block clears", async () => {
 		await reconcileOrder(context, engine, t.fake, stale, id).catch(() => undefined);
 		expect(block()).toBeDefined();
 		t.fake.fetchRefund = read;
-		// A worker whose clock runs two hours behind the block's recording time, planning from the
-		// blocked row and verifying every required refund: the block clears at once.
+		// A worker two hours behind, planning from the blocked row, verifies every required refund.
 		vi.setSystemTime(Date.now() - 3 * 3_600_000);
 		await reconcileOrder(context, engine, t.fake, row(), id);
 		expect(block()).toBeUndefined();
@@ -1156,7 +1074,6 @@ it("re-plans once when a clean read meets a block its row did not carry", async 
 		return read(order, refundId, context);
 	};
 	await reconcileOrder(await t.context(), engine, t.fake, stale, id);
-	// The stale plan read nothing it was not told about; the re-plan read the required refund.
 	expect([asked, block()]).toEqual([["excess"], undefined]);
 });
 
@@ -1194,7 +1111,6 @@ it("never clears a newer raise that landed between a read's plan and its write",
 	const reconciling = admin("reconcile");
 	await planned.promise;
 	try {
-		// Meanwhile another observation raises the block again, requiring a refund A never planned.
 		await t.webhook({ type: "refund", orderId: id, refundId: "late" });
 		expect(block()?.refundIds).toEqual(["excess", "late"]);
 		expect(block()?.generation).not.toBe(first?.generation);
@@ -1203,8 +1119,6 @@ it("never clears a newer raise that landed between a read's plan and its write",
 		resume.resolve();
 	}
 	await reconciling;
-	// A verified everything the first raise required, but its write met the newer generation; its
-	// one re-plan could not verify `late`, so the block stands.
 	expect(block()?.refundIds).toEqual(["excess", "late"]);
 });
 
@@ -1213,8 +1127,7 @@ it("a second observation verifies every detail required by the block at commit",
 	const waiting = deferred(),
 		resume = deferred();
 	let pause = false;
-	// The slow delivery pauses in its order read, with its row already loaded, while the named
-	// delivery raises the block.
+	// The slow delivery pauses in its order read, row loaded, while the named delivery raises the block.
 	const readOrder = t.fake.fetchOrder.bind(t.fake);
 	t.fake.fetchOrder = async (...args) => {
 		if (pause) {
@@ -1235,7 +1148,7 @@ it("a second observation verifies every detail required by the block at commit",
 	try {
 		await t.webhook({ type: "refund", orderId: id, refundId: "detail", deliveryId: "named" });
 		expect(block()?.refundIds).toEqual(["detail"]);
-		// Wait past the strict millisecond boundary. The paused request already loaded its row.
+		// Wait past the strict millisecond boundary.
 		await new Promise((resolve) => setTimeout(resolve, 6));
 	} finally {
 		resume.resolve();
@@ -1276,25 +1189,21 @@ it("pairs each retained source with the reads that cover it", () => {
 	const op = (state: RefundState, amountMinor: number) => refund("x", amountMinor, state);
 	const succeeded = (amountMinor: number) => ({ state: "succeeded" as const, amountMinor });
 	const pending = (amountMinor: number) => ({ state: "pending" as const, amountMinor });
-	// A readable record of nothing never covers, whatever was retained.
 	expect(readCoversRefund(op("unknown", 0), undefined)).toBe(false);
 	expect(readCoversRefund(op("pending", 0), undefined)).toBe(false);
-	// Without retained money (a typed error's ID), any money evidence covers.
 	expect(readCoversRefund(op("failed", 0), undefined)).toBe(true);
 	expect(readCoversRefund(op("pending", 100), undefined)).toBe(true);
-	// A retained success needs a success of at least its amount.
 	expect(readCoversRefund(op("succeeded", 900), { detail: succeeded(900) })).toBe(true);
 	expect(readCoversRefund(op("succeeded", 1000), { detail: succeeded(900) })).toBe(true);
 	expect(readCoversRefund(op("succeeded", 400), { detail: succeeded(900) })).toBe(false);
 	expect(readCoversRefund(op("pending", 900), { detail: succeeded(900) })).toBe(false);
 	expect(readCoversRefund(op("unknown", 900), { list: succeeded(900) })).toBe(false);
-	// A definitive failure explains a list entry, never the refund's own record of a success.
+	// A failure explains a list entry, never the refund's own record of a success.
 	expect(readCoversRefund(op("failed", 0), { list: succeeded(900) })).toBe(true);
 	expect(readCoversRefund(op("failed", 0), { detail: succeeded(900) })).toBe(false);
 	expect(readCoversRefund(op("failed", 0), { detail: succeeded(900), list: succeeded(900) })).toBe(
 		false,
 	);
-	// Retained open money: a failure, at least as much live money, or a (partial) success.
 	expect(readCoversRefund(op("failed", 0), { detail: pending(3000) })).toBe(true);
 	expect(readCoversRefund(op("pending", 3000), { detail: pending(3000) })).toBe(true);
 	expect(readCoversRefund(op("pending", 2000), { detail: pending(3000) })).toBe(false);
@@ -1328,7 +1237,7 @@ it("a retained success above the capture is covered by a read of what the captur
 	const { t, id, admin, ops, row, block } = await settled();
 	ops.push(refund("x", 3000), refund("a", 3000), refund("b", 2000), refund("c", 1000));
 	ops.push(refund("d", 1000));
-	// A corrupt read: x's own record and the order's list both say 10,000; x really settled 3,000.
+	// x's own record and the order's list both say 10,000; x really settled 3,000.
 	const corrupt = (o: PaymentMoneyOperation) => (o.id === "x" ? { ...o, amountMinor: 10000 } : o);
 	t.gateway.snapshotOverrides.push((s) => ({
 		...s,
@@ -1344,7 +1253,6 @@ it("a retained success above the capture is covered by a read of what the captur
 		detail: { state: "succeeded", amountMinor: 10000 },
 		list: { state: "succeeded", amountMinor: 10000 },
 	});
-	// The other refunds verified in the pass leave exactly x's 3,000.
 	expect((await admin("reconcile")).status).toBe(200);
 	expect([block(), row().refundedAmountMinor, refundableMinor(row())]).toEqual([
 		undefined,
@@ -1365,7 +1273,7 @@ it("does not clear a block by proof against a capture the write raises", async (
 	vi.spyOn(t.fake, "fetchOrder").mockResolvedValue(before);
 	vi.spyOn(t.fake, "fetchRefund").mockResolvedValue({ ...detail, order: after });
 	// No independently unreadable ID: the read itself must not cover the retained 500.
-	const row = t.orderRow() as unknown as OrderRecord;
+	const row = t.record();
 	const ledger = readLedger(row.appliedOperations);
 	ledger.discrepancy = {
 		generation: "review",
@@ -1383,38 +1291,29 @@ it("does not clear a block by proof against a capture the write raises", async (
 
 it("a lower Tap refund GET cannot explain the successful refund a rejected observation saw", async () => {
 	const { api, t, id } = await tapOrder({ reconcile: false });
-	const row = () => t.orderRow() as unknown as OrderRecord;
+	const row = () => t.record();
 	const block = () => t.ledger().discrepancy;
 	const seen = String(api.refundOnProvider(9).id);
 	const context = await t.context();
 	const list = vi
 		.spyOn(api.provider.client, "listRefunds")
 		.mockResolvedValue({ refunds: [], has_more: false });
-	// The charge GET answers an older version, before capture and refund, while the refund's own GET
-	// already reports the 900 success: the write is rejected and the block keeps that evidence.
-	api.show("charge-initiated-sar");
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
+	// The charge GET answers a version from before capture; the refund's GET already reports 900.
+	showWithoutRefunds(api, "charge-initiated-sar");
 	await expect(
 		reconcileOrder(context, engine, api.provider, row(), id, { refundIds: [seen] }),
 	).rejects.toThrow(/exceed/);
 	expect(block()?.refundEvidence?.[seen]).toMatchObject({
 		detail: { state: "succeeded", amountMinor: 900 },
 	});
-	// The captured charge, a lagging empty refund list, and a refund GET that answers less than the
-	// refund settled: a valid read, but not one that accounts for the 900 the block kept.
-	api.show("charge-captured-sar");
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
+	// A valid read whose refund GET answers less than the 900 the block kept.
+	showWithoutRefunds(api, "charge-captured-sar");
 	const retrieve = api.provider.client.retrieveRefund.bind(api.provider.client);
 	const lower = vi
 		.spyOn(api.provider.client, "retrieveRefund")
 		.mockImplementation(async (refundId) => ({ ...(await retrieve(refundId)), amount: 4 }));
 	await reconcileOrder(context, engine, api.provider, row(), id);
 	expect(block()).toBeDefined();
-	// The full record reads back: the block clears and the refund is booked.
 	lower.mockRestore();
 	list.mockRestore();
 	await reconcileOrder(context, engine, api.provider, row(), id);
@@ -1434,10 +1333,7 @@ it("a Tap normalization error that observed a succeeded amount cannot be dischar
 	});
 	expect((await admin("reconcile")).status).toBe(409);
 	expect(block()?.refundIds).toContain(native.id);
-	api.show("charge-captured-sar");
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
+	showWithoutRefunds(api, "charge-captured-sar");
 	vi.spyOn(api.provider.client, "listRefunds").mockResolvedValue({ refunds: [], has_more: false });
 	const get = api.provider.client.retrieveRefund.bind(api.provider.client);
 	vi.spyOn(api.provider.client, "retrieveRefund").mockImplementation(async (refundId) => ({
@@ -1445,23 +1341,19 @@ it("a Tap normalization error that observed a succeeded amount cannot be dischar
 		amount: 3,
 	}));
 	await admin("reconcile");
-	expect(!!block() || refundableMinor(t.orderRow() as unknown as OrderRecord) <= 150).toBe(true);
+	expect(!!block() || refundableMinor(t.record()) <= 150).toBe(true);
 });
 
 it("Tap retains a known refund ID when the adapter rejects the charge before returning its snapshot", async () => {
 	const { api, t, admin } = await tapOrder();
 	const r = api.refundOnProvider(9);
-	// A stale charge status beside newer embedded refund data contradicts the charge.
 	api.patch((charge) => {
 		charge.status = "INITIATED";
 	});
 	await admin("reconcile");
 	expect(t.ledger().discrepancy).toBeDefined();
-	api.show("charge-captured-sar");
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
-	// A successful but lagging list. GET by ID still returns the verified 900.
+	showWithoutRefunds(api, "charge-captured-sar");
+	// A lagging list; GET by ID still returns the verified 900.
 	vi.spyOn(api.provider.client, "listRefunds").mockResolvedValueOnce({
 		refunds: [],
 		has_more: false,
@@ -1469,14 +1361,23 @@ it("Tap retains a known refund ID when the adapter rejects the charge before ret
 	await admin("reconcile");
 	expect({
 		required: t.ledger().discrepancy?.refundIds,
-		available: refundableMinor(t.orderRow() as unknown as OrderRecord),
+		available: refundableMinor(t.record()),
 	}).toSatisfy(
 		(s: { required?: string[]; available: number }) =>
 			s.required?.includes(String(r.id)) || s.available <= 150,
 	);
 });
 
-it("retains the block when a previously observed excessive refund drops out of the list", async () => {
+it.each<[string, (list: ReturnType<typeof vi.spyOn>) => unknown]>([
+	[
+		"keeps a discrepancy that only the Tap refund collection can answer when that collection fails",
+		(list) => list.mockRejectedValue(new Error("collection unavailable")),
+	],
+	[
+		"retains the block when a previously observed excessive refund drops out of the list",
+		(list) => list.mockResolvedValue({ refunds: [], has_more: false }),
+	],
+])("%s", async (_title, listAnswers) => {
 	const { api, t, admin } = await tapOrder();
 	const excessive = api.refundOnProvider(11);
 	api.patch((charge) => {
@@ -1484,12 +1385,17 @@ it("retains the block when a previously observed excessive refund drops out of t
 	});
 	await admin("reconcile");
 	expect(t.ledger().discrepancy?.reason).toMatch(/exceed/i);
-	vi.spyOn(api.provider.client, "listRefunds").mockResolvedValue({ refunds: [], has_more: false });
+	listAnswers(vi.spyOn(api.provider.client, "listRefunds"));
 	expect(
 		(await api.provider.fetchRefund(api.lastId(), String(excessive.id), ctx)).amountMinor,
 	).toBe(1100);
 	await admin("reconcile");
 	expect(t.ledger().discrepancy).toBeDefined();
+	const sent = () =>
+		api.requests.filter((r) => r.method === "POST" && r.path === "/v2/refunds").length;
+	const before = sent();
+	await admin("refund", { merchantRefundId: "after-incomplete-read", totalAmount: sar("1.00") });
+	expect(sent() - before).toBe(0);
 });
 
 it.each([
@@ -1513,7 +1419,7 @@ it.each([
 		if (key === id) throw new Error("detail temporarily unavailable");
 		return normalRead(key);
 	});
-	// Same charge, ID and currency in both projections. The list and embedded copy disagree on amount.
+	// The list and embedded copy disagree on amount for the same refund.
 	const list = vi.spyOn(api.provider.client, "listRefunds").mockResolvedValue({
 		has_more: false,
 		refunds: [
@@ -1530,10 +1436,7 @@ it.each([
 	expect(detail).toHaveBeenCalledWith(id);
 	expect(t.ledger().discrepancy?.refundIds).toContain(excess.id);
 	if (trigger === "excess") excess.status = "FAILED";
-	api.show("charge-captured-sar");
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
+	showWithoutRefunds(api, "charge-captured-sar");
 	list.mockResolvedValue({ refunds: [], has_more: false });
 	detail.mockRestore();
 	await admin("reconcile");
@@ -1569,9 +1472,8 @@ it("an ID a typed error named without money is covered by a failure, not by an u
 
 it("an older Moyasar invoice that answers unknown/0 cannot explain an observed successful refund", async () => {
 	const { api, t, id } = await moyasarOrder({ show: null });
-	const row = () => t.orderRow() as unknown as OrderRecord;
-	// A refund notification starts the pass before this worker has ever booked the capture.
-	// The first invoice GET returns the older created invoice. The detail GET sees the refund.
+	const row = () => t.record();
+	// The pass starts before the capture is booked; the first invoice GET answers the created invoice.
 	const fetchOrder = api.provider.fetchOrder.bind(api.provider);
 	vi.spyOn(api.provider, "fetchOrder").mockImplementationOnce(async (...args) => {
 		const earlier = await fetchOrder(...args);
@@ -1583,10 +1485,9 @@ it("an older Moyasar invoice that answers unknown/0 cannot explain an observed s
 	const detailId = `${String((api.render(id).payments as { id: string }[])[0]?.id)}:refund`;
 	api.show("invoice-created");
 	const context = await t.context();
-	// The detail read carries the invoice it read, so the same pass books the capture beside the refund.
 	await reconcileOrder(context, engine, api.provider, row(), id, { refundIds: [detailId] });
 	expect([row().capturedAmountMinor, row().refundedAmountMinor]).toEqual([1000, 900]);
-	// An older paid invoice, from after purchase but before the dashboard refund, serves both GETs.
+	// A paid invoice from before the dashboard refund serves both GETs.
 	api.show("invoice-paid");
 	await reconcileOrder(context, engine, api.provider, row(), id);
 	expect({
@@ -1607,9 +1508,7 @@ it("an unnamed malformed Moyasar refund cannot be disproved by a coherent earlie
 	expect(t.ledger().discrepancy).toBeDefined();
 	api.show("invoice-paid");
 	expect((await admin("reconcile")).status).toBe(200);
-	expect(
-		!!t.ledger().discrepancy || refundableMinor(t.orderRow() as unknown as OrderRecord) <= 700,
-	).toBe(true);
+	expect(!!t.ledger().discrepancy || refundableMinor(t.record()) <= 700).toBe(true);
 });
 
 it("a rejected partial success keeps the larger request from the preceding rejected read", async () => {
@@ -1631,7 +1530,6 @@ it("a second pass cannot silently release a partial reserve that kept the first 
 	ops.push(refund("old", 8000, "pending"), refund("partial", 3000, "pending"));
 	expect((await admin("reconcile")).status).toBe(409);
 	ops.splice(-2, 2, refund("old", 8000, "failed"), refund("partial", 1000), refund("later", 8500));
-	// The arithmetic is sound at the provider after it closes the partial at 1,000.
 	const first = await admin("reconcile");
 	const resolve = await admin("resolve-refund", {
 		refundId: "partial",

@@ -1,16 +1,15 @@
-// Races the engine leaves to the database, on real SQL adapters: node:sqlite, and Postgres when
-// STREAMPAY_TEST_DATABASE_URL is set. The schema comes from Better Auth's migrations of the plugin.
+// Races the engine leaves to the database: node:sqlite, and Postgres when STREAMPAY_TEST_DATABASE_URL is set.
 import type { DatabaseSync } from "node:sqlite";
 import type { BetterAuthOptions } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { PaymentProviderError } from "../../../src/payments/core/errors";
-import type { PaymentMoneyOperation, PaymentRefundState } from "../../../src/payments/core/types";
+import type { PaymentRefundState } from "../../../src/payments/core/types";
 import { isUniqueConstraintError } from "../../../src/payments/core/unique";
 import { gccPayments } from "../../../src/payments/plugin";
 import { admin } from "../../../src/payments/plugins/admin";
 import { checkout } from "../../../src/payments/plugins/checkout";
-import { commitBlock, evidencePlan } from "../../../src/payments/plugins/commit";
+import { openEvidence } from "../../../src/payments/plugins/commit";
 import { readLedger } from "../../../src/payments/plugins/ledger";
 import { type OrderRecord, orderById, refundableMinor } from "../../../src/payments/plugins/order";
 import {
@@ -34,6 +33,7 @@ import {
 	fakeProvider,
 	type Instance,
 	makeInstance,
+	refundOp,
 	sar,
 	settledCheckout,
 } from "../_harness";
@@ -137,11 +137,8 @@ function orderData(orderReferenceId: string, extra: Record<string, unknown> = {}
 	};
 }
 
-const refund = (
-	id: string,
-	amountMinor: number,
-	state: PaymentRefundState = "succeeded",
-): PaymentMoneyOperation => ({ kind: "refunded", id, amountMinor, currency: "SAR", state });
+const refund = (id: string, amountMinor: number, state: PaymentRefundState = "succeeded") =>
+	refundOp(id, amountMinor, { state });
 
 const ENGINE = { callbacks: undefined };
 
@@ -359,7 +356,7 @@ for (const backend of [SQLITE, POSTGRES]) {
 				t.admin(id, "refund", { totalAmount: sar("30.00"), merchantRefundId: "r-1" });
 			t.gateway.refundMode = "dropped";
 			expect((await send()).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-			// Age the dispatch past the in-flight grace, so a retry may replay it inside the window.
+			// Past the in-flight grace, a retry may replay the dispatch inside the window.
 			const row = await orderOf(t, "resend-race");
 			const aged = JSON.parse(String(row.moneyCommands)).map(
 				(entry: { reservedAt: number; leaseUntil: number }) => ({
@@ -405,14 +402,12 @@ it.skipIf(!hasNodeSqlite)(
 		const original = await row();
 		const raises = await Promise.all(
 			["a", "b"].map((name) =>
-				commitBlock(
+				openEvidence(
 					ctx,
 					{ engine: ENGINE, provider: t.fake },
 					orderById(original.id),
-					new Error(name),
-					{ refundIds: [name], voidIds: [`v${name}`] },
-					evidencePlan(original),
-				),
+					original,
+				).block(new Error(name), { refundIds: [name], voidIds: [`v${name}`] }),
 			),
 		);
 		const blocked = (await ledger()).discrepancy;
@@ -442,10 +437,7 @@ it.skipIf(!hasNodeSqlite)(
 		const before = await row();
 		const raises = await Promise.all(
 			(["list", "detail"] as const).map((source) =>
-				commitBlock(
-					ctx,
-					{ engine: ENGINE, provider: t.fake },
-					orderById(before.id),
+				openEvidence(ctx, { engine: ENGINE, provider: t.fake }, orderById(before.id), before).block(
 					new Error(source),
 					{
 						refundIds: ["shared"],
@@ -458,7 +450,6 @@ it.skipIf(!hasNodeSqlite)(
 							},
 						},
 					},
-					evidencePlan(before),
 				),
 			),
 		);

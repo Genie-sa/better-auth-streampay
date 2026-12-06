@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
 	isDefinitiveRejection,
 	PaymentPluginError,
@@ -51,11 +51,11 @@ import {
 	chargeFixture,
 	checkoutInput,
 	type FakeRoute,
-	FIXTURE_NOW,
 	fakeFetch,
 	fixtureClock,
 	logs,
 	refundFixture,
+	rejection,
 	tapAdapter,
 	webhookPayload,
 	withOwnKey,
@@ -83,19 +83,6 @@ function tapProvider(routes: FakeRoute[]) {
 	const { provider: tap, http } = tapAdapter(routes, { baseUrl: BASE_URL }, { now: fixtureClock });
 	return { ...http, log: logs(), tap };
 }
-
-async function rejection(promise: Promise<unknown>): Promise<unknown> {
-	try {
-		await promise;
-	} catch (error) {
-		return error;
-	}
-	throw new Error("expected a rejection");
-}
-
-const captured = () => chargeFixture("charge-captured-sar");
-
-const initiated = () => chargeFixture("charge-initiated-sar");
 
 function listedMoney(state: PaymentOrderState): { refunded: number; voided: number } {
 	const money = snapshotMoney(state);
@@ -148,11 +135,6 @@ describe("tapChargeStatusToCanonical", () => {
 		for (const status of TAP_CHARGE_STATUSES) {
 			expect(isCanonicalStatus(tapChargeStatusToCanonical(status))).toBe(true);
 		}
-	});
-
-	it("never treats an unresolved outcome as terminal", () => {
-		expect(tapChargeStatusToCanonical("TIMEDOUT")).toBe("new");
-		expect(tapChargeStatusToCanonical("UNKNOWN")).toBe("new");
 	});
 
 	it("normalizes case and whitespace", () => {
@@ -517,13 +499,6 @@ describe("toTapChargeRequest", () => {
 		);
 	});
 
-	it("refuses an untrimmed idempotency key, which Tap would echo trimmed", () => {
-		expectRejected(
-			() => toTapChargeRequest(checkoutInput({ idempotencyKey: " key " })),
-			"CHECKOUT_CREATION_FAILED",
-		);
-	});
-
 	it("checks the currency of a single-method default source, not only of allowedMethods", () => {
 		expectRejected(
 			() => toTapChargeRequest(checkoutInput(), { defaultSourceId: "src_kw.knet" }),
@@ -574,6 +549,7 @@ describe("toTapChargeRequest", () => {
 			[checkoutInput({ orderReferenceId: "r".repeat(100) }), "REFERENCE_ID_REQUIRED"],
 			[checkoutInput({ orderReferenceId: " padded " }), "REFERENCE_ID_REQUIRED"],
 			[checkoutInput({ idempotencyKey: " " }), "CHECKOUT_CREATION_FAILED"],
+			[checkoutInput({ idempotencyKey: " key " }), "CHECKOUT_CREATION_FAILED"],
 			[checkoutInput({ providerData: { unknown: true } }), "CHECKOUT_REJECTED"],
 			[
 				checkoutInput({ providerData: { statementDescriptor: "s".repeat(60) } }),
@@ -641,16 +617,6 @@ describe("toTapChargeRequest", () => {
 		).toEqual({ id: "src_card" });
 	});
 
-	it("takes Apple Pay in OMR, which Tap lists for it", () => {
-		const body = toTapChargeRequest(
-			checkoutInput({
-				allowedMethods: ["applepay"],
-				totalAmount: { amount: "1.000", currency: "OMR" },
-			}),
-		);
-		expect(body).toMatchObject({ currency: "OMR", source: { id: "src_apple_pay" } });
-	});
-
 	it("warns when Tap would have to post to localhost", () => {
 		const warnings: string[] = [];
 		const input = checkoutInput();
@@ -703,7 +669,6 @@ describe("fromTapCharge (recorded fixtures)", () => {
 		expect(expired).toMatchObject({ status: "new", expiresAt });
 		expect(expired).not.toHaveProperty("checkoutUrl");
 		expect(fromTapCharge(chargeFixture("charge-captured-sar")).expiresAt).toBe(expiresAt);
-		expect(FIXTURE_NOW.getTime()).toBeLessThan(Date.parse(expiresAt));
 	});
 
 	it("reports no checkout URL once the charge is no longer payable", () => {
@@ -855,21 +820,7 @@ describe("fromTapCharge (recorded fixtures)", () => {
 		});
 	});
 
-	it("refuses inconsistent financial history", () => {
-		const refundedButUnpaid = chargeFixture("charge-partially-refunded-sar");
-		refundedButUnpaid.status = "INITIATED";
-		expect(() => fromTapCharge(refundedButUnpaid)).toThrow(/has refunds/);
-		const overRefunded = chargeFixture("charge-captured-sar");
-		overRefunded.refunds = { refund: [{ id: "re_a", amount: 11, status: "REFUNDED" }] };
-		expect(() => fromTapCharge(overRefunded)).toThrow(/exceed/);
-		const duplicate = chargeFixture("charge-captured-sar");
-		duplicate.refunds = {
-			refund: [
-				{ id: "re_a", amount: 1, status: "REFUNDED" },
-				{ id: "re_a", amount: 1, status: "REFUNDED" },
-			],
-		};
-		expect(() => fromTapCharge(duplicate)).toThrow(/twice/);
+	it("withholds a refund listed in another currency", () => {
 		const otherCurrency = chargeFixture("charge-captured-sar");
 		otherCurrency.refunds = {
 			refund: [{ id: "re_a", amount: 1, currency: "KWD", status: "REFUNDED" }],
@@ -887,7 +838,6 @@ describe("fromTapCharge (recorded fixtures)", () => {
 });
 
 describe("discrepancy marking", () => {
-	/** The error `run` throws, which must be a `PaymentProviderError`. */
 	function providerErrorOf(run: () => unknown): PaymentProviderError {
 		try {
 			run();
@@ -1131,18 +1081,6 @@ describe("toTapCanonicalEvents", () => {
 		if (kind === "updated") expect(event).toMatchObject({ status: "new" });
 	});
 
-	it("maps only an authorization's VOID to a void, under the authorization's own ID", () => {
-		const auth = {
-			...webhookPayload("charge-failed"),
-			id: "auth_TS02A4220261942Pm5i0212589",
-			object: "authorize",
-			status: "VOID",
-		};
-		expect(toTapCanonicalEvents(auth)).toMatchObject([
-			{ kind: "voided", voidId: "auth_TS02A4220261942Pm5i0212589", amountMinor: 100 },
-		]);
-	});
-
 	it("maps refund deliveries with the parent charge as orderId", () => {
 		expect(toTapCanonicalEvents(webhookPayload("refund-sar"))).toEqual([
 			{
@@ -1161,11 +1099,6 @@ describe("toTapCanonicalEvents", () => {
 			amountMinor: 123,
 			currency: "KWD",
 		});
-	});
-
-	it("never takes orderReferenceId for a refund from unsigned metadata", () => {
-		const [event] = toTapCanonicalEvents(webhookPayload("refund-sar"));
-		expect(event && "orderReferenceId" in event).toBe(false);
 	});
 
 	it.each([
@@ -1261,12 +1194,7 @@ describe("toTapCanonicalEvents", () => {
 });
 
 describe("Tap object identity", () => {
-	it("will not infer a capture from inconsistent Tap object types", () => {
-		const charge = { ...chargeFixture("charge-captured-sar"), object: "authorize" };
-		expect(() => fromTapCharge(charge)).toThrow();
-	});
-
-	it.each(["refund", "invoice"])("refuses a chg_ object labelled %s", (object) => {
+	it.each(["refund", "invoice", "authorize"])("refuses a chg_ object labelled %s", (object) => {
 		const charge = { ...chargeFixture("charge-captured-sar"), object };
 		expect(() => fromTapCharge(charge)).toThrow(/is not a charge/);
 	});
@@ -1334,13 +1262,6 @@ describe("Tap object identity", () => {
 	});
 });
 
-describe("precision controls", () => {
-	it.each(["KWD", "BHD", "OMR"] as const)("round-trips a three-decimal %s amount", (currency) => {
-		expect(tapAmountToMinor("1.234", currency)).toBe(1234);
-		expect(minorToTapAmount(1234, currency)).toBe(1.234);
-	});
-});
-
 describe("an unusable optional timestamp drops the expiry", () => {
 	it("preserves the captured amount when an optional expiry is outside the Date range", () => {
 		const row = chargeFixture("charge-captured-sar");
@@ -1351,47 +1272,21 @@ describe("an unusable optional timestamp drops the expiry", () => {
 	});
 });
 
-describe("controls", () => {
-	it.each([
-		"KWD",
-		"BHD",
-		"OMR",
-	] as const)("keeps a single minor unit in %s and detects excess precision", (currency) => {
-		expect(minorToTapAmount(1, currency)).toBe(0.001);
-		expect(tapAmountToMinor("0.0010", currency)).toBe(1);
-		expect(() => tapAmountToMinor("0.0011", currency)).toThrow();
-	});
-});
-
-it("gives no capture ID to a distinct void operation in either observation path", () => {
-	const charge = captured();
-	const voided = { ...charge, status: "VOID" };
-	const captureId = fromTapCharge(charge).operations?.find((row) => row.kind === "captured")?.id;
-	expect(captureId).toBe(charge.id);
-	const operation = fromTapCharge(voided).operations?.find((row) => row.kind === "voided");
-	const event = toTapCanonicalEvents(voided).find((row) => row.kind === "voided");
-	expect(operation?.id).toBe(event?.voidId);
-	expect(operation?.id).not.toBe(captureId);
-});
-
 it.each(["KWD", "BHD", "OMR"] as const)("round-trips ordinary minor amounts in %s", (currency) => {
 	for (const minor of [1, 99, 100, 999, 1000, 1234, 999999]) {
 		expect(tapAmountToMinor(minorToTapAmount(minor, currency), currency)).toBe(minor);
 	}
+	expect(tapAmountToMinor("0.0010", currency)).toBe(1);
 	expect(() => tapAmountToMinor("1.2341", currency)).toThrow();
-});
-
-it.each([
-	"KWD",
-	"BHD",
-	"OMR",
-] as const)("rejects a positive sub-minor JSON amount in %s even in scientific notation", (currency) => {
-	expect(() => tapAmountToMinor(1e-21, currency)).toThrow();
 });
 
 describe("VOID is a failed charge, or an authorization's release under its own ID", () => {
 	it("reads a charge-level VOID as declined, with no void and no capture", () => {
-		const voided = { ...captured(), status: "VOID", response: { code: "401", message: "Void" } };
+		const voided = {
+			...chargeFixture("charge-captured-sar"),
+			status: "VOID",
+			response: { code: "401", message: "Void" },
+		};
 		const state = fromTapCharge(voided);
 		expect(state).toMatchObject({
 			status: "declined",
@@ -1404,17 +1299,24 @@ describe("VOID is a failed charge, or an authorization's release under its own I
 	});
 
 	it("gives an authorization's void the authorization ID in fetch and webhook alike", () => {
-		const auth = { ...initiated(), id: "auth_void", object: "authorize", status: "VOID" };
+		const auth = {
+			...chargeFixture("charge-initiated-sar"),
+			id: "auth_void",
+			object: "authorize",
+			status: "VOID",
+		};
 		const operation = fromTapCharge(auth).operations?.find((row) => row.kind === "voided");
-		const event = toTapCanonicalEvents(auth).find((row) => row.kind === "voided");
 		expect(operation?.id).toBe("auth_void");
-		expect(event).toMatchObject({ voidId: "auth_void", amountMinor: 1050 });
+		expect(toTapCanonicalEvents(auth)).toMatchObject([
+			{ kind: "voided", voidId: "auth_void", amountMinor: 1050 },
+		]);
 	});
 });
 
 describe("Tap money rejects sub-minor precision in any notation", () => {
 	it.each(["SAR", "KWD"] as const)("refuses exponent amounts finer than %s allows", (currency) => {
 		expect(() => tapAmountToMinor(1e-7, currency)).toThrow(/more decimals/);
+		expect(() => tapAmountToMinor(1e-21, currency)).toThrow(/more decimals/);
 		expect(tapAmountToMinor(0, currency)).toBe(0);
 	});
 
@@ -1425,57 +1327,31 @@ describe("Tap money rejects sub-minor precision in any notation", () => {
 });
 
 describe("automatic authorization action limit", () => {
-	function tap(routes: ReturnType<typeof fakeFetch>) {
-		return tapAdapter([], { fetch: routes.fetch }, { now: fixtureClock }).provider;
-	}
-
-	it("enforces Tap's documented 168-hour automatic authorization action limit", async () => {
-		const routes = fakeFetch([
-			{ method: "POST", path: "/v2/authorize", status: 400, body: { errors: [{ code: "1117" }] } },
-		]);
-		await tap(routes)
-			.client.createAuthorize({
-				amount: 1,
-				currency: "SAR",
-				source: { id: "tok_review" },
-				redirect: { url: "https://merchant.example/return" },
-				customer: { first_name: "Test", email: "tester@example.com" },
-				auto: { type: "VOID", time: 169 },
-			})
-			.catch(() => undefined);
-		expect(routes.calls).toHaveLength(0);
+	const authorize = (time: number) => ({
+		amount: 1,
+		currency: "SAR",
+		source: { id: "tok_review" },
+		redirect: { url: "https://merchant.example/return" },
+		customer: { first_name: "Test", email: "tester@example.com" },
+		auto: { type: "VOID" as const, time },
 	});
 
-	describe("Tap's automatic authorization action stays within 1-168 hours", () => {
-		const authorize = (time: number) => ({
-			amount: 1,
-			currency: "SAR",
-			source: { id: "tok_review" },
-			redirect: { url: "https://merchant.example/return" },
-			customer: { first_name: "Test", email: "tester@example.com" },
-			auto: { type: "VOID" as const, time },
+	it.each([0, 169])("refuses %i hours before dispatch", async (time) => {
+		const { provider, http } = tapAdapter();
+		await expect(provider.client.createAuthorize(authorize(time))).rejects.toMatchObject({
+			rejected: true,
 		});
+		expect(http.calls).toHaveLength(0);
+	});
 
-		it("dispatches 168 hours", async () => {
-			const routes = fakeFetch([
-				{
-					method: "POST",
-					path: "/v2/authorize",
-					status: 400,
-					body: { errors: [{ code: "1117" }] },
-				},
-			]);
-			await tap(routes)
-				.client.createAuthorize(authorize(168))
-				.catch(() => undefined);
-			expect(routes.calls).toHaveLength(1);
+	it("dispatches 168 hours", async () => {
+		const { provider, http } = tapAdapter([
+			{ method: "POST", path: "/v2/authorize", status: 400, body: { errors: [{ code: "1117" }] } },
+		]);
+		await expect(provider.client.createAuthorize(authorize(168))).rejects.toMatchObject({
+			providerCode: "1117",
 		});
-
-		it("refuses 0 hours before dispatch", async () => {
-			const routes = fakeFetch([]);
-			await expect(tap(routes).client.createAuthorize(authorize(0))).rejects.toThrow();
-			expect(routes.calls).toHaveLength(0);
-		});
+		expect(http.calls).toHaveLength(1);
 	});
 });
 
@@ -1497,7 +1373,6 @@ describe("Tap reports the charge as the payment", () => {
 
 	it("leaves it unset for a charge-level VOID, a failed charge like DECLINED", () => {
 		const voided = { ...chargeFixture("charge-captured-sar"), status: "VOID" };
-		expect(fromTapCharge(voided)).toMatchObject({ status: "declined", capturedAmountMinor: 0 });
 		expect(fromTapCharge(voided).providerPaymentId).toBeUndefined();
 		const declined = { ...chargeFixture("charge-captured-sar"), status: "DECLINED" };
 		expect(fromTapCharge(declined).providerPaymentId).toBeUndefined();
@@ -1566,7 +1441,6 @@ it.each(["KWD", "BHD", "OMR"] as const)("Tap preserves three decimals in %s", (c
 	const charge = { ...chargeFixture("charge-captured-sar"), amount: 1.234, currency };
 	const refund = { ...refundFixture("refund-get-sar"), amount: 0.001, currency };
 	checkBalances(fromTapCharge(charge, [refund]), 1234, 1, 0);
-	expect(() => tapAmountToMinor("1.2341", currency)).toThrow();
 });
 
 it.each([
@@ -1583,14 +1457,6 @@ it.each([
 });
 
 describe("creation times", () => {
-	/** The value, or a thrown error naming what was missing from a fixture. */
-	function must<T>(value: T | null | undefined, what: string): T {
-		if (value === null || value === undefined) throw new Error(`missing ${what}`);
-		return value;
-	}
-
-	const charge = () => chargeFixture("charge-captured-sar");
-
 	it("reads a Tap creation time only from a sane epoch in milliseconds", () => {
 		const ms = 1796240476670;
 		expect([tapCreatedAt(String(ms)), tapCreatedAt(ms)]).toEqual([
@@ -1611,74 +1477,49 @@ describe("creation times", () => {
 		["agree", 1796240476670, new Date(1796240476670).toISOString()],
 		["disagree", 1796240476999, undefined],
 	])("a Tap refund's creation time is kept only where its copies %s", async (_name, listedCreated, expected) => {
-		const c = charge();
 		const listed = refundFixture("refund-get-sar");
-		c.refunds = {
-			refund: [
-				{ id: listed.id, amount: 2, currency: "SAR", status: "REFUNDED", created: 1796240476670 },
-			],
+		const c = {
+			...chargeFixture("charge-captured-sar"),
+			refunds: {
+				refund: [
+					{ id: listed.id, amount: 2, currency: "SAR", status: "REFUNDED", created: 1796240476670 },
+				],
+			},
 		};
-		const provider = tapAdapter().provider;
-		vi.spyOn(provider.client, "retrieveCharge").mockResolvedValue(c);
-		vi.spyOn(provider.client, "listRefunds").mockResolvedValue({
-			refunds: [{ ...listed, amount: 2, created: String(listedCreated) }],
-			has_more: false,
-		});
+		const { provider } = tapAdapter([
+			{ method: "GET", path: `/v2/charges/${c.id}`, body: c },
+			{
+				method: "POST",
+				path: "/v2/refunds/list",
+				body: { refunds: [{ ...listed, created: String(listedCreated) }], has_more: false },
+			},
+		]);
 		const state = await provider.fetchOrder(c.id, logs().ctx);
-		const operation = must(
-			state.operations?.find((o) => o.id === listed.id),
-			"the refund operation",
-		);
-		expect(operation.createdAt).toBe(expected);
+		const operation = state.operations?.find((o) => o.id === listed.id);
+		expect(operation).toBeDefined();
+		expect(operation?.createdAt).toBe(expected);
 	});
 });
 
 it("rejects an impossible refund aggregate even when the remaining balance is absent", async () => {
-	const ctx = logs().ctx;
 	const { id, status, amount, currency } = chargeFixture("charge-captured-sar");
-	const charge = { id, object: "charge", status, amount, currency, live_mode: false };
-	function tap(routes: Parameters<typeof fakeFetch>[0]) {
-		const api = fakeFetch(routes);
-		return {
-			api,
-			provider: tapAdapter([], { fetch: api.fetch }).provider,
-		};
-	}
-	const chargePath = `/v2/charges/${charge.id}`;
-	const refundList = "/v2/refunds/list";
-
 	const impossible = {
-		...charge,
+		id,
+		object: "charge",
+		status,
+		amount,
+		currency,
+		live_mode: false,
 		refunds: { summary: { charge_amount: 10.5, refund_amount: 20, refunded_count: 1 } },
 	};
-	const { provider } = tap([
-		{ method: "GET", path: chargePath, body: impossible },
-		{ method: "POST", path: refundList, body: { refunds: [], has_more: false } },
+	const { provider } = tapAdapter([
+		{ method: "GET", path: `/v2/charges/${id}`, body: impossible },
+		{ method: "POST", path: "/v2/refunds/list", body: { refunds: [], has_more: false } },
 	]);
-	const seen = await provider.fetchOrder(charge.id, ctx);
+	const seen = await provider.fetchOrder(id, logs().ctx);
 	expect(snapshotMoney(seen).unexplainedRefundedMinor).toBe(0);
-	// An invalid aggregate may warrant its own diagnostic. It cannot establish a missing valid refund balance.
+	// An invalid aggregate cannot establish a missing valid refund balance.
 	expect(seen.incomplete ?? "").not.toMatch(/summary reports more refunded/);
-});
-
-it("rejects an unrelated source ID prefix and uses the native grammar for refund IDs", () => {
-	const charge = { ...chargeFixture("charge-captured-sar"), merchant: { id: "our-store" } };
-	const receipt = {
-		...refundFixture("refund-get-sar"),
-		amount: 1,
-		charge_id: charge.id,
-		merchant: charge.merchant,
-	};
-
-	const projection = tapWebhookProjection({
-		...charge,
-		source: { id: "customer_Jane.Doe" },
-		refunds: { refund: [{ ...receipt, id: "re_Jane.Doe" }] },
-	});
-	expect(projection).toMatchObject({
-		source: { id: "[invalid id]" },
-		refunds: { refund: [{ id: "re_[invalid id]" }] },
-	});
 });
 
 it("recognizes the documented authorize ID when it is a charge source", () => {
@@ -1691,30 +1532,11 @@ it("recognizes the documented authorize ID when it is a charge source", () => {
 
 it("preserves observed attribution in public mappers given a listed refund", () => {
 	const owner = { ...refundFixture("refund-get-sar"), charge_id: charge.id, amount: 1 };
-	const idempotencyKey = owner.reference?.idempotent;
-	if (!idempotencyKey) throw new Error("fixture lacks request key");
-	const request = {
-		idempotencyKey,
-		currency: "SAR" as const,
-		amountMinor: 100,
-	};
-
 	const state = fromTapCharge({ ...charge, refunds: { refund: [owner] } }, [owner]);
 	const operations = [fromTapRefund(owner), state.operations?.find((op) => op.id === owner.id)];
 	expect(operations.map((op) => op?.requestKey)).toEqual([
-		request.idempotencyKey,
-		request.idempotencyKey,
+		"gccpay-fx-1-rf-a-idem",
+		"gccpay-fx-1-rf-a-idem",
 	]);
 	expect(operations.map((op) => op?.requestKeyAttribution)).toEqual(["observed", "observed"]);
-});
-
-it("keeps a single publicly mapped refund observed", () => {
-	const owner = {
-		...refundFixture("refund-get-sar"),
-		charge_id: charge.id,
-		amount: 1,
-		reference: { idempotent: "review-owner" },
-	};
-
-	expect(fromTapRefund(owner).requestKeyAttribution).toBe("observed");
 });

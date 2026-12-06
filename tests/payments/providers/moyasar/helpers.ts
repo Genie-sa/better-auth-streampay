@@ -86,6 +86,8 @@ export interface FakeRoute {
 	body?: unknown;
 	/** Thrown by fetch instead of answering, e.g. a timeout. */
 	error?: Error;
+	/** Answers every matching request instead of only the first. */
+	repeat?: boolean;
 }
 
 export interface RecordedCall {
@@ -125,7 +127,8 @@ export function fakeFetch(routes: FakeRoute[]): {
 				route.method === method &&
 				(typeof route.path === "string" ? route.path === path : route.path.test(path)),
 		);
-		const route = index >= 0 ? queue.splice(index, 1)[0] : undefined;
+		const route =
+			index < 0 ? undefined : queue[index]?.repeat ? queue[index] : queue.splice(index, 1)[0];
 		if (!route) throw new Error(`unexpected request ${method} ${path}`);
 		if (route.error) throw route.error;
 		return new Response(route.body === undefined ? "" : JSON.stringify(route.body), {
@@ -134,6 +137,51 @@ export function fakeFetch(routes: FakeRoute[]): {
 		});
 	};
 	return { fetch: fetchImpl as typeof globalThis.fetch, calls, pending: () => [...queue] };
+}
+
+/** One route; fetch throws an `Error` answer. */
+export function route(
+	method: string,
+	path: string | RegExp,
+	answer?: unknown,
+	status?: number,
+): FakeRoute {
+	if (answer instanceof Error) return { method, path, error: answer };
+	return status === undefined
+		? { method, path, body: answer }
+		: { method, path, status, body: answer };
+}
+
+/** Routes answering one request each, in turn, the last one repeating. A GET retry takes another. */
+export function replies(method: string, path: string | RegExp, answers: unknown[]): FakeRoute[] {
+	return answers.map((answer, index) => ({
+		...route(method, path, answer),
+		repeat: index === answers.length - 1,
+	}));
+}
+
+type Answers<T> = T | Error | Array<T | Error>;
+
+export interface MoyasarReplies {
+	invoice?: Answers<MoyasarInvoice>;
+	payment?: Answers<MoyasarPayment>;
+	refund?: Answers<MoyasarPayment>;
+	void?: Answers<MoyasarPayment>;
+	/** Invoice list pages. */
+	pages?: unknown[];
+}
+
+/** A route table for Moyasar's resource reads and mutations, by any ID; each list answers in turn. */
+export function moyasarReplies(spec: MoyasarReplies): FakeRoute[] {
+	const list = <T>(answers: Answers<T> | undefined) =>
+		answers === undefined ? [] : Array.isArray(answers) ? answers : [answers];
+	return [
+		...replies("GET", /^\/v1\/invoices\/[^/?]+$/, list(spec.invoice)),
+		...replies("GET", /^\/v1\/payments\/[^/]+$/, list(spec.payment)),
+		...replies("POST", /^\/v1\/payments\/[^/]+\/refund$/, list(spec.refund)),
+		...replies("POST", /^\/v1\/payments\/[^/]+\/void$/, list(spec.void)),
+		...replies("GET", /^\/v1\/invoices\?/, spec.pages ?? []),
+	];
 }
 
 export function timeoutError(): Error {

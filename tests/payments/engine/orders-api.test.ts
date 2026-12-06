@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import * as payments from "../../../src/payments";
 import {
 	PAYMENT_ERROR_CODES,
@@ -10,6 +10,7 @@ import { gccPaymentsSchema } from "../../../src/payments/schema";
 import {
 	type Instance,
 	makeInstance,
+	type PaidOrder,
 	paidCheckout,
 	paidOrder,
 	sar,
@@ -43,27 +44,25 @@ describe("API surface", () => {
 		expect(await t.sweep()).toMatchObject({ checked: 0, changed: 0, failed: [] });
 	});
 
-	it("adds WEBHOOK_PROCESSING to the error codes", () => {
-		expect(PAYMENT_ERROR_CODES.ORDER_AMBIGUOUS.code).toBe("ORDER_AMBIGUOUS");
+	it("publishes each error code under its own name", () => {
+		for (const code of [
+			"ORDER_AMBIGUOUS",
+			"WEBHOOK_PROCESSING",
+			"PROVIDER_RATE_LIMITED",
+			"UNDERPAID",
+			"WEBHOOK_EVENT_NOT_REDELIVERABLE",
+		] as const)
+			expect(PAYMENT_ERROR_CODES[code].code).toBe(code);
 		expect(PAYMENT_ERROR_CODES.RESOLVE_CHECKOUT_INCOMPLETE.message).toMatch(
 			/totalAmount and description/,
 		);
-		expect(PAYMENT_ERROR_CODES).toHaveProperty("WEBHOOK_PROCESSING");
-		expect(PAYMENT_ERROR_CODES).toHaveProperty("PROVIDER_RATE_LIMITED");
-		expect(PAYMENT_ERROR_CODES).toHaveProperty("UNDERPAID");
-		expect(PAYMENT_ERROR_CODES.WEBHOOK_EVENT_NOT_REDELIVERABLE.code).toBe(
-			"WEBHOOK_EVENT_NOT_REDELIVERABLE",
-		);
 	});
 
-	it("stores no raw provider payload, and keeps private columns out of responses", () => {
+	it("keeps private columns out of responses and indexes the lookup columns", () => {
 		const order = gccPaymentsSchema.gccPaymentOrder.fields as Record<
 			string,
 			{ returned?: boolean; unique?: boolean; index?: boolean }
 		>;
-		expect(order).not.toHaveProperty("rawData");
-		// The hosted page is a bearer link: it is read fresh from the provider, never stored.
-		expect(order).not.toHaveProperty("checkoutUrl");
 		for (const field of ["returnTokenHash", "providerSummary", "checkoutAttempt", "moneyCommands"])
 			expect(order[field]?.returned, field).toBe(false);
 		expect(order.orderReferenceId?.unique).toBe(true);
@@ -72,24 +71,23 @@ describe("API surface", () => {
 		expect(order.callbacksDueAt?.index).toBe(true);
 	});
 
+	const refundAs = (admin: PaidOrder["admin"], merchantRefundId: string) =>
+		admin("refund", { totalAmount: sar(100), merchantRefundId });
+
 	it("limits merchantRefundId to 50 characters, like the providers", async () => {
 		expect(payments.MERCHANT_REFUND_ID_MAX_LENGTH).toBe(50);
 		const { t, admin } = await paidOrder();
-		const refund = (merchantRefundId: string) =>
-			admin("refund", { totalAmount: sar(100), merchantRefundId });
-		expect((await refund("x".repeat(51))).status).toBe(400);
+		expect((await refundAs(admin, "x".repeat(51))).status).toBe(400);
 		expect(t.gateway.callsOf("refund")).toHaveLength(0);
-		expect((await refund("x".repeat(50))).status).toBe(200);
+		expect((await refundAs(admin, "x".repeat(50))).status).toBe(200);
 	});
 
 	it("refuses a merchantRefundId with surrounding whitespace instead of trimming it", async () => {
 		const { t, admin } = await paidOrder();
-		const refund = (merchantRefundId: string) =>
-			admin("refund", { totalAmount: sar(100), merchantRefundId });
 		for (const padded of ["r-1 ", " r-1", "r-1\t"])
-			expect((await refund(padded)).status, JSON.stringify(padded)).toBe(400);
+			expect((await refundAs(admin, padded)).status, JSON.stringify(padded)).toBe(400);
 		expect(t.gateway.callsOf("refund")).toHaveLength(0);
-		expect((await refund("r-1")).status).toBe(200);
+		expect((await refundAs(admin, "r-1")).status).toBe(200);
 	});
 
 	it("returns Date objects from the server API", async () => {
@@ -150,7 +148,6 @@ describe("API surface", () => {
 				unknown
 			>[],
 		].flat();
-		// Admin reads add only what an operator may resolve or audit.
 		const {
 			commands,
 			openRefunds,
@@ -234,9 +231,7 @@ describe("order reads", () => {
 		expect(stored.status).toBe(200);
 		expect(stored.body).toMatchObject({ orderReferenceId: "od-1", status: "new" });
 		expect(t.gateway.callsOf("fetchOrder")).toHaveLength(0);
-		const fresh = await t.http("GET", `/gcc-payments/orders/${providerOrderId}?refresh=true`, {
-			headers: t.user,
-		});
+		const fresh = await t.refresh(providerOrderId);
 		expect(fresh.body).toMatchObject({
 			status: "fully_captured",
 			remote: { capturedAmountMinor: 10000 },
@@ -267,8 +262,6 @@ describe("order reads", () => {
 			{ headers: t.user },
 		);
 		expect(all.body.orders.map((o) => o.orderReferenceId).sort()).toEqual(["mine-1", "mine-2"]);
-		for (const order of all.body.orders)
-			for (const field of PRIVATE_FIELDS) expect(order).not.toHaveProperty(field);
 	});
 
 	it("answers 404 for another user's order", async () => {
@@ -330,27 +323,24 @@ describe("admin order lookup by reference", () => {
 });
 
 describe("admin reconcile errors", () => {
-	it("gives the documented reconcile gateway error on an ordinary adapter network exception", async () => {
-		const { t, admin } = await paidOrder();
-		t.gateway.fetchFailure = new TypeError("fetch failed");
-		const reply = await admin("reconcile");
+	it.each<[string, (order: PaidOrder) => unknown]>([
+		["an ordinary adapter network exception", () => new TypeError("fetch failed")],
+		[
+			"a wrapped transport error",
+			(order) =>
+				withObservedOrder("fake", new TypeError("transport"), order.gateway.snapshot(order.id)),
+		],
+	])("answers 502 RECONCILE_FAILED for %s", async (_name, failure) => {
+		const order = await paidOrder();
+		order.gateway.fetchFailure = failure(order) as Error;
+		const reply = await order.admin("reconcile");
 		expect([reply.status, reply.body.code]).toEqual([502, "RECONCILE_FAILED"]);
-	});
-
-	it("preserves 502 for a wrapped reconcile transport error", async () => {
-		const { t, id, admin } = await paidOrder();
-		vi.spyOn(t.fake, "fetchOrder").mockRejectedValueOnce(
-			withObservedOrder("fake", new TypeError("transport"), t.gateway.snapshot(id)),
-		);
-		const res = await admin("reconcile");
-		expect([res.status, res.body.code]).toEqual([502, "RECONCILE_FAILED"]);
 	});
 });
 
 describe("persisted and served data", () => {
 	const RETURN_PATH = "/gcc-payments/return/";
 
-	/** Every row of every payments model, serialized, so a dump can be searched for secrets. */
 	function persisted(t: Instance): string {
 		return JSON.stringify(
 			Object.fromEntries(Object.entries(t.db).filter(([model]) => model.startsWith("gccPayment"))),
@@ -358,9 +348,7 @@ describe("persisted and served data", () => {
 	}
 
 	async function publicResponses(t: Instance, orderId: string) {
-		const user = await t.http("GET", `/gcc-payments/orders/${orderId}?refresh=true`, {
-			headers: t.user,
-		});
+		const user = await t.refresh(orderId);
 		const list = await t.http("GET", "/gcc-payments/orders", { headers: t.user });
 		const admin = await t.http("GET", `/gcc-payments/admin/orders/${orderId}?refresh=true`, {
 			headers: t.adminHeaders,
@@ -380,7 +368,6 @@ describe("persisted and served data", () => {
 		expect(result.body.checkoutUrl).toMatch(/^https:/);
 		expect(persisted(t)).not.toContain(String(result.body.checkoutUrl));
 		expect(t.orderRow("sd-payable")).not.toHaveProperty("checkoutUrl");
-		// A replay reads the page fresh from the provider.
 		const replay = await t.startCheckout({ orderReferenceId: "sd-payable" });
 		expect(replay.body.checkoutUrl).toBe(result.body.checkoutUrl);
 		expect(persisted(t)).not.toContain(String(result.body.checkoutUrl));
@@ -457,7 +444,6 @@ describe("persisted and served data", () => {
 			"threeds_server_transaction_id",
 			"e0aad26d-b78d-47e7-a726-4f6134e37870",
 			"51234500",
-			// The hosted page is a bearer URL: it is handed to the payer and never stored.
 			"checkout.tap.company",
 			"REDACTED_HOSTED_PAGE_TOKEN",
 		])

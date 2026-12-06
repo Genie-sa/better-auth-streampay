@@ -9,7 +9,15 @@ import {
 	MOYASAR_MINIMUM_AMOUNT_MINOR,
 	MoyasarClient,
 } from "../../../../src/payments/providers/moyasar";
-import { apiBody, apiFixture, BASE_URL, fakeFetch, TEST_SECRET_KEY, timeoutError } from "./helpers";
+import {
+	apiBody,
+	apiFixture,
+	BASE_URL,
+	fakeFetch,
+	route,
+	TEST_SECRET_KEY,
+	timeoutError,
+} from "./helpers";
 
 function makeClient(routes: Parameters<typeof fakeFetch>[0], sleep = vi.fn(async () => {})) {
 	const fake = fakeFetch(routes);
@@ -44,7 +52,7 @@ describe("MoyasarClient", () => {
 
 	it("authenticates with Basic auth, the secret key as user and an empty password", async () => {
 		const { client, fake } = makeClient([
-			{ method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: apiBody("invoice-paid") },
+			route("GET", `/v1/invoices/${INVOICE_ID}`, apiBody("invoice-paid")),
 		]);
 		await client.getInvoice(INVOICE_ID);
 		const call = fake.calls[0];
@@ -58,7 +66,7 @@ describe("MoyasarClient", () => {
 
 	it("creates an invoice with a validated JSON body", async () => {
 		const { client, fake } = makeClient([
-			{ method: "POST", path: "/v1/invoices", status: 201, body: apiBody("invoice-created") },
+			route("POST", "/v1/invoices", apiBody("invoice-created"), 201),
 		]);
 		const invoice = await client.createInvoice({
 			amount: 1000,
@@ -96,7 +104,7 @@ describe("MoyasarClient", () => {
 
 	it("encodes IDs as one path segment", async () => {
 		const { client, fake } = makeClient([
-			{ method: "GET", path: "/v1/payments/a%2F..%2Fb", body: apiBody("payment-paid") },
+			route("GET", "/v1/payments/a%2F..%2Fb", apiBody("payment-paid")),
 		]);
 		await client.getPayment("a/../b");
 		expect(fake.calls[0]?.path).toBe("/v1/payments/a%2F..%2Fb");
@@ -104,7 +112,7 @@ describe("MoyasarClient", () => {
 
 	it("lists invoices with page, status, date and metadata filters", async () => {
 		const { client, fake } = makeClient([
-			{ method: "GET", path: /^\/v1\/invoices\?/, body: apiBody("invoice-list") },
+			route("GET", /^\/v1\/invoices\?/, apiBody("invoice-list")),
 		]);
 		const list = await client.listInvoices({
 			page: 2,
@@ -125,17 +133,15 @@ describe("MoyasarClient", () => {
 
 	it("lists invoices and payments without a query string by default", async () => {
 		const { client, fake } = makeClient([
-			{ method: "GET", path: "/v1/invoices", body: apiBody("invoice-list") },
-			{
-				method: "GET",
-				path: "/v1/payments",
-				body: { payments: [apiBody("payment-paid")], meta: { current_page: 1, next_page: null } },
-			},
-			{
-				method: "GET",
-				path: "/v1/payments?page=3&status=paid&metadata%5Bk%5D=v",
-				body: { payments: [], meta: { current_page: 3, next_page: null } },
-			},
+			route("GET", "/v1/invoices", apiBody("invoice-list")),
+			route("GET", "/v1/payments", {
+				payments: [apiBody("payment-paid")],
+				meta: { current_page: 1, next_page: null },
+			}),
+			route("GET", "/v1/payments?page=3&status=paid&metadata%5Bk%5D=v", {
+				payments: [],
+				meta: { current_page: 3, next_page: null },
+			}),
 		]);
 		await client.listInvoices();
 		expect((await client.listPayments()).payments).toHaveLength(1);
@@ -145,11 +151,7 @@ describe("MoyasarClient", () => {
 
 	it("cancels an invoice with PUT", async () => {
 		const { client, fake } = makeClient([
-			{
-				method: "PUT",
-				path: `/v1/invoices/${INVOICE_ID}/cancel`,
-				body: apiBody("invoice-canceled"),
-			},
+			route("PUT", `/v1/invoices/${INVOICE_ID}/cancel`, apiBody("invoice-canceled")),
 		]);
 		expect((await client.cancelInvoice(INVOICE_ID)).status).toBe("canceled");
 		expect(fake.calls[0]?.body).toBeUndefined();
@@ -157,22 +159,10 @@ describe("MoyasarClient", () => {
 
 	it("refunds, voids and captures payments", async () => {
 		const { client, fake } = makeClient([
-			{
-				method: "POST",
-				path: `/v1/payments/${PAYMENT_ID}/refund`,
-				body: apiBody("payment-refunded-partial"),
-			},
-			{
-				method: "POST",
-				path: `/v1/payments/${PAYMENT_ID}/refund`,
-				body: apiBody("payment-refunded-full"),
-			},
-			{ method: "POST", path: `/v1/payments/${PAYMENT_ID}/void`, body: apiBody("payment-voided") },
-			{
-				method: "POST",
-				path: `/v1/payments/${PAYMENT_ID}/capture`,
-				body: apiBody("payment-captured-partial"),
-			},
+			route("POST", `/v1/payments/${PAYMENT_ID}/refund`, apiBody("payment-refunded-partial")),
+			route("POST", `/v1/payments/${PAYMENT_ID}/refund`, apiBody("payment-refunded-full")),
+			route("POST", `/v1/payments/${PAYMENT_ID}/void`, apiBody("payment-voided")),
+			route("POST", `/v1/payments/${PAYMENT_ID}/capture`, apiBody("payment-captured-partial")),
 		]);
 		expect((await client.refundPayment(PAYMENT_ID, { amount: 300 })).refunded).toBe(300);
 		await client.refundPayment(PAYMENT_ID);
@@ -189,12 +179,7 @@ describe("MoyasarClient", () => {
 	it("maps a refused refund to a rejected error carrying Moyasar's type as providerCode", async () => {
 		const refused = apiFixture("refund-again-error");
 		const { client } = makeClient([
-			{
-				method: "POST",
-				path: `/v1/payments/${PAYMENT_ID}/refund`,
-				status: refused.status,
-				body: refused.body,
-			},
+			route("POST", `/v1/payments/${PAYMENT_ID}/refund`, refused.body, refused.status),
 		]);
 		const error = (await caught(
 			client.refundPayment(PAYMENT_ID, { amount: 100 }),
@@ -222,36 +207,40 @@ describe("MoyasarClient", () => {
 		expect(fake.calls).toHaveLength(0);
 	});
 
-	it("still maps Moyasar's own below-minimum refusal to a rejection (capture keeps min 1)", async () => {
-		const refused = apiFixture("refund-below-minimum-error");
-		const { client } = makeClient([
-			{
-				method: "POST",
-				path: `/v1/payments/${PAYMENT_ID}/capture`,
-				status: refused.status,
-				body: refused.body,
-			},
-		]);
-		const error = await caught(client.capturePayment(PAYMENT_ID, { amount: 99 }));
-		expect(error).toMatchObject({ status: 400, providerCode: "validation_error", rejected: true });
-	});
-
-	it("maps a throttled verification resend to a rejection with its type", async () => {
-		const throttled = apiFixture("webhook-resend-throttled");
-		const { client } = makeClient([
-			{
-				method: "POST",
-				path: "/v1/webhooks/wh_1/resend_verification",
-				status: throttled.status,
-				body: throttled.body,
-			},
-		]);
-		const error = await caught(client.resendWebhookVerification("wh_1"));
-		expect(error).toMatchObject({
-			status: 400,
-			providerCode: "webhook_verification_throttled",
-			rejected: true,
-		});
+	it.each([
+		[
+			"a capture below the refund minimum (the capture's own minimum is 1)",
+			"refund-below-minimum-error",
+			`POST /v1/payments/${PAYMENT_ID}/capture`,
+			(client: MoyasarClient) => client.capturePayment(PAYMENT_ID, { amount: 99 }),
+			{ status: 400, providerCode: "validation_error", rejected: true },
+		],
+		[
+			"a throttled verification resend",
+			"webhook-resend-throttled",
+			"POST /v1/webhooks/wh_1/resend_verification",
+			(client: MoyasarClient) => client.resendWebhookVerification("wh_1"),
+			{ status: 400, providerCode: "webhook_verification_throttled", rejected: true },
+		],
+		[
+			"a wrong verification code",
+			"webhook-verify-wrong",
+			"POST /v1/webhooks/wh/verify",
+			(client: MoyasarClient) => client.verifyWebhookEndpoint("wh", "000000"),
+			{ status: 400, providerCode: "webhook_verification_invalid", rejected: true },
+		],
+		[
+			"a failed GET, which is not a rejection",
+			"invoice-not-found",
+			`GET /v1/invoices/${INVOICE_ID}`,
+			(client: MoyasarClient) => client.getInvoice(INVOICE_ID),
+			{ status: 404, providerCode: "record_not_found", rejected: false },
+		],
+	])("maps Moyasar's recorded refusal of %s", async (_, fixture, route, call, expected) => {
+		const { status, body } = apiFixture(fixture);
+		const [method = "", path = ""] = route.split(" ");
+		const { client } = makeClient([{ method, path, status, body }]);
+		await expect(call(client)).rejects.toMatchObject(expected);
 	});
 
 	it.each([
@@ -283,9 +272,7 @@ describe("MoyasarClient", () => {
 
 	it("includes Moyasar's field errors in the message", async () => {
 		const invalid = apiFixture("invoice-min-amount-error");
-		const { client } = makeClient([
-			{ method: "POST", path: "/v1/invoices", status: invalid.status, body: invalid.body },
-		]);
+		const { client } = makeClient([route("POST", "/v1/invoices", invalid.body, invalid.status)]);
 		const error = (await caught(
 			client.createInvoice({ amount: 100, currency: "SAR", description: "x" }),
 		)) as PaymentProviderError;
@@ -293,30 +280,21 @@ describe("MoyasarClient", () => {
 		expect(error.message).toContain("amount The value must be greater than or equal to 100.");
 	});
 
-	it("does not mark a failed GET as a rejection", async () => {
-		const notFound = apiFixture("invoice-not-found");
-		const { client } = makeClient([
-			{ method: "GET", path: `/v1/invoices/${INVOICE_ID}`, status: 404, body: notFound.body },
-		]);
-		const error = (await caught(client.getInvoice(INVOICE_ID))) as PaymentProviderError;
-		expect(error).toMatchObject({ status: 404, providerCode: "record_not_found", rejected: false });
-	});
-
 	it("retries GETs on 503 but never retries a mutation", async () => {
 		const { client, fake, sleep } = makeClient([
-			{
-				method: "GET",
-				path: `/v1/invoices/${INVOICE_ID}`,
-				status: 503,
-				body: { type: "api_error", message: "maintenance" },
-			},
-			{ method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: apiBody("invoice-paid") },
-			{
-				method: "POST",
-				path: `/v1/payments/${PAYMENT_ID}/void`,
-				status: 503,
-				body: { type: "api_error", message: "maintenance" },
-			},
+			route(
+				"GET",
+				`/v1/invoices/${INVOICE_ID}`,
+				{ type: "api_error", message: "maintenance" },
+				503,
+			),
+			route("GET", `/v1/invoices/${INVOICE_ID}`, apiBody("invoice-paid")),
+			route(
+				"POST",
+				`/v1/payments/${PAYMENT_ID}/void`,
+				{ type: "api_error", message: "maintenance" },
+				503,
+			),
 		]);
 		expect((await client.getInvoice(INVOICE_ID)).status).toBe("paid");
 		expect(sleep).toHaveBeenCalledTimes(1);
@@ -327,7 +305,7 @@ describe("MoyasarClient", () => {
 
 	it("reports a timed-out mutation as uncertain, not rejected", async () => {
 		const { client } = makeClient([
-			{ method: "POST", path: `/v1/payments/${PAYMENT_ID}/refund`, error: timeoutError() },
+			route("POST", `/v1/payments/${PAYMENT_ID}/refund`, timeoutError()),
 		]);
 		const error = (await caught(
 			client.refundPayment(PAYMENT_ID, { amount: 100 }),
@@ -336,13 +314,26 @@ describe("MoyasarClient", () => {
 		expect(isDefinitiveRejection(error)).toBe(false);
 	});
 
+	it("retries a GET after a network error with the default sleep", async () => {
+		vi.useFakeTimers();
+		try {
+			const fake = fakeFetch([
+				route("GET", `/v1/invoices/${INVOICE_ID}`, new TypeError("fetch failed")),
+				route("GET", `/v1/invoices/${INVOICE_ID}`, apiBody("invoice-paid")),
+			]);
+			const client = new MoyasarClient({ secretKey: TEST_SECRET_KEY, fetch: fake.fetch });
+			const read = client.getInvoice(INVOICE_ID);
+			await vi.advanceTimersByTimeAsync(250);
+			expect((await read).status).toBe("paid");
+			expect(fake.calls).toHaveLength(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("rejects a response with an unexpected shape", async () => {
 		const { client } = makeClient([
-			{
-				method: "GET",
-				path: `/v1/payments/${PAYMENT_ID}`,
-				body: { id: PAYMENT_ID, status: "paid" },
-			},
+			route("GET", `/v1/payments/${PAYMENT_ID}`, { id: PAYMENT_ID, status: "paid" }),
 		]);
 		await expect(client.getPayment(PAYMENT_ID)).rejects.toThrow(/unexpected shape/);
 	});
@@ -375,9 +366,7 @@ describe("MoyasarClient", () => {
 			success_url: returnUrl,
 			back_url: `${returnUrl}/cancel`,
 		};
-		const { client } = makeClient([
-			{ method: "GET", path: `/v1/invoices/${INVOICE_ID}`, body: broken },
-		]);
+		const { client } = makeClient([route("GET", `/v1/invoices/${INVOICE_ID}`, broken)]);
 		const error = await caught(client.getInvoice(INVOICE_ID));
 		expect((error as Error).message).toContain("unexpected shape");
 		for (const text of [JSON.stringify(error), JSON.stringify((error as Error).cause)]) {
@@ -389,17 +378,17 @@ describe("MoyasarClient", () => {
 
 	it("scrubs a refused answer that echoes the invoice it refused", async () => {
 		const { client } = makeClient([
-			{
-				method: "POST",
-				path: "/v1/invoices",
-				status: 400,
-				body: {
+			route(
+				"POST",
+				"/v1/invoices",
+				{
 					type: "validation_error",
 					message: "Data validation failed",
 					errors: { success_url: ["is invalid"] },
 					invoice: { success_url: "https://merchant.example/return/RETURN_TOKEN" },
 				},
-			},
+				400,
+			),
 		]);
 		const error = (await caught(
 			client.createInvoice({
@@ -423,17 +412,15 @@ describe("MoyasarClient", () => {
 	it("manages webhooks", async () => {
 		const id = "fce22ac1-fb01-4d7f-b7f8-77a80cfb2d67";
 		const { client, fake } = makeClient([
-			{ method: "POST", path: "/v1/webhooks", body: apiBody("webhook-created") },
-			{ method: "GET", path: "/v1/webhooks", body: apiBody("webhook-list") },
-			{ method: "GET", path: `/v1/webhooks/${id}`, body: apiBody("webhook-verify-ok") },
-			{ method: "POST", path: `/v1/webhooks/${id}/verify`, body: apiBody("webhook-verify-ok") },
-			{ method: "POST", path: `/v1/webhooks/${id}/resend_verification`, body: { message: "sent" } },
-			{ method: "DELETE", path: `/v1/webhooks/${id}`, body: apiBody("webhook-deleted") },
-			{
-				method: "GET",
-				path: "/v1/webhooks/available_events",
-				body: { events: ["payment_paid", "invoice_expired"] },
-			},
+			route("POST", "/v1/webhooks", apiBody("webhook-created")),
+			route("GET", "/v1/webhooks", apiBody("webhook-list")),
+			route("GET", `/v1/webhooks/${id}`, apiBody("webhook-verify-ok")),
+			route("POST", `/v1/webhooks/${id}/verify`, apiBody("webhook-verify-ok")),
+			route("POST", `/v1/webhooks/${id}/resend_verification`, { message: "sent" }),
+			route("DELETE", `/v1/webhooks/${id}`, apiBody("webhook-deleted")),
+			route("GET", "/v1/webhooks/available_events", {
+				events: ["payment_paid", "invoice_expired"],
+			}),
 		]);
 		const created = await client.createWebhook({
 			http_method: "post",
@@ -453,56 +440,38 @@ describe("MoyasarClient", () => {
 	});
 
 	it("accepts a webhook delete answered with an empty body", async () => {
-		const { client, fake } = makeClient([{ method: "DELETE", path: "/v1/webhooks/wh" }]);
+		const { client, fake } = makeClient([route("DELETE", "/v1/webhooks/wh", undefined)]);
 		await expect(client.deleteWebhook("wh")).resolves.toBeUndefined();
 		expect(fake.pending()).toEqual([]);
 	});
 
-	it("maps a wrong verification code to webhook_verification_invalid", async () => {
-		const wrong = apiFixture("webhook-verify-wrong");
-		const { client } = makeClient([
-			{ method: "POST", path: "/v1/webhooks/wh/verify", status: wrong.status, body: wrong.body },
-		]);
-		await expect(client.verifyWebhookEndpoint("wh", "000000")).rejects.toMatchObject({
-			providerCode: "webhook_verification_invalid",
-			rejected: true,
-		});
+	it("refuses an empty or oversized verification code locally, keeping it out of the error body", async () => {
+		const { client, fake } = makeClient([]);
+		for (const code of ["", "9".repeat(65), `LEAK${"9".repeat(80)}`]) {
+			const error = (await caught(
+				client.verifyWebhookEndpoint("wh", code),
+			)) as PaymentProviderError;
+			expect(error.rejected).toBe(true);
+			expect(error.body).toEqual({});
+			expect(JSON.stringify(error)).not.toContain("LEAK");
+		}
+		expect(fake.calls).toHaveLength(0);
 	});
 
-	it("keeps an oversized verification code out of the error body, local or echoed", async () => {
-		const code = `LEAK${"9".repeat(80)}`;
-		const local = makeClient([]);
-		const refused = (await caught(
-			local.client.verifyWebhookEndpoint("wh", code),
-		)) as PaymentProviderError;
-		expect(refused.rejected).toBe(true);
-		expect(local.fake.calls).toHaveLength(0);
-		expect(refused.body).toEqual({});
-		expect(JSON.stringify(refused)).not.toContain("LEAK");
-
-		const echoed = makeClient([
-			{
-				method: "POST",
-				path: "/v1/webhooks/wh/verify",
-				status: 400,
-				body: { type: "webhook_verification_invalid", message: "Invalid code", code: "482913" },
-			},
+	it("keeps a verification code Moyasar echoes out of the error body", async () => {
+		const { client } = makeClient([
+			route(
+				"POST",
+				"/v1/webhooks/wh/verify",
+				{ type: "webhook_verification_invalid", message: "Invalid code", code: "482913" },
+				400,
+			),
 		]);
 		const error = (await caught(
-			echoed.client.verifyWebhookEndpoint("wh", "482913"),
+			client.verifyWebhookEndpoint("wh", "482913"),
 		)) as PaymentProviderError;
 		expect(error.providerCode).toBe("webhook_verification_invalid");
 		expect(JSON.stringify(error.body)).not.toContain("482913");
 		expect(error.message).not.toContain("482913");
-	});
-
-	it("refuses an empty or oversized verification code locally, and leaves the format to Moyasar", async () => {
-		const { client, fake } = makeClient([]);
-		for (const code of ["", "9".repeat(65)]) {
-			await expect(client.verifyWebhookEndpoint("wh", code)).rejects.toMatchObject({
-				rejected: true,
-			});
-		}
-		expect(fake.calls).toHaveLength(0);
 	});
 });

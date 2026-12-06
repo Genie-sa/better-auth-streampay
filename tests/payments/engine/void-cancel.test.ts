@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { observedOrderOf, PaymentProviderError } from "../../../src/payments/core/errors";
-import type { PaymentMoneyOperation, PaymentOrderState } from "../../../src/payments/core/types";
+import type {
+	PaymentCancelCheckoutResult,
+	PaymentOrderState,
+	PaymentVoidResult,
+} from "../../../src/payments/core/types";
 import { readCallbacks, readCommands } from "../../../src/payments/plugins/journals";
 import { readLedger, writeLedger } from "../../../src/payments/plugins/ledger";
 import {
@@ -9,7 +13,7 @@ import {
 	reduceFacts,
 	refundableMinor,
 } from "../../../src/payments/plugins/order";
-import { snapshotFacts } from "../../../src/payments/plugins/reconcile";
+import { snapshotFacts } from "../../../src/payments/plugins/snapshot";
 import { discrepancy } from "../../../src/payments/plugins/validate";
 import {
 	type AdminAction,
@@ -20,6 +24,8 @@ import {
 	type PaidOrder,
 	paidCheckout,
 	paidOrder,
+	refundClaim,
+	refundOp,
 	sar,
 } from "../_harness";
 import { moyasarOrder } from "../_moyasar-api";
@@ -95,13 +101,27 @@ function outcome(
 	);
 }
 
-/** A void reply that reports the payment voided without naming the reversal, so only a read verifies it. */
-function unnamedVoid(t: Instance, apply = true) {
+/** Replaces the fake's void; the call is still logged for `outcome`. */
+function onVoid(t: Instance, reply: (providerOrderId: string) => PaymentVoidResult) {
 	t.fake.voidPayment = async (providerOrderId) => {
 		t.gateway.calls.push({ method: "voidPayment", args: [providerOrderId] });
+		return reply(providerOrderId);
+	};
+}
+
+function onCancel(t: Instance, reply: (providerOrderId: string) => PaymentCancelCheckoutResult) {
+	t.fake.cancelCheckout = async (providerOrderId) => {
+		t.gateway.calls.push({ method: "cancelCheckout", args: [providerOrderId] });
+		return reply(providerOrderId);
+	};
+}
+
+/** A void reply that does not name the reversal, so only a read verifies it. */
+function unnamedVoid(t: Instance, apply = true) {
+	onVoid(t, (providerOrderId) => {
 		if (apply) t.gateway.voidPayment(providerOrderId);
 		return { providerOrderId, status: "voided", raw: {} };
-	};
+	});
 }
 
 /** The first void reaches the provider, then its reply is lost. */
@@ -122,51 +142,62 @@ function standingBlock(t: Instance, reason: string) {
 	t.orderRow().appliedOperations = writeLedger(ledger);
 }
 
-const row = (t: Instance) => t.orderRow() as unknown as OrderRecord;
+const VOID = { providerOrderId: "ord_1", status: "voided", voidId: "pay_ord_1:void" };
+const VOIDED = {
+	status: 200,
+	body: VOID,
+	calls: ["voidPayment", "fetchOrder"],
+	logs: [],
+	order: "voided",
+	commands: [{ operation: "void", result: VOID, state: "completed" }],
+	voided: 1,
+	canceled: 0,
+};
+const UNKNOWN_VOID =
+	"The provider's void outcome is not known yet; retry the same void, or resolve the command, before other money commands run";
+const PENDING_VOID = {
+	status: 409,
+	calls: ["voidPayment", "fetchOrder"],
+	logs: [],
+	order: "fully_captured",
+	commands: [{ operation: "void", state: "pending" }],
+	voided: 0,
+	canceled: 0,
+};
 
-function refunded(id: string, amountMinor: number): PaymentMoneyOperation {
-	return { id, kind: "refunded", state: "succeeded", currency: "SAR", amountMinor };
-}
+const CANCEL = { providerOrderId: "ord_1", status: "canceled" };
+const CANCELED = {
+	status: 200,
+	body: CANCEL,
+	calls: ["cancelCheckout", "fetchOrder"],
+	logs: [],
+	order: "canceled",
+	commands: [{ operation: "cancel", result: CANCEL, state: "completed" }],
+	voided: 0,
+	canceled: 1,
+};
+const UNKNOWN_CANCEL =
+	"The provider's cancel outcome is not known yet; retry the same cancel, or resolve the command, before other money commands run";
+const PENDING_CANCEL = {
+	status: 409,
+	calls: ["cancelCheckout", "fetchOrder"],
+	logs: [],
+	order: "new",
+	commands: [{ operation: "cancel", state: "pending" }],
+	voided: 0,
+	canceled: 0,
+};
 
 describe("admin void", () => {
 	it("settles a void the reply verified, then reads once more", async () => {
 		const { t, logs, admin } = await paid();
 		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "voided",
-			    "voidId": "pay_ord_1:void",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "voided",
-			        "voidId": "pay_ord_1:void",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "voided",
-			  "status": 200,
-			  "voided": 1,
-			}
-		`);
+		expect(outcome(t, logs, res)).toEqual(VOIDED);
 		expect(t.orderRow()).toMatchObject({ capturedAmountMinor: 10000, voidedAmountMinor: 10000 });
 		expect(t.callbacksOf("onVoided").map((c) => c.ctx.event)).toEqual([
 			expect.objectContaining({ amountMinor: 10000 }),
 		]);
-		const retry = await admin("void");
-		expect(retry.body).toEqual(res.body);
+		expect((await admin("void")).body).toEqual(res.body);
 		const refund = await admin("refund", { merchantRefundId: "r-1", totalAmount: sar(100) });
 		expect(refund.body.code).toBe("REFUND_EXCEEDS_CAPTURED");
 		expect((await admin("reconcile")).status).toBe(200);
@@ -174,310 +205,113 @@ describe("admin void", () => {
 		expect(t.callbacksOf("onVoided")).toHaveLength(1);
 	});
 
-	it("keeps a void the reply verified when the follow-up read fails", async () => {
+	it.each<[string, (t: Instance) => void, string[]]>([
+		["verifies a void the reply did not identify from a fresh read", (t) => unnamedVoid(t), []],
+		[
+			"verifies a void the provider says is already done",
+			(t) =>
+				onVoid(t, (providerOrderId) => {
+					t.gateway.voidPayment(providerOrderId);
+					throw new PaymentProviderError("fake", "already voided", {
+						status: 400,
+						rejected: true,
+						body: { message: "Payment has already been voided" },
+					});
+				}),
+			[],
+		],
+		[
+			"keeps a void the reply verified when the follow-up read fails",
+			(t) => {
+				t.gateway.fetchFailure = new Error("read down");
+			},
+			[
+				"warn: gcc-payments: the void of order <row> (ord_1) is recorded; the follow-up read failed and no further read is scheduled (the order has no open money work): read down",
+			],
+		],
+		[
+			"keeps a void its reply's observation settled when the follow-up read fails",
+			(t) =>
+				onVoid(t, (providerOrderId) => {
+					t.gateway.voidPayment(providerOrderId);
+					const order = t.gateway.snapshot(providerOrderId);
+					t.gateway.fetchFailure = new Error("read down");
+					return { providerOrderId, status: "voided", order, raw: {} };
+				}),
+			[
+				"warn: gcc-payments: the void of order <row> (ord_1) is settled by the provider's reply; the follow-up read failed and no further read is scheduled (the order has no open money work): read down",
+			],
+		],
+	])("%s", async (_title, setup, expectedLogs) => {
 		const { t, logs, admin } = await paid();
-		t.gateway.fetchFailure = new Error("read down");
-		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "voided",
-			    "voidId": "pay_ord_1:void",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "voided",
-			        "voidId": "pay_ord_1:void",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [
-			    "warn: gcc-payments: the void of order <row> (ord_1) is recorded; the follow-up read failed and no further read is scheduled (the order has no open money work): read down",
-			  ],
-			  "order": "voided",
-			  "status": 200,
-			  "voided": 1,
-			}
-		`);
-	});
-
-	it("keeps a void its reply's observation settled when the follow-up read fails", async () => {
-		const { t, logs, admin } = await paid();
-		t.fake.voidPayment = async (providerOrderId) => {
-			t.gateway.calls.push({ method: "voidPayment", args: [providerOrderId] });
-			t.gateway.voidPayment(providerOrderId);
-			const order = t.gateway.snapshot(providerOrderId);
-			t.gateway.fetchFailure = new Error("read down");
-			return { providerOrderId, status: "voided", order, raw: {} };
-		};
-		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "voided",
-			    "voidId": "pay_ord_1:void",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "voided",
-			        "voidId": "pay_ord_1:void",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [
-			    "warn: gcc-payments: the void of order <row> (ord_1) is settled by the provider's reply; the follow-up read failed and no further read is scheduled (the order has no open money work): read down",
-			  ],
-			  "order": "voided",
-			  "status": 200,
-			  "voided": 1,
-			}
-		`);
-	});
-
-	it("verifies a void the reply did not identify from a fresh read", async () => {
-		const { t, logs, admin } = await paid();
-		unnamedVoid(t);
-		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "voided",
-			    "voidId": "pay_ord_1:void",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "voided",
-			        "voidId": "pay_ord_1:void",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "voided",
-			  "status": 200,
-			  "voided": 1,
-			}
-		`);
+		setup(t);
+		expect(outcome(t, logs, await admin("void"))).toEqual({ ...VOIDED, logs: expectedLogs });
 	});
 
 	it("answers an unknown outcome when the void is lost, and re-sends it after the grace", async () => {
 		const { t, logs, admin } = await paid();
-		const original = t.fake.voidPayment?.bind(t.fake);
-		if (!original) throw new Error("no void");
-		t.fake.voidPayment = async () => {
-			t.gateway.calls.push({ method: "voidPayment", args: [] });
+		const send = t.fake.voidPayment;
+		onVoid(t, () => {
 			throw new Error("socket hang up");
-		};
+		});
 		const lost = await admin("void");
-		expect(outcome(t, logs, lost)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "VOID_OUTCOME_UNKNOWN",
-			    "commandId": "<uuid>",
-			    "message": "The provider's void outcome is not known yet; retry the same void, or resolve the command, before other money commands run",
-			  },
-			  "calls": [
-			    "voidPayment",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "state": "pending",
-			    },
-			  ],
-			  "logs": [
-			    "warn: gcc-payments: the void outcome is unknown; the command stays pending until it is verified: socket hang up",
-			  ],
-			  "order": "fully_captured",
-			  "status": 409,
-			  "voided": 0,
-			}
-		`);
-		const busy = await admin("void");
-		expect({
-			status: busy.status,
-			code: busy.body.code,
-			message: busy.body.message,
-		}).toMatchInlineSnapshot(`
-				{
-				  "code": "VOID_OUTCOME_UNKNOWN",
-				  "message": "The provider's void outcome is not known yet; retry the same void, or resolve the command, before other money commands run (A dispatch of this command may still be in flight; retry shortly)",
-				  "status": 409,
-				}
-			`);
-		expect(busy.body.commandId).toBe(lost.body.commandId);
+		expect(outcome(t, logs, lost)).toEqual({
+			...PENDING_VOID,
+			body: { code: "VOID_OUTCOME_UNKNOWN", commandId: "<uuid>", message: UNKNOWN_VOID },
+			calls: ["voidPayment"],
+			logs: [
+				"warn: gcc-payments: the void outcome is unknown; the command stays pending until it is verified: socket hang up",
+			],
+		});
+		expect(await admin("void")).toMatchObject({
+			status: 409,
+			body: {
+				code: "VOID_OUTCOME_UNKNOWN",
+				commandId: lost.body.commandId,
+				message: `${UNKNOWN_VOID} (A dispatch of this command may still be in flight; retry shortly)`,
+			},
+		});
 		expect(t.gateway.callsOf("voidPayment")).toHaveLength(1);
-		t.fake.voidPayment = original;
+		if (send) t.fake.voidPayment = send;
 		t.ageCommands();
 		logs.length = 0;
 		t.gateway.calls.length = 0;
-		const resent = await admin("void");
-		expect(outcome(t, logs, resent)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "voided",
-			    "voidId": "pay_ord_1:void",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "voided",
-			        "voidId": "pay_ord_1:void",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "voided",
-			  "status": 200,
-			  "voided": 1,
-			}
-		`);
+		expect(outcome(t, logs, await admin("void"))).toEqual(VOIDED);
 	});
 
 	it("releases a void the provider refused outright", async () => {
 		const { t, logs, admin } = await paid();
-		t.fake.voidPayment = async () => {
-			t.gateway.calls.push({ method: "voidPayment", args: [] });
+		onVoid(t, () => {
 			throw new PaymentProviderError("fake", "void refused", { status: 400, rejected: true });
-		};
-		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "VOID_FAILED",
-			    "message": "void refused",
-			  },
-			  "calls": [
-			    "voidPayment",
-			  ],
-			  "canceled": 0,
-			  "commands": [],
-			  "logs": [
-			    "error: gcc-payments: void failed: void refused",
-			  ],
-			  "order": "fully_captured",
-			  "status": 502,
-			  "voided": 0,
-			}
-		`);
-	});
-
-	it("verifies a void the provider says is already done", async () => {
-		const { t, logs, admin } = await paid();
-		t.fake.voidPayment = async (providerOrderId) => {
-			t.gateway.calls.push({ method: "voidPayment", args: [providerOrderId] });
-			t.gateway.voidPayment(providerOrderId);
-			throw new PaymentProviderError("fake", "already voided", {
-				status: 400,
-				rejected: true,
-				body: { message: "Payment has already been voided" },
-			});
-		};
-		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "voided",
-			    "voidId": "pay_ord_1:void",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "voided",
-			        "voidId": "pay_ord_1:void",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "voided",
-			  "status": 200,
-			  "voided": 1,
-			}
-		`);
+		});
+		expect(outcome(t, logs, await admin("void"))).toEqual({
+			...PENDING_VOID,
+			status: 502,
+			body: { code: "VOID_FAILED", message: "void refused" },
+			calls: ["voidPayment"],
+			commands: [],
+			logs: ["error: gcc-payments: void failed: void refused"],
+		});
 	});
 
 	it("leaves the void unresolved when the verifying read fails", async () => {
 		const { t, logs, admin } = await paid();
-		t.fake.voidPayment = async (providerOrderId) => {
-			t.gateway.calls.push({ method: "voidPayment", args: [providerOrderId] });
+		onVoid(t, (providerOrderId) => {
 			t.gateway.fetchFailure = new Error("read down");
 			return { providerOrderId, status: "voided", raw: {} };
-		};
+		});
 		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "VOID_OUTCOME_UNKNOWN",
-			    "commandId": "<uuid>",
-			    "message": "The provider's void outcome is not known yet; retry the same void, or resolve the command, before other money commands run (the provider read that verifies it failed)",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "state": "pending",
-			    },
-			  ],
-			  "logs": [
-			    "warn: gcc-payments: the void outcome is unknown; the command stays pending until it is verified: the provider read that verifies it failed: read down",
-			  ],
-			  "order": "fully_captured",
-			  "status": 409,
-			  "voided": 0,
-			}
-		`);
+		expect(outcome(t, logs, res)).toEqual({
+			...PENDING_VOID,
+			body: {
+				code: "VOID_OUTCOME_UNKNOWN",
+				commandId: "<uuid>",
+				message: `${UNKNOWN_VOID} (the provider read that verifies it failed)`,
+			},
+			logs: [
+				"warn: gcc-payments: the void outcome is unknown; the command stays pending until it is verified: the provider read that verifies it failed: read down",
+			],
+		});
 		t.gateway.fetchFailure = null;
 		expect(await pendingIds(admin)).toEqual([res.body.commandId]);
 		expect(t.ledger().discrepancy).toBeUndefined();
@@ -485,107 +319,52 @@ describe("admin void", () => {
 
 	it("blocks when the verifying read meets money that does not add up", async () => {
 		const { t, logs, admin } = await paid();
-		t.fake.voidPayment = async (providerOrderId) => {
-			t.gateway.calls.push({ method: "voidPayment", args: [providerOrderId] });
+		onVoid(t, (providerOrderId) => {
 			t.gateway.fetchFailure = discrepancy(new Error("money does not add up"));
 			return { providerOrderId, status: "voided", raw: {} };
-		};
-		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "PROVIDER_DISCREPANCY",
-			    "commandId": "<uuid>",
-			    "message": "The provider reported money that does not add up; refunds and voids are blocked until a consistent provider read (money does not add up)",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "state": "pending",
-			    },
-			  ],
-			  "logs": [
-			    "warn: gcc-payments: refunds and voids are blocked until a consistent provider read: money does not add up",
-			  ],
-			  "order": "fully_captured",
-			  "status": 409,
-			  "voided": 0,
-			}
-		`);
+		});
+		expect(outcome(t, logs, await admin("void"))).toEqual({
+			...PENDING_VOID,
+			body: {
+				code: "PROVIDER_DISCREPANCY",
+				commandId: "<uuid>",
+				message:
+					"The provider reported money that does not add up; refunds and voids are blocked until a consistent provider read (money does not add up)",
+			},
+			logs: [
+				"warn: gcc-payments: refunds and voids are blocked until a consistent provider read: money does not add up",
+			],
+		});
 	});
 
 	it("leaves the void unresolved while the provider does not report it", async () => {
 		const { t, logs, admin } = await paid();
 		unnamedVoid(t, false);
-		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "VOID_OUTCOME_UNKNOWN",
-			    "commandId": "<uuid>",
-			    "message": "The provider's void outcome is not known yet; retry the same void, or resolve the command, before other money commands run (the provider does not report the payment as voided yet)",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "state": "pending",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "fully_captured",
-			  "status": 409,
-			  "voided": 0,
-			}
-		`);
+		expect(outcome(t, logs, await admin("void"))).toEqual({
+			...PENDING_VOID,
+			body: {
+				code: "VOID_OUTCOME_UNKNOWN",
+				commandId: "<uuid>",
+				message: `${UNKNOWN_VOID} (the provider does not report the payment as voided yet)`,
+			},
+		});
 	});
 
 	it("leaves the void unresolved when its reply reports more than the payment holds", async () => {
 		const { t, logs, admin } = await paid();
-		t.fake.voidPayment = async (providerOrderId) => {
-			t.gateway.calls.push({ method: "voidPayment", args: [providerOrderId] });
+		onVoid(t, (providerOrderId) => {
 			t.gateway.voidPayment(providerOrderId);
 			return { providerOrderId, status: "voided", voidId: "v_big", amountMinor: 999_999, raw: {} };
-		};
-		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "VOID_OUTCOME_UNKNOWN",
-			    "commandId": "<uuid>",
-			    "message": "The provider's void outcome is not known yet; retry the same void, or resolve the command, before other money commands run (the void's reply cannot be verified: the provider reported a void of 999999 minor units on a payment of 10000)",
-			  },
-			  "calls": [
-			    "voidPayment",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "voided",
-			        "voidId": "pay_ord_1:void",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "voided",
-			  "status": 409,
-			  "voided": 1,
-			}
-		`);
+		});
+		expect(outcome(t, logs, await admin("void"))).toEqual({
+			...VOIDED,
+			status: 409,
+			body: {
+				code: "VOID_OUTCOME_UNKNOWN",
+				commandId: "<uuid>",
+				message: `${UNKNOWN_VOID} (the void's reply cannot be verified: the provider reported a void of 999999 minor units on a payment of 10000)`,
+			},
+		});
 	});
 
 	it("verifies an order already voided without sending anything", async () => {
@@ -593,62 +372,21 @@ describe("admin void", () => {
 		t.gateway.voidPayment(id);
 		await admin("reconcile");
 		t.gateway.calls.length = 0;
-		const res = await admin("void");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "voided",
-			    "voidId": "pay_ord_1:void",
-			  },
-			  "calls": [
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "void",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "voided",
-			        "voidId": "pay_ord_1:void",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "voided",
-			  "status": 200,
-			  "voided": 1,
-			}
-		`);
-	});
-
-	it("sends nothing again for a void whose outcome is unknown unless the request is retried", async () => {
-		const { t, ref, admin } = await paidOrder();
-		unnamedVoid(t);
-		t.gateway.fetchFailure = new Error("offline");
-		const voided = await admin("void");
-		expect([voided.status, voided.body.code]).toEqual([409, "VOID_OUTCOME_UNKNOWN"]);
-		t.gateway.fetchFailure = null;
-		t.ageCommands(ref);
-		t.orderRow(ref).nextReconcileAt = new Date(Date.now() - 1000);
-		// The sweeper's read proves the void landed and settles the command; nothing is sent.
-		expect((await t.sweep()).commands).toMatchObject({ settled: 1 });
-		expect(t.gateway.callsOf("voidPayment")).toHaveLength(1);
+		expect(outcome(t, logs, await admin("void"))).toEqual({ ...VOIDED, calls: ["fetchOrder"] });
 	});
 
 	it("settles a void whose response was lost once a read proves it, from the sweeper", async () => {
 		const { t, ref, id, admin } = await paidOrder();
-		loseFirstVoidReply(t);
+		const send = loseFirstVoidReply(t);
 		const lost = await admin("void");
-		expect(lost.status).toBeGreaterThanOrEqual(409);
+		expect([lost.status, lost.body.code]).toEqual([409, "VOID_OUTCOME_UNKNOWN"]);
 		expect(t.commands(ref)[0]).toMatchObject({
 			state: "pending",
 			operation: "void",
 			providerOrderId: id,
 		});
-		await t.sweep();
+		expect((await t.sweep()).commands).toMatchObject({ settled: 1 });
+		expect(send).toHaveBeenCalledTimes(1);
 		expect(t.commands(ref)[0]).toMatchObject({ state: "completed" });
 		expect(t.orderRow(ref)).toMatchObject({ status: "voided", voidedAmountMinor: 10000 });
 	});
@@ -702,7 +440,6 @@ describe("admin void", () => {
 		});
 		expect(resolved.status).toBe(200);
 		expect(resolved.body).toMatchObject({ command: "completed", operation: "void" });
-		// Nothing is refundable from a payment the operator says was voided.
 		const refund = await admin("refund", {
 			merchantRefundId: "after-void",
 			totalAmount: sar(1000),
@@ -740,7 +477,7 @@ describe("admin void", () => {
 		const send = vi.spyOn(t.fake, "voidPayment").mockRejectedValueOnce(new Error("timeout"));
 		const lost = await admin("void");
 		expect(lost.body.code).toBe("VOID_OUTCOME_UNKNOWN");
-		t.gateway.order(id).operations.push(refunded("dashboard", 2000));
+		t.gateway.order(id).operations.push(refundOp("dashboard", 2000));
 		await admin("reconcile");
 		t.ageCommands(ref);
 		const retry = await admin("void");
@@ -763,7 +500,7 @@ describe("admin void", () => {
 		api.refundOnProvider(600);
 		expect((await admin("reconcile")).status).toBe(200);
 		expect(t.orderRow().refundedAmountMinor).toBe(600);
-		// The retry's preflight reads an earlier, valid paid invoice; this mock never accepts a void.
+		// The retry's preflight reads an earlier paid invoice; this mock never accepts a void.
 		api.show("invoice-paid");
 		t.ageCommands();
 		await admin("void");
@@ -788,7 +525,7 @@ describe("admin void", () => {
 	it("keeps an order attached to the follow-up read of a void", async () => {
 		const { t, id, admin } = await paidOrder();
 		vi.spyOn(t.fake, "voidPayment").mockImplementationOnce(async () => {
-			t.gateway.order(id).operations.push(refunded("dashboard", 300));
+			t.gateway.order(id).operations.push(refundOp("dashboard", 300));
 			return { providerOrderId: id, status: "voided", raw: {} };
 		});
 		vi.spyOn(t.fake, "fetchOrder").mockImplementationOnce(async () => {
@@ -844,10 +581,9 @@ describe("admin void", () => {
 		const reply = await admin("void");
 		expect([reply.status, reply.body.code]).toEqual([409, "VOID_OUTCOME_UNKNOWN"]);
 		expect(reply.body.commandId).toEqual(expect.any(String));
-		// The verifying read reports the void through its status alone, so the reversal books the
-		// rest; the reply's negative amount never reaches the ledger.
+		// The verifying read reports the void by status alone; the negative reply amount never books.
 		expect(t.ledger().entries["fake:voided:native"]).toBeUndefined();
-		expect([row(t).voidedAmountMinor, refundableMinor(row(t))]).toEqual([10000, 0]);
+		expect([t.record().voidedAmountMinor, refundableMinor(t.record())]).toEqual([10000, 0]);
 	});
 });
 
@@ -865,7 +601,7 @@ describe("a void kept unresolved by a discrepancy answers PROVIDER_DISCREPANCY",
 		expect(String(reply.body.message)).toMatch(/voided more than captured/);
 		expect(await pendingIds(admin)).toEqual([reply.body.commandId]);
 		expect(t.ledger().discrepancy).toMatchObject({ reason: "voided more than captured" });
-		// Once nothing can be in flight, a retry still answers the block: the claim refuses a re-send.
+		// Once nothing can be in flight, the claim still refuses a re-send under the block.
 		t.ageCommands(ref);
 		const retry = await admin("void");
 		expect([retry.status, retry.body.code, retry.body.commandId]).toEqual([
@@ -873,7 +609,6 @@ describe("a void kept unresolved by a discrepancy answers PROVIDER_DISCREPANCY",
 			"PROVIDER_DISCREPANCY",
 			reply.body.commandId,
 		]);
-		// A consistent read verifies the void, clears the block and settles the command.
 		read.mockRestore();
 		expect((await admin("reconcile")).status).toBe(200);
 		expect(await pendingIds(admin)).toEqual([]);
@@ -886,7 +621,7 @@ describe("a void kept unresolved by a discrepancy answers PROVIDER_DISCREPANCY",
 			t.gateway.setStatus(providerOrderId, "voided");
 			return { providerOrderId, status: "voided", raw: {} };
 		};
-		t.gateway.order(id).operations.push(refunded("excess", 11000));
+		t.gateway.order(id).operations.push(refundOp("excess", 11000));
 		const reply = await admin("void");
 		expect([reply.status, reply.body.code]).toEqual([409, "PROVIDER_DISCREPANCY"]);
 		expect(String(reply.body.message)).toMatch(/exceed/);
@@ -899,183 +634,72 @@ describe("admin cancel", () => {
 	it("settles a cancel from the verifying read", async () => {
 		const { t, logs, admin } = await unpaid();
 		const res = await admin("cancel");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "canceled",
-			  },
-			  "calls": [
-			    "cancelCheckout",
-			    "fetchOrder",
-			  ],
-			  "canceled": 1,
-			  "commands": [
-			    {
-			      "operation": "cancel",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "canceled",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "canceled",
-			  "status": 200,
-			  "voided": 0,
-			}
-		`);
-		const retry = await admin("cancel");
-		expect(retry.body).toEqual(res.body);
+		expect(outcome(t, logs, res)).toEqual(CANCELED);
+		expect((await admin("cancel")).body).toEqual(res.body);
 	});
 
 	it("keeps a cancel its reply's observation settled when the follow-up read fails", async () => {
 		const { t, logs, admin } = await unpaid();
-		t.fake.cancelCheckout = async (providerOrderId) => {
-			t.gateway.calls.push({ method: "cancelCheckout", args: [providerOrderId] });
+		onCancel(t, (providerOrderId) => {
 			t.gateway.setStatus(providerOrderId, "canceled");
 			const order = t.gateway.snapshot(providerOrderId);
 			t.gateway.fetchFailure = new Error("read down");
 			return { providerOrderId, status: "canceled", order, raw: {} };
-		};
+		});
 		const res = await admin("cancel");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "canceled",
-			  },
-			  "calls": [
-			    "cancelCheckout",
-			    "fetchOrder",
-			  ],
-			  "canceled": 1,
-			  "commands": [
-			    {
-			      "operation": "cancel",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "canceled",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [
-			    "warn: gcc-payments: the cancel of order <row> (ord_1) is settled by the provider's reply; the follow-up read failed and no further read is scheduled (the order has no open money work): read down",
-			  ],
-			  "order": "canceled",
-			  "status": 200,
-			  "voided": 0,
-			}
-		`);
-		const retry = await admin("cancel");
-		expect(retry.body).toEqual(res.body);
+		expect(outcome(t, logs, res)).toEqual({
+			...CANCELED,
+			logs: [
+				"warn: gcc-payments: the cancel of order <row> (ord_1) is settled by the provider's reply; the follow-up read failed and no further read is scheduled (the order has no open money work): read down",
+			],
+		});
+		expect((await admin("cancel")).body).toEqual(res.body);
 		expect(t.callbacksOf("onCanceled")).toHaveLength(1);
 	});
 
 	it("leaves the cancel unresolved while the checkout is still payable", async () => {
 		const { t, logs, admin } = await unpaid();
-		t.fake.cancelCheckout = async (providerOrderId) => {
-			t.gateway.calls.push({ method: "cancelCheckout", args: [providerOrderId] });
-			return { providerOrderId, status: "canceled", raw: {} };
-		};
-		const res = await admin("cancel");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "CANCEL_OUTCOME_UNKNOWN",
-			    "commandId": "<uuid>",
-			    "message": "The provider's cancel outcome is not known yet; retry the same cancel, or resolve the command, before other money commands run (the provider still reports the checkout as payable)",
-			  },
-			  "calls": [
-			    "cancelCheckout",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "cancel",
-			      "state": "pending",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "new",
-			  "status": 409,
-			  "voided": 0,
-			}
-		`);
+		onCancel(t, (providerOrderId) => ({ providerOrderId, status: "canceled", raw: {} }));
+		expect(outcome(t, logs, await admin("cancel"))).toEqual({
+			...PENDING_CANCEL,
+			body: {
+				code: "CANCEL_OUTCOME_UNKNOWN",
+				commandId: "<uuid>",
+				message: `${UNKNOWN_CANCEL} (the provider still reports the checkout as payable)`,
+			},
+		});
 	});
 
 	it("reports a payment that won the race", async () => {
 		const { t, logs, admin } = await unpaid();
-		t.fake.cancelCheckout = async (providerOrderId) => {
-			t.gateway.calls.push({ method: "cancelCheckout", args: [providerOrderId] });
+		onCancel(t, (providerOrderId) => {
 			t.gateway.pay(providerOrderId);
 			return { providerOrderId, status: "canceled", raw: {} };
-		};
-		const res = await admin("cancel");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "providerOrderId": "ord_1",
-			    "status": "fully_captured",
-			  },
-			  "calls": [
-			    "cancelCheckout",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "cancel",
-			      "result": {
-			        "providerOrderId": "ord_1",
-			        "status": "fully_captured",
-			      },
-			      "state": "completed",
-			    },
-			  ],
-			  "logs": [],
-			  "order": "fully_captured",
-			  "status": 200,
-			  "voided": 0,
-			}
-		`);
+		});
+		const won = { providerOrderId: "ord_1", status: "fully_captured" };
+		expect(outcome(t, logs, await admin("cancel"))).toEqual({
+			...CANCELED,
+			body: won,
+			order: "fully_captured",
+			commands: [{ operation: "cancel", result: won, state: "completed" }],
+			canceled: 0,
+		});
 	});
 
 	it("answers an unknown outcome when the cancel is lost", async () => {
 		const { t, logs, admin } = await unpaid();
-		t.fake.cancelCheckout = async () => {
-			t.gateway.calls.push({ method: "cancelCheckout", args: [] });
+		onCancel(t, () => {
 			throw new Error("socket hang up");
-		};
+		});
 		const res = await admin("cancel");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "CANCEL_OUTCOME_UNKNOWN",
-			    "commandId": "<uuid>",
-			    "message": "The provider's cancel outcome is not known yet; retry the same cancel, or resolve the command, before other money commands run",
-			  },
-			  "calls": [
-			    "cancelCheckout",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "cancel",
-			      "state": "pending",
-			    },
-			  ],
-			  "logs": [
-			    "warn: gcc-payments: the cancel outcome is unknown; the command stays pending until it is verified: socket hang up",
-			  ],
-			  "order": "new",
-			  "status": 409,
-			  "voided": 0,
-			}
-		`);
+		expect(outcome(t, logs, res)).toEqual({
+			...PENDING_CANCEL,
+			body: { code: "CANCEL_OUTCOME_UNKNOWN", commandId: "<uuid>", message: UNKNOWN_CANCEL },
+			calls: ["cancelCheckout"],
+			logs: [
+				"warn: gcc-payments: the cancel outcome is unknown; the command stays pending until it is verified: socket hang up",
+			],
+		});
 		const busy = await admin("cancel");
 		expect([busy.status, busy.body.code, busy.body.commandId]).toEqual([
 			409,
@@ -1087,67 +711,37 @@ describe("admin cancel", () => {
 
 	it("leaves the cancel unresolved when the verifying read fails", async () => {
 		const { t, logs, admin } = await unpaid();
-		t.fake.cancelCheckout = async (providerOrderId) => {
-			t.gateway.calls.push({ method: "cancelCheckout", args: [providerOrderId] });
+		onCancel(t, (providerOrderId) => {
 			t.gateway.setStatus(providerOrderId, "canceled");
 			t.gateway.fetchFailure = new Error("read down");
 			return { providerOrderId, status: "canceled", raw: {} };
-		};
-		const res = await admin("cancel");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "CANCEL_OUTCOME_UNKNOWN",
-			    "commandId": "<uuid>",
-			    "message": "The provider's cancel outcome is not known yet; retry the same cancel, or resolve the command, before other money commands run (the provider read that verifies it failed)",
-			  },
-			  "calls": [
-			    "cancelCheckout",
-			    "fetchOrder",
-			  ],
-			  "canceled": 0,
-			  "commands": [
-			    {
-			      "operation": "cancel",
-			      "state": "pending",
-			    },
-			  ],
-			  "logs": [
-			    "warn: gcc-payments: the cancel outcome is unknown; the command stays pending until it is verified: the provider read that verifies it failed: read down",
-			  ],
-			  "order": "new",
-			  "status": 409,
-			  "voided": 0,
-			}
-		`);
+		});
+		expect(outcome(t, logs, await admin("cancel"))).toEqual({
+			...PENDING_CANCEL,
+			body: {
+				code: "CANCEL_OUTCOME_UNKNOWN",
+				commandId: "<uuid>",
+				message: `${UNKNOWN_CANCEL} (the provider read that verifies it failed)`,
+			},
+			logs: [
+				"warn: gcc-payments: the cancel outcome is unknown; the command stays pending until it is verified: the provider read that verifies it failed: read down",
+			],
+		});
 	});
 
 	it("releases a cancel the provider refused outright", async () => {
 		const { t, logs, admin } = await unpaid();
-		t.fake.cancelCheckout = async () => {
-			t.gateway.calls.push({ method: "cancelCheckout", args: [] });
+		onCancel(t, () => {
 			throw new PaymentProviderError("fake", "cancel refused", { status: 400, rejected: true });
-		};
-		const res = await admin("cancel");
-		expect(outcome(t, logs, res)).toMatchInlineSnapshot(`
-			{
-			  "body": {
-			    "code": "CANCEL_FAILED",
-			    "message": "cancel refused",
-			  },
-			  "calls": [
-			    "cancelCheckout",
-			  ],
-			  "canceled": 0,
-			  "commands": [],
-			  "logs": [
-			    "error: gcc-payments: cancel failed: cancel refused",
-			  ],
-			  "order": "new",
-			  "status": 502,
-			  "voided": 0,
-			}
-		`);
+		});
+		expect(outcome(t, logs, await admin("cancel"))).toEqual({
+			...PENDING_CANCEL,
+			status: 502,
+			body: { code: "CANCEL_FAILED", message: "cancel refused" },
+			calls: ["cancelCheckout"],
+			commands: [],
+			logs: ["error: gcc-payments: cancel failed: cancel refused"],
+		});
 	});
 
 	it("a cancel verification that finds a paid order with partial discovery schedules its next read", async () => {
@@ -1203,8 +797,7 @@ describe("admin cancel", () => {
 		const { t, id, admin } = await unpaid();
 		const reason = "gcc-payments: the invoice read reports paid with no settled payment";
 		standingBlock(t, reason);
-		// The reply carries the canceled order, as Moyasar's cancel answers with the invoice, and every
-		// later read fails.
+		// The reply carries the canceled order (as Moyasar's cancel does) and every later read fails.
 		vi.spyOn(t.fake, "cancelCheckout").mockImplementation(async (providerOrderId) => {
 			t.gateway.setStatus(providerOrderId, "canceled");
 			return {
@@ -1367,7 +960,7 @@ describe("booking reversals", () => {
 			incomplete: "second reversal page unavailable",
 		}));
 		expect((await admin("reconcile")).status).toBe(200);
-		expect(refundableMinor(row(t))).toBeLessThanOrEqual(1000);
+		expect(refundableMinor(t.record())).toBeLessThanOrEqual(1000);
 	});
 
 	it("preserves a status-only read's reported reversal when an explicit smaller reversal arrives later", async () => {
@@ -1379,7 +972,7 @@ describe("booking reversals", () => {
 			incomplete: "missing reversals",
 		}));
 		expect((await admin("reconcile")).status).toBe(200);
-		expect(refundableMinor(row(t))).toBe(0);
+		expect(refundableMinor(t.record())).toBe(0);
 		t.gateway
 			.order(id)
 			.operations.push({ kind: "voided", id: "listed", amountMinor: 2000, currency: "SAR" });
@@ -1390,7 +983,7 @@ describe("booking reversals", () => {
 			incomplete: "older page",
 		}));
 		expect((await admin("reconcile")).status).toBe(200);
-		expect(refundableMinor(row(t))).toBeLessThanOrEqual(1000);
+		expect(refundableMinor(t.record())).toBeLessThanOrEqual(1000);
 	});
 
 	it("a later sighting of the void ID must explain the reversal amount in a rejected write", async () => {
@@ -1402,7 +995,7 @@ describe("booking reversals", () => {
 		expect(t.ledger().discrepancy?.voidIds).toEqual(["v"]);
 		ops[ops.length - 1] = { kind: "voided", id: "v", amountMinor: 100, currency: "SAR" };
 		await admin("reconcile");
-		expect(!!t.ledger().discrepancy || refundableMinor(row(t)) <= 1000).toBe(true);
+		expect(!!t.ledger().discrepancy || refundableMinor(t.record()) <= 1000).toBe(true);
 	});
 
 	it("books the dashboard void that proved a lost Moyasar refund failed", async () => {
@@ -1417,7 +1010,7 @@ describe("booking reversals", () => {
 		};
 		const res = await admin("refund", { merchantRefundId: "own", totalAmount: sar(200) });
 		expect(res.body.state).toBe("failed");
-		expect([row(t).voidedAmountMinor, refundableMinor(row(t))]).toEqual([1000, 0]);
+		expect([t.record().voidedAmountMinor, refundableMinor(t.record())]).toEqual([1000, 0]);
 	});
 
 	it("retains a confirmed Moyasar void when the invoice endpoint still shows the same payment as paid", async () => {
@@ -1434,7 +1027,7 @@ describe("booking reversals", () => {
 		};
 		const res = await admin("refund", { merchantRefundId: "own", totalAmount: sar(200) });
 		expect(res.body.state).toBe("failed");
-		expect([row(t).voidedAmountMinor, refundableMinor(row(t))]).toEqual([1000, 0]);
+		expect([t.record().voidedAmountMinor, refundableMinor(t.record())]).toEqual([1000, 0]);
 	});
 
 	it("keeps an authorized payment's void free of any capture through recovery", async () => {
@@ -1443,8 +1036,7 @@ describe("booking reversals", () => {
 		if (!payment) throw new Error("fixture needs a purchase");
 		const authorized = { ...payment, status: "authorized", captured: 0 };
 		const lagging = { ...paid, status: "initiated", payments: [authorized] };
-		// The payment's own read shows the void while the invoice still lists the authorization; an
-		// authorization establishes no capture.
+		// The payment's read shows the void while the invoice still lists the authorization.
 		const { provider } = moyasarAdapter([
 			{ method: "GET", path: `/v1/invoices/${paid.id}`, body: lagging },
 			{ method: "POST", path: `/v1/payments/${payment.id}/void`, error: timeoutError() },
@@ -1496,11 +1088,9 @@ describe("booking reversals", () => {
 		const failure = refund("failed", 0);
 		const voided = apply(open, fullVoid);
 		expect(voided).toMatchObject({ status: "voided", voidedAmountMinor: 7000 });
-		// Replaying the void while the refund is still pending books nothing more.
 		expect(reduce(voided, fullVoid).patch).toBeNull();
 		const failed = apply(voided, failure, fullVoid);
 		expect([failed.voidedAmountMinor, refundableMinor(failed)]).toEqual([10000, 0]);
-		// The failure and the void in one batch converge on the same booking.
 		expect(apply(open, failure, fullVoid).voidedAmountMinor).toBe(10000);
 		expect(readCallbacks(failed.callbacks).owed.filter((c) => c.type === "voided")).toEqual([
 			expect.objectContaining({ id: "fake:voided:void", amountMinor: 7000 }),
@@ -1584,35 +1174,15 @@ describe("booking reversals", () => {
 			operations: [{ id: "payment", kind: "captured", currency: "SAR", amountMinor: 10000 }],
 		};
 		expect(apply(quantified, ...snapshotFacts(quantified, remote)).voidedAmountMinor).toBe(3000);
-		// In the other order the explicit amount still wins over the sparse report.
 		const sparseFirst = apply(captured(), ...snapshotFacts(captured(), remote));
 		expect(apply(sparseFirst, reversal("payment", 3000)).voidedAmountMinor).toBe(3000);
 	});
 
 	it("a void leaves room for a 3000 refund already confirmed by an operator", () => {
-		// The command an operator completed, naming `native`, still awaits its record.
-		const held = JSON.stringify([
-			{
-				id: "reservation",
-				key: JSON.stringify(["refund", "current"]),
-				hash: "hash",
-				state: "completed",
-				result: {},
-				awaiting: {
-					operation: "refund",
-					currency: "SAR",
-					amountMinor: 3000,
-					requestKey: "current-key",
-					reference: "current",
-					providerOrderId: "payment",
-					reservedAt: 1,
-					refundId: "native",
-				},
-			},
-		]);
+		// An operator completed the command naming `native`; it still awaits its record.
+		const held = JSON.stringify([refundClaim("reservation", 3000, "native")]);
 		const voided = apply(captured({ moneyCommands: held }), reversal("v", 10000));
 		expect(voided.voidedAmountMinor).toBe(7000);
-		// The native refund arrives after the provider's gross reversal report.
 		const after = apply(voided, refund("succeeded", 3000));
 		expect(after).toMatchObject({ refundedAmountMinor: 3000, voidedAmountMinor: 7000 });
 		expect(readCommands(after.moneyCommands)[0]).not.toHaveProperty("awaiting");

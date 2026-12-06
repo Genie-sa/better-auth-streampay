@@ -7,7 +7,7 @@ import {
 	checkout,
 } from "../../../src/payments/plugins/checkout";
 import { hashReturnToken } from "../../../src/payments/plugins/command-input";
-import { earlierExpiry, type OrderRecord } from "../../../src/payments/plugins/order";
+import { earlierExpiry } from "../../../src/payments/plugins/order";
 import { assertReconcileTarget } from "../../../src/payments/plugins/reconcile";
 import {
 	adapterInstance,
@@ -27,7 +27,6 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-/** Expires the reference's checkout on the provider and lets the engine learn it from a read. */
 async function expireCheckout(t: Instance, orderReferenceId: string) {
 	const first = await t.startCheckout({ orderReferenceId });
 	const id = String(first.body.providerOrderId);
@@ -37,7 +36,7 @@ async function expireCheckout(t: Instance, orderReferenceId: string) {
 	return id;
 }
 
-/** A provider whose create comes back declined, as Tap can answer at create. */
+/** A create that comes back declined, as Tap can answer. */
 function declineAtCreate(t: Instance) {
 	const create = t.fake.createCheckout.bind(t.fake);
 	t.fake.createCheckout = async (...args) => {
@@ -187,13 +186,20 @@ describe("checkout", () => {
 		expect(res.body.code).toBe("INVALID_URL");
 	});
 
-	it("replays the same checkout for the same reference and input", async () => {
-		const t = await makeInstance();
+	it("replays the same checkout for the same reference and input, running onCheckoutCreated once", async () => {
+		const created: Array<{ orderReferenceId: string; recovered: boolean }> = [];
+		const t = await makeInstance({
+			checkout: {
+				onCheckoutCreated: ({ orderReferenceId, recovered }) =>
+					void created.push({ orderReferenceId, recovered }),
+			},
+		});
 		const first = await t.startCheckout({ orderReferenceId: "ref-r" });
 		const second = await t.startCheckout({ orderReferenceId: "ref-r" });
 		expect(second.status).toBe(200);
 		expect(second.body).toEqual(first.body);
 		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
+		expect(created).toEqual([{ orderReferenceId: "ref-r", recovered: false }]);
 	});
 
 	it("keeps CHECKOUT_CONFLICT for the same reference with different input or another owner", async () => {
@@ -250,21 +256,6 @@ describe("checkout", () => {
 			statuses.push((await t.startCheckout({ orderReferenceId: `rl-${i}` })).status);
 		expect(statuses.slice(0, 10).every((status) => status === 200)).toBe(true);
 		expect(statuses[10]).toBe(429);
-	});
-
-	it("runs onCheckoutCreated once per order reference", async () => {
-		const seen: string[] = [];
-		const t = await makeInstance({
-			checkout: {
-				onCheckoutCreated: ({ orderReferenceId, recovered }) => {
-					expect(recovered).toBe(false);
-					seen.push(orderReferenceId);
-				},
-			},
-		});
-		await t.startCheckout({ orderReferenceId: "ref-h" });
-		await t.startCheckout({ orderReferenceId: "ref-h" });
-		expect(seen).toEqual(["ref-h"]);
 	});
 
 	it("a checkout retry does not start a second onCheckoutCreated while the first is healthy", async () => {
@@ -422,7 +413,6 @@ describe("one provider checkout per order reference", () => {
 		const id = await expireCheckout(t, "expiry");
 		t.gateway.setStatus(id, "new");
 		const retry = await t.startCheckout({ orderReferenceId: "expiry" });
-		// The reducer never moves an expired order back to new.
 		expect(retry.body).toMatchObject({ outcome: "closed", status: "expired" });
 		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
 	});
@@ -463,18 +453,6 @@ describe("one provider checkout per order reference", () => {
 		expect(t.callbacksOf("onDeclined")).toHaveLength(1);
 		expect(t.callbacksOf("onStatusChange").map((c) => c.ctx.to)).toEqual(["declined"]);
 		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
-	});
-
-	it("answers paid once a verified capture supersedes a create-time decline", async () => {
-		const t = await makeInstance();
-		declineAtCreate(t);
-		expect((await t.startCheckout({ orderReferenceId: "latepay" })).body.outcome).toBe("closed");
-		const id = t.gateway.last().providerOrderId;
-		t.gateway.pay(id);
-		await t.webhook({ type: "paid", orderId: id });
-		expect(t.orderRow("latepay").capturedAmountMinor).toBe(10000);
-		const retry = await t.startCheckout({ orderReferenceId: "latepay" });
-		expect(retry.body).toMatchObject({ outcome: "paid", status: "fully_captured" });
 	});
 
 	it("learns the capture from the replay's own read, with no webhook", async () => {
@@ -607,11 +585,9 @@ describe("checkout identity", () => {
 		const id = String(first.body.providerOrderId);
 		t.gateway.pay(id);
 		t.gateway.snapshotOverrides.push((state) => ({ ...state, requestKey: "gccp-someone-else" }));
-		const refreshed = await t.http("GET", `/gcc-payments/orders/${id}?refresh=true`, {
-			headers: t.user,
-		});
+		const refreshed = await t.refresh(id);
 		expect(refreshed.body).toMatchObject({ status: "new", capturedAmountMinor: 0 });
-		const row = t.orderRow("keys") as unknown as OrderRecord;
+		const row = t.record("keys");
 		expect(() => assertReconcileTarget(row, id, { requestKey: "gccp-someone-else" })).toThrow(
 			/another checkout request/,
 		);
@@ -703,7 +679,6 @@ describe("recovered checkouts", () => {
 		const retry = await t.startCheckout({ orderReferenceId: "replay" });
 		expect(retry.body).toMatchObject({ outcome: "payable", providerOrderId: "ord_1" });
 		const [first, second] = t.gateway.callsOf("createCheckout").map((call) => call.args[0]);
-		// The same request key and return URL, so the provider answers with its checkout.
 		expect(second).toEqual(first);
 		expect(t.gateway.orders.size).toBe(1);
 	});
@@ -921,7 +896,6 @@ describe("create recovery inside the replay window", () => {
 		expect(replay.body.code).toBe("CHECKOUT_CONFLICT");
 		expect(create).not.toHaveBeenCalled();
 		expect(api.charges.size).toBe(1);
-		// The reservation keeps its identity for an operator; no other charge was bound.
 		expect(t.orderRow().providerOrderId ?? null).toBeNull();
 	});
 });

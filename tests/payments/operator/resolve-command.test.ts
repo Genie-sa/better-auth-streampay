@@ -49,6 +49,10 @@ const KEYED = {
 	paidMinor: 900,
 	lookup: "inconclusive",
 } as const;
+/** A 3000 refund lost under the merchant reference "current"; lookups stay inconclusive. */
+const CURRENT = { refundMinor: 3000, merchantRefundId: "current", lookup: "inconclusive" } as const;
+/** A 1000 refund that reached the provider but whose reply was lost. */
+const LOST_REPLY = { mode: "lost", refundMinor: 1000, lookup: "inconclusive" } as const;
 
 const row = (t: Instance) => t.orderRow() as unknown as OrderRecord;
 const available = (t: Instance) => refundableMinor(row(t));
@@ -115,7 +119,7 @@ async function loseAdapterRefund<O extends Pick<PaidOrder, "t" | "id" | "admin">
 	failRefunds: (fail: boolean) => void,
 ) {
 	failRefunds(true);
-	await order.admin("refund", { totalAmount: sar(400), merchantRefundId: "r32" });
+	await order.admin("refund", { totalAmount: sar(400), merchantRefundId: "lost" });
 	failRefunds(false);
 	const command = order.t.commands()[0];
 	if (command?.state !== "pending" || command.operation !== "refund")
@@ -250,12 +254,7 @@ describe("command IDs and the admin view", () => {
 	});
 
 	it("lists every reservation with the ID an operator resolves it by", async () => {
-		const x = await lostRefundCommand({
-			refundMinor: 3000,
-			merchantRefundId: "current",
-			lookup: "inconclusive",
-			age: false,
-		});
+		const x = await lostRefundCommand({ ...CURRENT, age: false });
 		expect(await adminCommands(x)).toEqual([
 			expect.objectContaining({ reference: "current", id: x.commandId }),
 		]);
@@ -279,11 +278,7 @@ describe("command IDs and the admin view", () => {
 	});
 
 	it("command IDs survive concurrent resolutions and later reference reuse", async () => {
-		const x = await lostRefundCommand({
-			refundMinor: 3000,
-			merchantRefundId: "current",
-			lookup: "inconclusive",
-		});
+		const x = await lostRefundCommand(CURRENT);
 		expect(x.commandId).toMatch(/^[0-9a-f-]{36}$/);
 		const both = await Promise.all([x.resolve("not_applied"), x.resolve("not_applied")]);
 		expect(both.map((r) => r.body.command).sort()).toEqual(["released", "unchanged"]);
@@ -308,7 +303,7 @@ describe("command IDs and the admin view", () => {
 	});
 
 	it("refuses a refundId with outcome not_applied (400), and leaves the command pending", async () => {
-		const x = await lostRefundCommand({ mode: "lost", refundMinor: 1000, lookup: "inconclusive" });
+		const x = await lostRefundCommand(LOST_REPLY);
 		const refused = await x.resolve("not_applied", { refundId: "re_1" });
 		expect(refused.status).toBe(400);
 		expect(JSON.stringify(refused.body)).toContain(
@@ -340,7 +335,7 @@ describe("command IDs and the admin view", () => {
 
 describe("a refund ID the adapter says can never carry money", () => {
 	async function attemptAware() {
-		const x = await lostRefundCommand({ mode: "lost", refundMinor: 1000, lookup: "inconclusive" });
+		const x = await lostRefundCommand(LOST_REPLY);
 		x.fake.refundIdCarriesMoney = (refundId) => !refundId.includes(":refund-attempt:");
 		return x;
 	}
@@ -348,8 +343,7 @@ describe("a refund ID the adapter says can never carry money", () => {
 	it("is refused with 400 when an operator names it as applied", async () => {
 		const x = await attemptAware();
 		const refused = await x.resolve("applied", { refundId: "pay_1:refund-attempt:rk_1" });
-		expect(refused.status).toBe(400);
-		expect(refused.body).toMatchObject({ code: "INVALID_RESOURCE_ID" });
+		expect([refused.status, refused.body.code]).toEqual([400, "INVALID_RESOURCE_ID"]);
 		expect(String(refused.body.message)).toMatch(/never carries money/);
 		expect(await adminCommands(x)).toHaveLength(1);
 		const resolved = await x.resolve("applied", { refundId: "pay_1:refund" });
@@ -361,12 +355,11 @@ describe("a refund ID the adapter says can never carry money", () => {
 		const applied = await x.resolve("applied");
 		expect(applied.status, JSON.stringify(applied.body)).toBe(200);
 		const corrected = await x.resolve("applied", { refundId: "pay_1:refund-attempt:rk_1" });
-		expect(corrected.status).toBe(400);
-		expect(corrected.body).toMatchObject({ code: "INVALID_RESOURCE_ID" });
+		expect([corrected.status, corrected.body.code]).toEqual([400, "INVALID_RESOURCE_ID"]);
 	});
 
 	it("is not checked for providers that do not declare it", async () => {
-		const x = await lostRefundCommand({ mode: "lost", refundMinor: 1000, lookup: "inconclusive" });
+		const x = await lostRefundCommand(LOST_REPLY);
 		const resolved = await x.resolve("applied", { refundId: "pay_1:refund-attempt:rk_1" });
 		expect(resolved.status, JSON.stringify(resolved.body)).toBe(200);
 	});
@@ -383,8 +376,7 @@ describe("a dispatch that may still be in flight", () => {
 		const [stuck] = await adminCommands(x);
 		expect(stuck?.inFlight).toBe(true);
 		const early = await x.resolve("not_applied");
-		expect(early.status).toBe(409);
-		expect(early.body.code).toBe("MONEY_COMMAND_CONFLICT");
+		expect([early.status, early.body.code]).toEqual([409, "MONEY_COMMAND_CONFLICT"]);
 		expect(x.t.commands()).toEqual([expect.objectContaining({ state: "pending" })]);
 	});
 
@@ -481,8 +473,7 @@ describe("applied", () => {
 		expect((await x.resolve("not_applied")).status).toBe(409);
 	});
 
-	// On a single-refund provider an applied hold that names no refund settles on the payment's one
-	// refund under its reference.
+	// On a single-refund provider a hold naming no refund settles on the payment's one refund.
 	it("an applied refund survives a read outage and settles on the next sweep", async () => {
 		const x = await lostRefundCommand({
 			capabilities: { multipleRefunds: false },
@@ -561,11 +552,7 @@ describe("applied", () => {
 	});
 
 	it("an operator-supplied native ID reconciles a refund visible only to the individual read", async () => {
-		const x = await lostRefundCommand({
-			refundMinor: 3000,
-			merchantRefundId: "current",
-			lookup: "inconclusive",
-		});
+		const x = await lostRefundCommand(CURRENT);
 		x.fake.fetchRefund = async () => refundOp("native", 3000);
 		for (let pass = 0; pass < 2; pass++)
 			expect((await x.resolve("applied", { refundId: "native" })).status).toBe(200);
@@ -596,8 +583,7 @@ describe("applied", () => {
 		expect(lost.body.code).toBe("REFUND_OUTCOME_UNKNOWN");
 		api.refundOnProvider(2, { merchant: "same" });
 		expect((await admin("reconcile")).status).toBe(200);
-		// Tap refunds the engine sends always carry its key: a keyless refund under the same merchant
-		// reference is not this command's.
+		// Tap refunds the engine sends carry its key, so a keyless one under the same reference is not ours.
 		expect(t.commands()[0]).toMatchObject({ id: lost.body.commandId, state: "pending" });
 		const interim = available(t);
 		const actual = api.refundOnProvider(2, sentReference);
@@ -658,11 +644,7 @@ describe("correcting the named refund", () => {
 	});
 
 	it("an operator's original typo cannot remain the recorded ID after identity proves another", async () => {
-		const x = await lostRefundCommand({
-			refundMinor: 3000,
-			merchantRefundId: "current",
-			lookup: "inconclusive",
-		});
+		const x = await lostRefundCommand(CURRENT);
 		expect((await x.resolve("applied", { refundId: "typo" })).status).toBe(200);
 		// The command's own request key outranks the operator's named ID; a merchant reference alone does not.
 		x.gateway
@@ -723,8 +705,7 @@ describe("correcting the named refund", () => {
 			command: "unchanged",
 		});
 		const contradicted = await decide("re_elsewhere");
-		expect(contradicted.status).toBe(409);
-		expect(contradicted.body.code).toBe("MONEY_COMMAND_CONFLICT");
+		expect([contradicted.status, contradicted.body.code]).toEqual([409, "MONEY_COMMAND_CONFLICT"]);
 	});
 
 	it("the failed-result correction refuses another command's refund and one recorded for another request", async () => {
@@ -811,7 +792,6 @@ describe("a provisional match", () => {
 		const denied = await x.resolve("not_applied");
 		expect([denied.status, denied.body.command]).toEqual([200, "released"]);
 		expect(x.t.commands()[0]).toMatchObject({ state: "released", id: x.commandId });
-		// The dashboard refund stays booked; the command's claim is gone.
 		expect([x.t.orderRow().refundedAmountMinor, available(x.t)]).toEqual([3000, 7000]);
 	});
 
@@ -1070,8 +1050,7 @@ describe("releasing an operator hold", () => {
 			// A read never overrides the operator's named ID; the operator's not_applied releases it.
 			expect(terminal(x.t.commands()[0])).toBe(false);
 			const released = await x.resolve("not_applied");
-			expect(released.status).toBe(200);
-			expect(released.body.command).toBe("released");
+			expect([released.status, released.body.command]).toEqual([200, "released"]);
 			expect(terminal(x.t.commands()[0])).toBe(true);
 			expect(x.t.orderRow().refundedAmountMinor).toBe(0);
 		});
@@ -1087,12 +1066,6 @@ describe("releasing an operator hold", () => {
 			expect(x.t.commands()[0]).toHaveProperty("awaiting");
 		});
 
-		it("a hold naming an unrecorded refund stays when the refund's own read shows money", async () => {
-			const x = await heldGhost();
-			vi.spyOn(x.fake, "fetchRefund").mockResolvedValue(refundOp("ghost", 400));
-			expect((await x.resolve("not_applied")).status).toBe(409);
-		});
-
 		it("a named refund whose read at the call shows money keeps the hold", async () => {
 			const x = await heldGhost();
 			vi.spyOn(x.fake, "fetchRefund").mockImplementation(async (_order, refundId) =>
@@ -1103,19 +1076,25 @@ describe("releasing an operator hold", () => {
 			expect(x.t.commands()[0]).toHaveProperty("awaiting");
 		});
 
-		it("a refund read that answers with another refund ID carrying money does not count as unshown", async () => {
-			const x = await heldGhost();
-			vi.spyOn(x.fake, "fetchRefund").mockResolvedValue(refundOp("alias-of-ghost", 400));
-			expect((await x.resolve("not_applied")).status).toBe(409);
-		});
-
-		it("an answer under another refund ID that shows no money still counts as unshown", async () => {
-			const x = await heldGhost();
-			vi.spyOn(x.fake, "fetchRefund").mockResolvedValue(
+		it.each([
+			["shows money", 409, refundOp("ghost", 400), "completed"],
+			[
+				"answers another refund ID carrying money",
+				409,
+				refundOp("alias-of-ghost", 400),
+				"completed",
+			],
+			[
+				"answers another refund ID with no money",
+				200,
 				refundOp("alias-of-ghost", 0, { state: "failed" }),
-			);
-			expect((await x.resolve("not_applied")).status).toBe(200);
-			expect(x.t.commands()[0]?.state).toBe("released");
+				"released",
+			],
+		] as const)("a hold naming an unrecorded refund whose own read %s answers not_applied with %i", async (_, status, answer, state) => {
+			const x = await heldGhost();
+			vi.spyOn(x.fake, "fetchRefund").mockResolvedValue(answer);
+			expect((await x.resolve("not_applied")).status).toBe(status);
+			expect(x.t.commands()[0]?.state).toBe(state);
 		});
 
 		it("a custom adapter's bare 404 for a named refund no longer releases the hold; its typed signal does", async () => {
@@ -1180,7 +1159,7 @@ describe("releasing an operator hold", () => {
 	describe("on the real adapters", () => {
 		it("a Tap hold naming a refund ID Tap never issued is released by not_applied", async () => {
 			const x = await lostTapRefund();
-			const typo = "re_TS_REVIEW32_TYPO";
+			const typo = "re_TS_TYPO";
 			expect((await x.name([typo])).status).toBe(200);
 			expect(x.t.commands()[0]).toMatchObject({ state: "completed", awaiting: { refundId: typo } });
 			// Tap answers ORDER_NOT_FOUND and carries the typed not-found signal the release reads.
@@ -1191,15 +1170,12 @@ describe("releasing an operator hold", () => {
 			expect(isRefundNotFound(error)).toBe(true);
 			expect((await x.admin("reconcile")).status).toBe(200);
 			const released = await x.notApplied();
-			expect({ status: released.status, state: x.t.commands()[0]?.state }).toEqual({
-				status: 200,
-				state: "released",
-			});
+			expect([released.status, x.t.commands()[0]?.state]).toEqual([200, "released"]);
 		});
 
 		it("a Tap hold naming another charge's refund is released (refused as foreign)", async () => {
 			const x = await lostTapRefund();
-			const foreign = "re_TS_REVIEW32_FOREIGN";
+			const foreign = "re_TS_FOREIGN";
 			expect((await x.name([foreign])).status).toBe(200);
 			const client = x.api.provider.client;
 			const real = client.retrieveRefund.bind(client);
@@ -1210,15 +1186,12 @@ describe("releasing an operator hold", () => {
 							id: foreign,
 							charge_id: "chg_TS_ANOTHER_CHARGE",
 							amount: 4,
-							reference: { idempotent: "review32-owner" },
+							reference: { idempotent: "another-owner" },
 						} as TapRefund)
 					: real(refundId),
 			);
 			const released = await x.notApplied();
-			expect({ status: released.status, state: x.t.commands()[0]?.state }).toEqual({
-				status: 200,
-				state: "released",
-			});
+			expect([released.status, x.t.commands()[0]?.state]).toEqual([200, "released"]);
 			// One read of the named ID for the decision; the follow-up order read reads no refund on its own.
 			expect(detail.mock.calls.filter(([refundId]) => refundId === foreign)).toHaveLength(1);
 		});
@@ -1267,12 +1240,8 @@ describe("releasing an operator hold", () => {
 				state: "unknown",
 			});
 			const released = await x.notApplied();
-			expect({ status: released.status, state: x.t.commands()[0]?.state }).toEqual({
-				status: 200,
-				state: "released",
-			});
+			expect([released.status, x.t.commands()[0]?.state]).toEqual([200, "released"]);
 			expect(x.t.orderRow().refundedAmountMinor ?? 0).toBe(0);
-			// Nothing is booked from the read made for the decision.
 			expect(
 				Object.values(x.t.ledger().entries).filter((entry) => entry.kind === "refunded"),
 			).toEqual([]);
@@ -1282,10 +1251,7 @@ describe("releasing an operator hold", () => {
 			const x = await lostMoyasarRefund();
 			expect((await x.name(["44444444-4444-4444-8444-444444444444:refund"])).status).toBe(200);
 			const released = await x.notApplied();
-			expect({ status: released.status, state: x.t.commands()[0]?.state }).toEqual({
-				status: 200,
-				state: "released",
-			});
+			expect([released.status, x.t.commands()[0]?.state]).toEqual([200, "released"]);
 		});
 
 		it("a Moyasar hold whose <paymentId>:refund later landed is never released", async () => {
@@ -1311,16 +1277,6 @@ describe("releasing an operator hold", () => {
 				}),
 			);
 			expect((await x.notApplied()).status).toBe(409);
-		});
-
-		it("the Moyasar hold on <paymentId>:refund for a request that moved no money is released by the real adapter", async () => {
-			const x = await lostMoyasarRefund();
-			expect((await x.name([`${x.paymentId}:refund`])).status).toBe(200);
-			expect((await x.admin("reconcile")).status).toBe(200);
-			const released = await x.notApplied();
-			expect(released.status).toBe(200);
-			expect(released.body.command).toBe("released");
-			expect(x.t.orderRow().refundedAmountMinor).toBe(0);
 		});
 	});
 });

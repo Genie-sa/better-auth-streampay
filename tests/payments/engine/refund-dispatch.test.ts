@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PaymentProviderError } from "../../../src/payments/core/errors";
 import { moneyParseMessage, parseAmount } from "../../../src/payments/core/money";
-import type { PaymentMoneyOperation, PaymentRefundArgs } from "../../../src/payments/core/types";
+import type { PaymentRefundArgs } from "../../../src/payments/core/types";
 import {
 	commandInputHash,
 	deriveIdempotencyKey,
@@ -19,6 +19,7 @@ import {
 	type PaidOrder,
 	type PaidOrderOptions,
 	paidOrder,
+	refundOp,
 	sar,
 	settledCheckout,
 } from "../_harness";
@@ -226,7 +227,10 @@ describe("an unknown refund outcome", () => {
 	it("persists the command's identity before dispatch and schedules its recovery", async () => {
 		const o = await paidOrder();
 		o.gateway.refundMode = "dropped";
-		expect((await refund(o, "30.00", "r-1")).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
+		for (let i = 0; i < 2; i++) {
+			const res = await refund(o, "30.00", "r-1");
+			expect([res.status, res.body.code]).toEqual([409, "REFUND_OUTCOME_UNKNOWN"]);
+		}
 		expect(o.t.commands()[0]).toMatchObject({
 			state: "pending",
 			operation: "refund",
@@ -246,15 +250,6 @@ describe("an unknown refund outcome", () => {
 		o.gateway.refundMode = "dropped";
 		expect((await refund(o, "20.00", "r-2")).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
 		expect(o.t.commands().some((entry) => entry.state === "pending")).toBe(true);
-	});
-
-	it("answers 409 for a first dispatch that throws, and the same 409 on recovery", async () => {
-		const o = await paidOrder();
-		o.gateway.refundMode = "dropped";
-		for (let i = 0; i < 2; i++) {
-			const res = await refund(o, "30.00", "r-1");
-			expect([res.status, res.body.code]).toEqual([409, "REFUND_OUTCOME_UNKNOWN"]);
-		}
 	});
 
 	it("answers 409 for a provider error that does not prove a refusal", async () => {
@@ -330,14 +325,7 @@ describe("the dispatch lease and in-flight grace", () => {
 		await held.entered;
 		let denial: Awaited<typeof running> | undefined;
 		try {
-			o.gateway.order(o.id).operations.push({
-				id: "dashboard",
-				kind: "refunded",
-				amountMinor: 3000,
-				currency: "SAR",
-				state: "succeeded",
-				reference: "r",
-			});
+			o.gateway.order(o.id).operations.push(refundOp("dashboard", 3000, { reference: "r" }));
 			await o.admin("reconcile");
 			// A dashboard check is still too early while the original HTTP request is in flight.
 			denial = await o.admin("resolve-command", {
@@ -377,14 +365,10 @@ describe("the dispatch lease and in-flight grace", () => {
 		vi.spyOn(o.fake, "refund").mockImplementationOnce(async (providerOrderId, args) => {
 			entered.resolve();
 			await release.promise;
-			const failed: PaymentMoneyOperation = {
-				id: "failed-leg",
-				kind: "refunded",
-				currency: "SAR",
+			const failed = refundOp("failed-leg", 0, {
 				state: "failed",
-				amountMinor: 0,
 				requestKey: args.idempotencyKey,
-			};
+			});
 			return {
 				providerOrderId,
 				refundId: "failed-leg",
@@ -398,14 +382,10 @@ describe("the dispatch lease and in-flight grace", () => {
 		await entered.promise;
 		const command = o.t.commands()[0] as PendingCommand;
 		const ops = o.gateway.order(o.id).operations;
-		const leg: PaymentMoneyOperation = {
-			id: "failed-leg",
-			kind: "refunded",
-			currency: "SAR",
+		const leg = refundOp("failed-leg", 280, {
 			state: "pending",
-			amountMinor: 280,
 			...(command.requestKey ? { requestKey: command.requestKey } : {}),
-		};
+		});
 		ops.push(leg);
 		await o.admin("reconcile");
 		leg.state = "failed";
@@ -446,7 +426,7 @@ describe("the dispatch lease and in-flight grace", () => {
 		o.gateway.refundMode = "succeeded";
 		const reservedAt = Number((o.t.commands()[0] as PendingCommand).reservedAt);
 		vi.useFakeTimers({ toFake: ["Date"] });
-		// Inside the window and its margin when recovery starts...
+		// Recovery starts inside the window and its margin; the slow claim write outlasts the margin.
 		vi.setSystemTime(reservedAt + DAY - 5 * 60_000 - 30_000);
 		const ctx = await o.t.auth.$context;
 		const adapter = ctx.adapter as unknown as Record<string, (...args: unknown[]) => unknown>;
@@ -454,8 +434,7 @@ describe("the dispatch lease and in-flight grace", () => {
 		if (!increment) throw new Error("adapter has no incrementOne");
 		let slow = true;
 		adapter.incrementOne = async (...args: unknown[]) => {
-			// ...but the claim write is slow, and the margin has passed when it returns. The lookup's
-			// discovery marker is written first, so only a write to the journal is the claim.
+			// The lookup's discovery marker is written first; only a journal write is the claim.
 			const write = args[0] as { set?: Record<string, unknown> } | undefined;
 			if (slow && write?.set?.moneyCommands !== undefined) {
 				slow = false;

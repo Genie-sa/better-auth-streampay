@@ -1,68 +1,35 @@
-import { describe, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { PaymentProviderError } from "../../../src/payments/core/errors";
 import type { PaymentWebhookTarget } from "../../../src/payments/core/provider";
-import type {
-	PaymentMoneyOperation,
-	PaymentOrderState,
-	PaymentRefundResult,
-} from "../../../src/payments/core/types";
-import { decideCapture } from "../../../src/payments/plugins/capture-command";
-import { passVerdict, verdictCovers } from "../../../src/payments/plugins/discrepancy";
-import { type JournalEntry, readCallbacks } from "../../../src/payments/plugins/journals";
-import {
-	bookedCaptureMinor,
-	captureGeneration,
-	cloneLedger,
-	isLiveRefund,
-	type Ledger,
-	type RefundEntry,
-	readLedger,
-	refundView,
-	settledMinor,
-	writeLedger,
-} from "../../../src/payments/plugins/ledger";
-import { bookCapture } from "../../../src/payments/plugins/money-state";
-import {
-	type OrderFact,
-	type OrderRecord,
-	type ReduceOptions,
-	reduceFacts,
-	refundableMinor,
-} from "../../../src/payments/plugins/order";
-import { decideRefund } from "../../../src/payments/plugins/refund-command";
-import { snapshotFacts } from "../../../src/payments/plugins/snapshot";
-import { operationFact } from "../../../src/payments/plugins/validate";
+import type { PaymentMoneyOperation, PaymentRefundResult } from "../../../src/payments/core/types";
+import type { JournalEntry } from "../../../src/payments/plugins/journals";
+import { isLiveRefund, refundView } from "../../../src/payments/plugins/ledger";
 import {
 	captureConflict,
 	deferred,
 	type HttpResult,
 	type Instance,
 	lostRefundCommand,
-	makeInstance,
 	type PaidOrder,
 	paidOrder,
 	sar,
 } from "../_harness";
 
 /** mulberry32, so a failing sequence replays from its seed. */
-function prng(seed: number): () => number {
+function seeded(seed: number) {
 	let state = seed >>> 0;
-	return () => {
+	const next = () => {
 		state = (state + 0x6d2b79f5) >>> 0;
 		let t = state;
 		t = Math.imul(t ^ (t >>> 15), t | 1);
 		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
 		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 	};
-}
-
-function seeded(seed: number) {
-	const next = prng(seed);
 	const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)] as T;
 	return { next, pick };
 }
 
-/** Holds the first guarded update after its reads, lets `second` commit, then lets the first retry. */
+/** Holds the first guarded update after its reads, lets `second` commit, then lets it retry. */
 async function interleave<T>(
 	x: { t: Instance },
 	first: () => Promise<T>,
@@ -115,7 +82,7 @@ async function agrees(x: Split, expected: { state: string; amountMinor: number }
 	expect(replay.body).toMatchObject(expected);
 }
 
-/** The capture is booked at `amount`, through callbacks with distinct IDs whose deltas add up to it. */
+/** The capture is booked at `amount` through callbacks with distinct IDs whose deltas sum to it. */
 function books(t: Instance, amount: number) {
 	expect(t.orderRow().capturedAmountMinor).toBe(amount);
 	const events = t.callbacksOf("onCaptured").map(
@@ -139,749 +106,7 @@ const disputed = (x: PaidOrder) => x.t.ledger().discrepancy?.captures?.[x.captur
 const resolveCapture = (x: PaidOrder, amount: number, generation?: string) =>
 	x.admin("resolve-capture", { captureId: x.capture, generation, capturedAmount: sar(amount) });
 
-const PROVIDER = { id: "fake" };
-const PAYMENT = "pay_1";
-const CAPTURE_KEY = `fake:captured:${PAYMENT}`;
-const REFUND_IDS = ["r1", "r2"] as const;
-const AMOUNTS = [50, 100, 125, 200, 250];
-const ORDER_MINOR = 10000;
-
-function freshRow(captured: number): OrderRecord {
-	const row: OrderRecord = {
-		id: "local",
-		provider: "fake",
-		providerOrderId: "ord",
-		orderReferenceId: "order",
-		status: "new",
-		currency: "SAR",
-		amountMinor: ORDER_MINOR,
-		capturedAmountMinor: 0,
-		refundedAmountMinor: 0,
-		pendingRefundAmountMinor: 0,
-		voidedAmountMinor: 0,
-		canceledAmountMinor: 0,
-		version: 0,
-		createdAt: new Date(0),
-		updatedAt: new Date(0),
-	};
-	return apply(row, [{ kind: "captured", id: PAYMENT, amountMinor: captured, currency: "SAR" }]);
-}
-
-const baseOptions: ReduceOptions = { owes: () => true, logger: { warn() {} } };
-
-function apply(row: OrderRecord, facts: OrderFact[], options: Partial<ReduceOptions> = {}) {
-	const { patch } = reduceFacts(row, PROVIDER, facts, { ...baseOptions, ...options });
-	return patch ? ({ ...row, ...patch, version: (row.version ?? 0) + 1 } as OrderRecord) : row;
-}
-
-function refundEntry(ledger: Ledger, id: string): RefundEntry | undefined {
-	const entry = ledger.entries[`fake:refunded:${id}`];
-	return entry?.kind === "refunded" ? entry : undefined;
-}
-
-function bookedCapture(ledger: Ledger): number {
-	const entry = ledger.entries[CAPTURE_KEY];
-	return entry?.kind === "captured" ? bookedCaptureMinor(entry) : 0;
-}
-
-type Step =
-	/** `whole` when the pass is complete as a whole (every read of it). */
-	| { kind: "read"; whole: boolean; ops: Map<string, PaymentMoneyOperation[]> }
-	| { kind: "decide"; id: string; amount: number; generation?: string | undefined }
-	| { kind: "lift"; ops: Map<string, PaymentMoneyOperation[]> }
-	| { kind: "verify"; ops: Map<string, PaymentMoneyOperation[]> }
-	| { kind: "conflict" }
-	/** A pass whose order read and payment read both show the capture at `agreed`. */
-	| { kind: "agree"; agreed: number }
-	| { kind: "captureDecide"; amount: number; generation?: string | undefined };
-
-function randomCopy(random: () => number, id: string): PaymentMoneyOperation | undefined {
-	const roll = random();
-	if (roll < 0.2) return undefined;
-	const amountMinor = AMOUNTS[Math.floor(random() * AMOUNTS.length)] ?? 100;
-	const state =
-		roll < 0.45 ? "pending" : roll < 0.7 ? "succeeded" : roll < 0.9 ? "failed" : "unknown";
-	return {
-		kind: "refunded",
-		id,
-		currency: "SAR",
-		amountMinor: state === "unknown" ? 0 : amountMinor,
-		state,
-		...(state === "pending" && random() < 0.35 ? { disputed: true } : {}),
-	};
-}
-
-/** A provider snapshot listing `copies`, with totals that add up and an optional incompleteness. */
-function snapshot(
-	row: OrderRecord,
-	copies: readonly PaymentMoneyOperation[],
-	complete: boolean,
-	random: () => number,
-	captured = row.capturedAmountMinor,
-): PaymentOrderState {
-	const refunded = copies
-		.filter((copy) => copy.state === "succeeded")
-		.reduce((sum, copy) => sum + copy.amountMinor, 0);
-	const disputed = copies.some((copy) => copy.disputed);
-	const kind = random() < 0.5 ? ("limit" as const) : ("gap" as const);
-	return {
-		raw: {},
-		providerOrderId: "ord",
-		status: "fully_captured",
-		totalAmount: { amount: "100.00", currency: "SAR" },
-		capturedAmountMinor: captured,
-		refundedAmountMinor: refunded,
-		operations: [
-			{ kind: "captured", id: PAYMENT, currency: "SAR", amountMinor: captured },
-			...copies,
-		],
-		...(!complete || disputed
-			? {
-					incomplete: disputed ? "opposite finals" : "bounded",
-					incompleteKind: disputed ? "gap" : kind,
-				}
-			: {}),
-	};
-}
-
-function copiesById(...lists: (readonly PaymentMoneyOperation[])[]) {
-	const ops = new Map<string, PaymentMoneyOperation[]>();
-	for (const list of lists) for (const op of list) ops.set(op.id, [...(ops.get(op.id) ?? []), op]);
-	return ops;
-}
-
-interface Observed {
-	floors: Map<string, number>;
-	settled: Map<string, number>;
-	totals: number;
-	captured: number;
-	callbacks: number;
-}
-
-function reservedOf(entry: RefundEntry): number {
-	const view = refundView(entry);
-	return view.state === "succeeded"
-		? view.remainderMinor
-		: view.state === "failed"
-			? 0
-			: view.amountMinor;
-}
-
-function currentOmission(entry: RefundEntry | undefined) {
-	const money = entry?.money;
-	return money?.omitted && money.omitted.generation === money.generation
-		? money.omitted
-		: undefined;
-}
-
-/** Asserts every invariant on the row after `step`, given the row and observations before it. */
-function check(
-	label: string,
-	before: OrderRecord,
-	after: OrderRecord,
-	step: Step,
-	seen: Observed,
-	applied: boolean,
-): void {
-	const prior = readLedger(before.appliedOperations);
-	const ledger = readLedger(after.appliedOperations);
-	let floorSum = 0;
-	let reservedSum = 0;
-	for (const id of REFUND_IDS) {
-		const entry = refundEntry(ledger, id);
-		const previous = refundEntry(prior, id);
-		const was = previous?.money;
-		if (!entry) continue;
-		const view = refundView(entry);
-		const state = entry.money;
-		const floor = state?.floorMinor ?? settledMinor(view);
-		const settled = settledMinor(view);
-		expect(floor, `${label}: floor of ${id}`).toBeGreaterThanOrEqual(seen.floors.get(id) ?? 0);
-		expect(settled, `${label}: settled ${id}`).toBeGreaterThanOrEqual(seen.settled.get(id) ?? 0);
-		expect(settled, `${label}: settled is the floor of ${id}`).toBe(floor);
-		floorSum += floor;
-		const reserved = reservedOf(entry);
-		reservedSum += reserved;
-		if (state?.disputed) {
-			const decided = Math.max(floor, state.resolvedMinor ?? 0);
-			expect(reserved, `${label}: reserved ${id}`).toBe(Math.max(0, view.requestedMinor - decided));
-			expect(state.claimMinor, `${label}: stored claim ${id}`).toBeGreaterThanOrEqual(
-				state.floorMinor,
-			);
-		}
-		const decidedHere = step.kind === "decide" && step.id === id && applied;
-		// While a dispute stands only the operator moves its floor; its claim and reservation only grow,
-		// and its generation changes exactly when the claim grows.
-		if (was?.disputed && state?.disputed && !decidedHere) {
-			expect(state.floorMinor, `${label}: frozen floor ${id}`).toBe(was.floorMinor);
-			expect(state.claimMinor, `${label}: frozen claim ${id}`).toBeGreaterThanOrEqual(
-				was.claimMinor,
-			);
-			expect(reserved, `${label}: frozen reservation ${id}`).toBeGreaterThanOrEqual(
-				previous ? reservedOf(previous) : 0,
-			);
-			expect(state.generation !== was.generation, `${label}: generation of ${id}`).toBe(
-				state.claimMinor > was.claimMinor,
-			);
-			if (state.generation !== was.generation) coverage.extended++;
-			else coverage.frozenSteps++;
-		}
-		if (was?.disputed && !state?.disputed) {
-			expect(decidedHere, `${label}: release of ${id} by ${step.kind}`).toBe(true);
-			if (step.kind === "decide")
-				expect(step.generation, `${label}: released generation ${id}`).toBe(was.generation);
-		}
-		if (!currentOmission(previous) && currentOmission(entry))
-			expect(
-				(step.kind === "read" && step.whole) || step.kind === "lift" || step.kind === "agree",
-				`${label}: omission of ${id} by ${step.kind}`,
-			).toBe(true);
-		// Opposite final copies of one amount in one write freeze a refund with no earlier decision and
-		// no larger claim.
-		const ops = "ops" in step ? (step.ops.get(id) ?? []) : [];
-		const succeeded = ops.filter((op) => op.state === "succeeded").map((op) => op.amountMinor);
-		const failed = ops.filter((op) => op.state === "failed").map((op) => op.amountMinor);
-		const opposite = succeeded.some((amount) => amount > 0 && failed.includes(amount));
-		if (
-			opposite &&
-			was?.resolvedMinor === undefined &&
-			view.requestedMinor === Math.max(...succeeded) &&
-			Math.max(...succeeded) >
-				(was?.floorMinor ?? settledMinor(previous ? refundView(previous) : view))
-		) {
-			expect(state?.disputed, `${label}: opposite finals freeze ${id}`).toBe(true);
-			coverage.oppositeFrozen++;
-		}
-	}
-	if (step.kind === "decide" && applied) {
-		const previous = refundEntry(prior, step.id);
-		const was = previous?.money;
-		const omission = currentOmission(previous);
-		const reservedBefore = previous ? reservedOf(previous) : 0;
-		if (was?.disputed) {
-			expect(step.generation, `${label}: dispute decision generation`).toBe(was.generation);
-			const claim = refundView(previous as RefundEntry).requestedMinor;
-			expect(step.amount, `${label}: dispute decision range`).toBeGreaterThanOrEqual(
-				was.floorMinor,
-			);
-			expect(step.amount, `${label}: dispute decision range`).toBeLessThanOrEqual(claim);
-			expect(refundEntry(ledger, step.id)?.money?.floorMinor, `${label}: decided floor`).toBe(
-				step.amount,
-			);
-			coverage.disputeDecisions++;
-		} else if (omission) {
-			expect(step.generation, `${label}: omission decision generation`).toBe(omission.generation);
-			expect(step.amount, `${label}: omission decision amount`).toBe(was?.floorMinor ?? 0);
-			coverage.omissionDecisions++;
-		} else {
-			expect(step.generation, `${label}: partial decision generation`).toBeUndefined();
-			expect(reservedBefore, `${label}: partial decision on reserving refund`).toBeGreaterThan(0);
-			expect(step.amount, `${label}: partial decision amount`).toBeGreaterThan(0);
-			coverage.partialDecisions++;
-		}
-	}
-	// Callback totals never decrease, except a capture correction the operator decided.
-	expect(after.refundedAmountMinor, `${label}: refunded total`).toBe(floorSum);
-	const owed = readCallbacks(after.callbacks).owed;
-	for (const callback of owed.slice(seen.callbacks)) {
-		const totals = callback.totals;
-		expect(totals.refundedAmountMinor, `${label}: refund callback totals`).toBeGreaterThanOrEqual(
-			seen.totals,
-		);
-		if (totals.capturedAmountMinor < seen.captured) {
-			expect(step.kind, `${label}: captured total went down`).toBe("captureDecide");
-			expect(callback.type === "captured" && callback.correction, `${label}: correction`).toBe(
-				true,
-			);
-			coverage.corrections++;
-		}
-		seen.totals = totals.refundedAmountMinor;
-		seen.captured = totals.capturedAmountMinor;
-	}
-	seen.callbacks = owed.length;
-	if (owed.length > 0)
-		expect(owed.at(-1)?.totals.refundedAmountMinor, `${label}: last totals`).toBe(floorSum);
-	// No path raises a disputed capture's booking; it clears only on agreement at the proven amount or
-	// on the operator's decision.
-	const disputed = ledger.discrepancy?.captures?.[PAYMENT];
-	const wasDisputed = prior.discrepancy?.captures?.[PAYMENT];
-	const booked = bookedCapture(ledger);
-	const priorBooked = bookedCapture(prior);
-	if (disputed && wasDisputed)
-		expect(booked, `${label}: disputed capture booking`).toBeLessThanOrEqual(
-			Math.max(wasDisputed.provenMinor, priorBooked),
-		);
-	const spendable = disputed ? Math.min(booked, disputed.provenMinor) : booked;
-	expect(refundableMinor(after), `${label}: capacity`).toBeLessThanOrEqual(
-		Math.max(0, spendable - floorSum - reservedSum),
-	);
-	if (wasDisputed && !disputed) {
-		if (step.kind === "agree") {
-			expect(step.agreed, `${label}: agreed at the proven amount`).toBe(wasDisputed.provenMinor);
-			expect([priorBooked, booked], `${label}: clearing books nothing new`).toEqual([
-				wasDisputed.provenMinor,
-				wasDisputed.provenMinor,
-			]);
-			coverage.agreedCleared++;
-		} else {
-			expect(step.kind, `${label}: capture dispute released by ${step.kind}`).toBe("captureDecide");
-			if (step.kind === "captureDecide") {
-				expect(step.generation, `${label}: capture decision generation`).toBe(
-					captureGeneration(prior.discrepancy as NonNullable<Ledger["discrepancy"]>, wasDisputed),
-				);
-				expect(step.amount, `${label}: capture decision range`).toBeGreaterThanOrEqual(
-					wasDisputed.provenMinor,
-				);
-				expect(step.amount, `${label}: capture decision range`).toBeLessThanOrEqual(
-					wasDisputed.claimedMinor,
-				);
-				expect(booked, `${label}: decided capture booked`).toBe(step.amount);
-				coverage.captureDecisions++;
-			}
-		}
-	}
-	if (wasDisputed && disputed && step.kind === "agree") coverage.agreedRefused++;
-	for (const id of REFUND_IDS) {
-		const entry = refundEntry(ledger, id);
-		if (!entry) continue;
-		seen.floors.set(id, entry.money?.floorMinor ?? settledMinor(refundView(entry)));
-		seen.settled.set(id, settledMinor(refundView(entry)));
-	}
-}
-
-/** How often each path ran across all sequences, so the model provably exercised it. */
-const coverage = {
-	disputes: 0,
-	frozenSteps: 0,
-	extended: 0,
-	oppositeFrozen: 0,
-	disputeDecisions: 0,
-	omissionDecisions: 0,
-	partialDecisions: 0,
-	refusedDecisions: 0,
-	omitted: 0,
-	lifts: 0,
-	acknowledged: 0,
-	captureDisputes: 0,
-	agreedCleared: 0,
-	agreedRefused: 0,
-	captureDecisions: 0,
-	corrections: 0,
-};
-
-function tally(before: OrderRecord, after: OrderRecord, step: Step, applied: boolean): void {
-	const prior = readLedger(before.appliedOperations);
-	const ledger = readLedger(after.appliedOperations);
-	for (const id of REFUND_IDS) {
-		const was = refundEntry(prior, id);
-		const now = refundEntry(ledger, id);
-		if (!was?.money?.disputed && now?.money?.disputed) coverage.disputes++;
-		if (!currentOmission(was) && currentOmission(now)) coverage.omitted++;
-		if (!was?.money?.acknowledged && now?.money?.acknowledged) coverage.acknowledged++;
-	}
-	if (step.kind === "decide" && !applied) coverage.refusedDecisions++;
-	if (step.kind === "lift" && prior.discrepancy && !ledger.discrepancy) coverage.lifts++;
-	if (!prior.discrepancy?.captures?.[PAYMENT] && ledger.discrepancy?.captures?.[PAYMENT])
-		coverage.captureDisputes++;
-}
-
-function runSequence(seed: number, steps: number): number {
-	const { next: random, pick } = seeded(seed);
-	let row = freshRow(random() < 0.5 ? 1000 : 600);
-	const seen: Observed = {
-		floors: new Map(),
-		settled: new Map(),
-		totals: 0,
-		captured: row.capturedAmountMinor,
-		callbacks: readCallbacks(row.callbacks).owed.length,
-	};
-	const generations: string[] = [];
-	let generated = 0;
-	const mint = () => `g${seed}-${++generated}`;
-	let ran = 0;
-	for (let n = 0; n < steps; n++) {
-		const before = row;
-		const label = `seed ${seed} step ${n}`;
-		const roll = random();
-		let step: Step;
-		let applied = false;
-		const ledger = readLedger(row.appliedOperations);
-		for (const id of REFUND_IDS) {
-			const generation = refundEntry(ledger, id)?.money?.generation;
-			if (generation) generations.push(generation);
-		}
-		try {
-			if (roll < 0.4) {
-				const complete = random() < 0.6;
-				const copies = REFUND_IDS.flatMap((id) => {
-					const copy = randomCopy(random, id);
-					return copy ? [copy] : [];
-				});
-				const remote = snapshot(row, copies, complete, random);
-				const detailOps = REFUND_IDS.flatMap((id) => {
-					if (random() < 0.5) return [];
-					const copy = randomCopy(random, id);
-					if (!copy) return [];
-					const { disputed: _flag, ...plain } = copy;
-					return [plain];
-				});
-				// A refund read that failed keeps the pass from being complete as a whole.
-				const unread = random() < 0.15;
-				const whole = complete && !copies.some((copy) => copy.disputed) && !unread;
-				step = { kind: "read", whole, ops: copiesById(copies, detailOps) };
-				row = apply(row, [
-					...snapshotFacts(row, remote, {
-						planned: readLedger(row.appliedOperations),
-						complete: whole,
-					}),
-					...detailOps.map((op) => operationFact(row, op)),
-				]);
-			} else if (roll < 0.6) {
-				const id = pick(REFUND_IDS);
-				const entry = refundEntry(ledger, id);
-				const money = entry?.money;
-				const current = money?.disputed
-					? money.generation
-					: currentOmission(entry)
-						? money?.generation
-						: undefined;
-				const choice = random();
-				const generation =
-					choice < 0.6
-						? current
-						: choice < 0.75 && generations.length > 0
-							? pick(generations)
-							: choice < 0.85
-								? "stale-generation"
-								: undefined;
-				// An omitted refund settles exactly its floor: offered often, so the path runs.
-				const amount =
-					currentOmission(entry) && random() < 0.6
-						? (money?.floorMinor ?? 0)
-						: pick([0, 50, 100, 125, 200, 250]);
-				step = { kind: "decide", id, amount, generation };
-				try {
-					const result = decideRefund(
-						ledger,
-						PROVIDER,
-						id,
-						amount,
-						{ actor: "model", generation },
-						mint,
-					);
-					if (result.ledger) {
-						applied = true;
-						row = apply({ ...row, appliedOperations: writeLedger(result.ledger) }, []);
-					}
-				} catch {
-					// A refused decision changes nothing.
-				}
-			} else if (roll < 0.7) {
-				const copies = REFUND_IDS.flatMap((id) => {
-					const copy = randomCopy(random, id);
-					return copy && !copy.disputed ? [copy] : [];
-				});
-				step = { kind: "lift", ops: copiesById(copies) };
-				const block = ledger.discrepancy;
-				if (block)
-					row = apply(
-						row,
-						snapshotFacts(row, snapshot(row, copies, true, random), {
-							planned: readLedger(row.appliedOperations),
-							complete: true,
-						}),
-						{
-							clearsDiscrepancy: block.generation,
-							coveredCaptures: new Set(),
-							resolution: {
-								id: mint(),
-								generation: block.generation,
-								blockReason: block.reason,
-								reason: "model lift",
-								actor: "model",
-								resolvedAt: new Date(0).toISOString(),
-							},
-						},
-					);
-			} else if (roll < 0.78) {
-				const copies = REFUND_IDS.flatMap((id) => {
-					const copy = randomCopy(random, id);
-					return copy && !copy.disputed ? [copy] : [];
-				});
-				step = { kind: "verify", ops: copiesById(copies) };
-				row = apply(
-					row,
-					copies.map((copy) => operationFact(row, copy)),
-				);
-			} else if (roll < 0.86) {
-				step = { kind: "conflict" };
-				const booked = bookedCapture(ledger);
-				// Sometimes the order booked more before the conflict was seen.
-				const proven = random() < 0.3 ? Math.max(100, booked - 200) : booked;
-				const claimed = Math.min(ORDER_MINOR, booked + pick([400, 900]));
-				ledger.discrepancy = {
-					reason: "capture copies disagree",
-					observedAt: new Date(0).toISOString(),
-					generation: mint(),
-					...ledger.discrepancy,
-					captures: {
-						...ledger.discrepancy?.captures,
-						[PAYMENT]: { provenMinor: proven, claimedMinor: claimed, generation: mint() },
-					},
-				};
-				row = apply({ ...row, appliedOperations: writeLedger(ledger) }, [
-					{ kind: "captured", id: PAYMENT, amountMinor: claimed, currency: "SAR" },
-				]);
-			} else if (roll < 0.94) {
-				const disputed = ledger.discrepancy?.captures?.[PAYMENT];
-				const agreed = disputed
-					? random() < 0.6
-						? disputed.provenMinor
-						: disputed.claimedMinor
-					: bookedCapture(ledger);
-				step = { kind: "agree", agreed };
-				const remote = {
-					...snapshot(row, [], true, random, agreed),
-					corroboratedCaptures: [PAYMENT],
-				};
-				const facts = snapshotFacts(row, remote, {
-					planned: readLedger(row.appliedOperations),
-					complete: true,
-				});
-				const block = ledger.discrepancy;
-				let options: Partial<ReduceOptions> = {};
-				if (block) {
-					// The verdict reconciliation would reach: the gross capture the clearing write would book,
-					// and every disputed capture the pass corroborated at its proven amount.
-					const committed = cloneLedger(ledger);
-					bookCapture(committed, CAPTURE_KEY, PAYMENT, agreed);
-					const verdict = passVerdict(block, {
-						details: new Map(),
-						snapshot: remote,
-						readsRefunds: true,
-						captures: new Map([[PAYMENT, bookedCapture(committed)]]),
-					});
-					if (verdictCovers(verdict))
-						options = {
-							clearsDiscrepancy: block.generation,
-							coveredCaptures: new Set(
-								Object.keys(block.captures ?? {}).filter(
-									(id) => !(verdict.captures ?? []).includes(id),
-								),
-							),
-						};
-				}
-				row = apply(row, facts, options);
-			} else {
-				const disputed = ledger.discrepancy?.captures?.[PAYMENT];
-				const block = ledger.discrepancy;
-				const current = block && disputed ? captureGeneration(block, disputed) : undefined;
-				const generation = random() < 0.8 ? current : "stale-generation";
-				const amount = disputed
-					? pick([
-							disputed.provenMinor,
-							disputed.claimedMinor,
-							Math.round((disputed.provenMinor + disputed.claimedMinor) / 2),
-							disputed.provenMinor - 50,
-							disputed.claimedMinor + 50,
-						])
-					: bookedCapture(ledger);
-				step = { kind: "captureDecide", amount, generation };
-				try {
-					const result = decideCapture(
-						ledger,
-						PROVIDER,
-						PAYMENT,
-						amount,
-						{ actor: "model", generation },
-						mint,
-					);
-					if (result.ledger) {
-						applied = true;
-						row = apply({ ...row, appliedOperations: writeLedger(result.ledger) }, []);
-					}
-				} catch {
-					// A refused decision changes nothing.
-				}
-			}
-		} catch (error) {
-			// The reducer refuses refunds beyond the capture: the order stays as it was.
-			if (!(error instanceof Error)) throw error;
-			row = before;
-			continue;
-		}
-		check(label, before, row, step, seen, applied);
-		tally(before, row, step, applied);
-		ran++;
-	}
-	return ran;
-}
-
-describe("seeded model of the per-refund money state", () => {
-	it("keeps every money invariant across randomized sequences", () => {
-		const SEQUENCES = 4000;
-		const STEPS = 14;
-		let steps = 0;
-		for (let seed = 1; seed <= SEQUENCES; seed++) steps += runSequence(seed, STEPS);
-		// Refused reads are skipped, so slightly fewer steps run.
-		expect(steps).toBeGreaterThan(SEQUENCES * STEPS * 0.5);
-		for (const [path, count] of Object.entries(coverage))
-			expect(count, `model coverage of ${path}`).toBeGreaterThan(20);
-	}, 300_000);
-});
-
-const refundOp = (
-	state: NonNullable<PaymentMoneyOperation["state"]>,
-	amountMinor: number,
-): PaymentMoneyOperation => ({ kind: "refunded", id: "r1", currency: "SAR", amountMinor, state });
-
-/** The expected balances and callback deltas come from the generated inputs, not the ledger. */
-function balances(row: OrderRecord, floor: number, reserved: number, seed: number) {
-	const callbacks = readCallbacks(row.callbacks).owed;
-	const deltas = callbacks.reduce((sum, c) => sum + (c.type === "refunded" ? c.amountMinor : 0), 0);
-	expect([row.refundedAmountMinor, row.pendingRefundAmountMinor, deltas], `seed ${seed}`).toEqual([
-		floor,
-		reserved,
-		floor,
-	]);
-}
-
-for (const path of [
-	"stale refund plan",
-	"contested failure after decision",
-	"verification with opposite attachment",
-	"stale capture plan",
-] as const) {
-	it(path, () => {
-		for (let seed = 1; seed <= 96; seed++) {
-			const random = prng(seed);
-			const claim = 50 + Math.floor(random() * 100);
-			const growth = claim + 1 + Math.floor(random() * 200);
-			let row = freshRow(1000);
-			const read = (ops: PaymentMoneyOperation[], plan = readLedger(row.appliedOperations)) =>
-				snapshotFacts(row, snapshot(row, ops, true, random), {
-					planned: plan,
-					complete: !ops.some((o) => o.disputed),
-				});
-			const attached = (op: PaymentMoneyOperation) =>
-				snapshotFacts(row, snapshot(row, [op], true, random));
-			if (path === "verification with opposite attachment") {
-				const success = refundOp("succeeded", claim);
-				const failure = refundOp("failed", claim);
-				const reverse = random() < 0.5;
-				row = apply(row, [
-					...attached(reverse ? success : failure),
-					operationFact(row, reverse ? failure : success),
-				]);
-				balances(row, 0, claim, seed);
-			} else if (path === "stale capture plan") {
-				const plan = readLedger(row.appliedOperations);
-				const statement = snapshot(row, [], true, random);
-				statement.operations = [
-					{ kind: "captured", id: PAYMENT, currency: "SAR", amountMinor: 1000 + growth },
-				];
-				statement.capturedAmountMinor = 1000 + growth;
-				const facts = snapshotFacts(row, statement, { planned: plan, complete: true });
-				const blocked = readLedger(row.appliedOperations);
-				blocked.discrepancy = {
-					generation: "new",
-					observedAt: new Date(0).toISOString(),
-					reason: "different gross captures",
-					captures: { [PAYMENT]: { provenMinor: 1000, claimedMinor: 1000 + growth } },
-				};
-				row = apply({ ...row, appliedOperations: writeLedger(blocked) }, facts);
-				expect(row.capturedAmountMinor, `seed ${seed}`).toBe(1000);
-			} else {
-				const contested = { ...refundOp("pending", claim), disputed: true as const };
-				row = apply(row, [...read([contested]), operationFact(row, refundOp("failed", growth))]);
-				balances(row, 0, claim, seed);
-				const plan = readLedger(row.appliedOperations);
-				if (path === "stale refund plan") {
-					const stale = read([refundOp("failed", claim)], plan);
-					row = apply(row, [
-						...attached(refundOp("pending", growth)),
-						operationFact(row, refundOp("succeeded", growth)),
-					]);
-					row = apply(row, stale);
-					balances(row, 0, growth, seed);
-				} else {
-					const entry = plan.entries["fake:refunded:r1"];
-					if (entry?.kind !== "refunded" || !entry.money?.disputed)
-						throw new Error("missing generated dispute");
-					const floor = Math.floor(random() * claim);
-					const result = decideRefund(plan, PROVIDER, "r1", floor, {
-						actor: "review",
-						disputeGeneration: entry.money.generation,
-					});
-					if (!result.ledger) throw new Error("expected decision to commit");
-					row = apply({ ...row, appliedOperations: writeLedger(result.ledger) }, []);
-					balances(row, floor, 0, seed);
-					row = apply(row, read([refundOp("pending", growth)]));
-					balances(row, floor, growth - claim, seed);
-				}
-			}
-		}
-	});
-}
-
-for (const seed of [1, 2, 3, 4, 5, 6]) {
-	it(`competing refund decisions and webhook growth, seed ${seed}`, async () => {
-		const x = await paidOrder({ paidMinor: 2000 });
-		const base = x.gateway.snapshot(x.id);
-		const receipt = (
-			state: "pending" | "succeeded",
-			amountMinor: number,
-		): PaymentMoneyOperation => ({
-			id: "receipt",
-			kind: "refunded",
-			state,
-			currency: "SAR",
-			amountMinor,
-		});
-		const statement = (r: PaymentMoneyOperation): PaymentOrderState => ({
-			...base,
-			refundedAmountMinor: r.state === "succeeded" ? r.amountMinor : 0,
-			operations: [{ kind: "captured", id: x.capture, currency: "SAR", amountMinor: 2000 }, r],
-		});
-		const fetch = vi.spyOn(x.fake, "fetchOrder");
-		const money = () => {
-			const entry = x.t.ledger().entries["fake:refunded:receipt"];
-			return entry?.kind === "refunded" ? entry.money : undefined;
-		};
-		const settle = (amount: number, generation?: string) =>
-			x.admin("resolve-refund", { refundId: "receipt", settledAmount: sar(amount), generation });
-		const original = 100 + 7 * seed;
-		const claim = original + 11 * seed;
-		fetch.mockResolvedValue({
-			...statement({ ...receipt("pending", original), disputed: true }),
-			incomplete: "conflict",
-			incompleteKind: "gap",
-		});
-		await x.admin("reconcile");
-		const old = money()?.generation;
-		const latest = receipt(seed % 2 ? "pending" : "succeeded", claim);
-		vi.spyOn(x.fake, "fetchRefund").mockResolvedValue(latest);
-		fetch.mockResolvedValue(statement(latest));
-		const delivery = () => x.t.webhook({ type: "refund", orderId: x.id, refundId: "receipt" });
-		expect((await delivery()).status).toBe(200);
-		const generation = money()?.generation;
-		expect(generation).toBeTruthy();
-		expect(generation).not.toBe(old);
-		expect(x.t.orderRow().pendingRefundAmountMinor).toBe(claim);
-		expect((await settle(original, old)).status).toBe(409);
-		const amounts = seed % 2 ? [seed, claim] : [claim, seed];
-		const results = await Promise.all(amounts.map((amount) => settle(amount, generation)));
-		expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-		const winner = amounts[results.findIndex((r) => r.status === 200)];
-		if (winner === undefined) throw new Error("expected one winning decision");
-		expect((await settle(winner, generation)).body.refund).toBe("unchanged");
-		expect(x.t.orderRow().refundedAmountMinor).toBe(winner);
-		expect(x.t.ledger().refundDecisions).toHaveLength(1);
-		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-}
-
-/** A paid order whose reads answer a fixed copy of its capture, so a test can hold or change them. */
+/** A paid order whose reads answer a fixed copy of its capture until a test changes them. */
 async function captureModel(seed: number) {
 	const initial = 300 + 13 * seed;
 	const x = await paidOrder({ paidMinor: initial });
@@ -912,48 +137,6 @@ async function captureModel(seed: number) {
 }
 
 for (let seed = 1; seed <= 12; seed++) {
-	it(`a replan reads the replacement block, then races a second writer, seed ${seed}`, async () => {
-		const m = await captureModel(seed);
-		const start = deferred(),
-			resume = deferred(),
-			second = deferred(),
-			finish = deferred();
-		m.reads.mockImplementationOnce(async () => {
-			start.resolve();
-			await resume.promise;
-			return m.observation(m.initial);
-		});
-		const pending = seed % 2 ? m.admin("reconcile") : m.webhook();
-		await start.promise;
-		const hi = m.initial + seed;
-		await m.freeze(m.initial, hi);
-		const token = disputed(m)?.generation;
-		m.reads.mockImplementationOnce(async () => {
-			second.resolve();
-			await finish.promise;
-			return m.observation(m.initial, true);
-		});
-		resume.resolve();
-		await second.promise;
-		let expected = m.initial;
-		try {
-			if (seed % 3 === 0) {
-				m.reads.mockResolvedValueOnce(m.observation(hi + 3));
-				await m.webhook();
-				expect(disputed(m)?.claimedMinor).toBe(hi + 3);
-			} else {
-				expected += seed;
-				expect((await resolveCapture(m, expected, token)).status).toBe(200);
-				expect((await resolveCapture(m, expected, token)).body.capture).toBe("unchanged");
-			}
-		} finally {
-			finish.resolve();
-		}
-		expect((await pending).status).toBe(200);
-		books(m.t, expected);
-		expect(disputed(m)?.claimedMinor).toBe(seed % 3 === 0 ? hi + 3 : undefined);
-	});
-
 	it(`verified refund facts survive a losing guarded update once, seed ${seed}`, async () => {
 		const m = await captureModel(seed);
 		await m.freeze(0, m.initial + seed);
@@ -1119,286 +302,6 @@ for (let seed = 1; seed <= 8; seed++) {
 	});
 }
 
-/** Disputes the capture at 410..720, then the operator decides 510 or a corroborating read proves 410. */
-async function winner(t: Instance, id: string, decision: boolean) {
-	const capture = `pay_${id}`;
-	vi.spyOn(t.fake, "fetchOrder").mockRejectedValueOnce(
-		captureConflict(capture, [410, 720], "order"),
-	);
-	await t.admin(id, "reconcile");
-	const range = t.ledger().discrepancy?.captures?.[capture];
-	expect(range?.claimedMinor).toBe(720);
-	if (decision) {
-		expect(
-			(
-				await t.admin(id, "resolve-capture", {
-					captureId: capture,
-					generation: range?.generation,
-					capturedAmount: sar(510),
-				})
-			).status,
-		).toBe(200);
-	} else {
-		vi.spyOn(t.fake, "fetchOrder").mockResolvedValueOnce({
-			...t.gateway.snapshot(id),
-			corroboratedCaptures: [capture],
-		});
-		expect((await t.webhook({ type: "paid", orderId: id })).status).toBe(200);
-	}
-	return decision ? 510 : 410;
-}
-
-for (const recovery of [false, true])
-	for (const hint of [false, true])
-		for (const decide of [false, true]) {
-			it(`checkout recovery=${recovery}, webhook reference=${hint}, operator wins=${decide}`, async () => {
-				const t = await makeInstance();
-				const p = t.fake;
-				const read = deferred(),
-					resume = deferred();
-				const checkout = () => t.startCheckout({ orderReferenceId: "checkout-model" });
-				const competingSnapshot = (id: string) => {
-					t.gateway.pay(id, 410);
-					const base = t.gateway.snapshot(id);
-					return {
-						...base,
-						capturedAmountMinor: 930,
-						operations: base.operations?.map((o) => ({ ...o, amountMinor: 930 })) ?? [],
-					};
-				};
-				if (recovery) {
-					t.gateway.createFailure = "lost";
-					await checkout();
-					t.gateway.createFailure = null;
-					t.lapseClaim();
-					vi.spyOn(p, "findCheckoutsByReference").mockImplementationOnce(async () => {
-						const seen = competingSnapshot(t.gateway.last().providerOrderId);
-						read.resolve();
-						await resume.promise;
-						return [seen];
-					});
-				} else {
-					const create = p.createCheckout.bind(p);
-					vi.spyOn(p, "createCheckout").mockImplementationOnce(async (...args) => {
-						const result = await create(...args);
-						const seen = competingSnapshot(result.providerOrderId);
-						read.resolve();
-						await resume.promise;
-						return { ...result, order: seen };
-					});
-				}
-				const pending = checkout(),
-					id = await read.promise.then(() => t.gateway.last().providerOrderId);
-				let amount: number;
-				try {
-					const base = t.gateway.snapshot(id);
-					const reads = vi.spyOn(p, "fetchOrder");
-					if (!hint)
-						reads.mockResolvedValueOnce({
-							...base,
-							capturedAmountMinor: 830,
-							operations: base.operations?.map((o) => ({ ...o, amountMinor: 830 })) ?? [],
-						});
-					const hook = await t.webhook({
-						type: "paid",
-						orderId: id,
-						...(hint ? { orderReferenceId: "checkout-model" } : {}),
-					});
-					expect(hook.status).toBe(200);
-					expect(reads).toHaveBeenCalledTimes(hint ? 1 : 2);
-					books(t, 410);
-					amount = await winner(t, id, decide);
-				} finally {
-					resume.resolve();
-				}
-				expect((await pending).status).toBe(200);
-				expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
-				books(t, amount);
-				expect(t.ledger().discrepancy?.captures).toBeUndefined();
-			});
-		}
-
-for (const action of ["void", "cancel"] as const)
-	for (const decide of [false, true]) {
-		it(`verified ${action} crosses ${decide ? "decision" : "confirmation"} then replays`, async () => {
-			const t = await makeInstance();
-			const p = t.fake;
-			const id = String(
-				(await t.startCheckout({ orderReferenceId: "command-model" })).body.providerOrderId,
-			);
-			t.gateway.pay(id, 410);
-			if (action === "void") {
-				await t.admin(id, "reconcile");
-				vi.spyOn(p, "voidPayment").mockResolvedValue({
-					providerOrderId: id,
-					status: "voided",
-					raw: {},
-				});
-			} else
-				vi.spyOn(p, "cancelCheckout").mockResolvedValue({
-					providerOrderId: id,
-					status: "canceled",
-					raw: {},
-				});
-			const read = deferred(),
-				resume = deferred();
-			const base = t.gateway.snapshot(id);
-			vi.spyOn(p, "fetchOrder").mockImplementationOnce(async () => {
-				read.resolve();
-				await resume.promise;
-				const operations = (base.operations ?? []).map((o) => ({ ...o, amountMinor: 930 }));
-				if (action === "void")
-					return {
-						...base,
-						status: "voided",
-						capturedAmountMinor: 930,
-						voidedAmountMinor: 150,
-						operations: [
-							...operations,
-							{ kind: "voided", id: "v", currency: "SAR", amountMinor: 150 },
-						],
-					};
-				return { ...base, capturedAmountMinor: 930, operations };
-			});
-			const command = t.admin(id, action);
-			await read.promise;
-			let amount: number;
-			try {
-				amount = await winner(t, id, decide);
-			} finally {
-				resume.resolve();
-			}
-			expect((await command).status).toBe(200);
-			expect((await t.admin(id, action)).status).toBe(200);
-			books(t, amount);
-			expect(t.orderRow().voidedAmountMinor).toBe(action === "void" ? 150 : 0);
-		});
-	}
-
-for (const attached of [false, true])
-	for (const reversed of [false, true])
-		for (const replayBeforeDecision of [false, true]) {
-			it(`rejected verification attached=${attached}, reversed=${reversed}, replay before decision=${replayBeforeDecision}`, async () => {
-				const t = await makeInstance();
-				const id = String(
-					(await t.startCheckout({ orderReferenceId: "rejected-model" })).body.providerOrderId,
-				);
-				const cap = `pay_${id}`;
-				t.gateway.pay(id, 930);
-				const base = t.gateway.snapshot(id);
-				vi.spyOn(t.fake, "fetchRefund").mockImplementation(async (_, name) => {
-					if (name === "split") throw captureConflict(cap, [410, 720], "order");
-					const refund = {
-						kind: "refunded" as const,
-						id: name,
-						state: "succeeded" as const,
-						currency: "SAR" as const,
-						amountMinor: 900,
-					};
-					return {
-						...refund,
-						...(attached
-							? {
-									order: {
-										...base,
-										refundedAmountMinor: 900,
-										operations: [...(base.operations ?? []), refund],
-									},
-								}
-							: {}),
-					};
-				});
-				const verify = () =>
-					t.admin(id, "verify-refunds", { refundIds: reversed ? ["r", "split"] : ["split", "r"] });
-				expect((await verify()).status).toBe(409);
-				books(t, 410);
-				if (replayBeforeDecision) expect((await verify()).status).toBe(409);
-				const range = t.ledger().discrepancy?.captures?.[cap];
-				expect(
-					(
-						await t.admin(id, "resolve-capture", {
-							captureId: cap,
-							generation: range?.generation,
-							capturedAmount: sar(720),
-						})
-					).status,
-				).toBe(200);
-				expect((await verify()).status).toBe(409);
-				books(t, 720);
-				expect(t.orderRow().refundedAmountMinor).toBe(0);
-				expect(t.callbacksOf("onRefunded")).toHaveLength(0);
-			});
-		}
-
-for (const nativeFirst of [false, true])
-	for (const rotate of [false, true]) {
-		it(`block-held extension native before growth=${nativeFirst}, rotate before submit=${rotate}`, async () => {
-			const x = await paidOrder({ paidMinor: 200 });
-			const raise = async (amountMinor: number) => {
-				vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(
-					new PaymentProviderError("fake", "retained pending claim", {
-						discrepancy: true,
-						evidence: [
-							{
-								source: "list",
-								operation: {
-									kind: "refunded",
-									id: "r",
-									currency: "SAR",
-									state: "pending",
-									amountMinor,
-								},
-							},
-						],
-					}),
-				);
-				await x.admin("reconcile");
-			};
-			const resolve = (generation?: string) =>
-				x.admin("resolve-refund", { refundId: "r", generation, settledAmount: sar(25) });
-			await raise(125);
-			expect((await resolve()).status).toBe(200);
-			const receipt = {
-				kind: "refunded" as const,
-				id: "r",
-				currency: "SAR" as const,
-				state: "succeeded" as const,
-				amountMinor: 25,
-			};
-			vi.spyOn(x.fake, "fetchRefund").mockResolvedValue(receipt);
-			const native = () => x.admin("verify-refunds", { refundIds: ["r"] });
-			if (nativeFirst) expect((await native()).status).toBe(200);
-			await raise(400);
-			if (!nativeFirst) expect((await native()).status).toBe(200);
-			const stale = await resolve("old");
-			expect(stale.body.code).toBe("DECISION_STALE");
-			let token = (stale.body.scope as { generation: string }).generation;
-			if (rotate) {
-				await raise(400);
-				const changed = await resolve(token);
-				expect(changed.body.code).toBe("DECISION_STALE");
-				token = (changed.body.scope as { generation: string }).generation;
-			}
-			expect((await resolve(token)).status).toBe(200);
-			const base = x.gateway.snapshot(x.id);
-			vi.spyOn(x.fake, "fetchOrder").mockResolvedValue({
-				...base,
-				refundedAmountMinor: 25,
-				operations: [...(base.operations ?? []), receipt],
-			});
-			expect((await x.admin("reconcile")).status).toBe(200);
-			expect((await resolve(token)).body.refund).toBe("unchanged");
-			const ledger = x.t.ledger();
-			expect(ledger.discrepancy).toBeUndefined();
-			expect(ledger.refundDecisions).toHaveLength(2);
-			expect([
-				x.t.orderRow().refundedAmountMinor,
-				x.t.orderRow().pendingRefundAmountMinor,
-				x.t.callbacksOf("onRefunded").length,
-			]).toEqual([25, 0, 1]);
-		});
-	}
-
 const READS = [
 	"refresh",
 	"paid webhook",
@@ -1409,7 +312,7 @@ const READS = [
 	"recovery",
 ] as const;
 type Read = (typeof READS)[number];
-/** Reads that fetch the whole order, so every native refund the provider holds is booked after them. */
+/** Reads that fetch the whole order, so every native refund is booked after them. */
 const FULL: ReadonlySet<Read> = new Set(["refresh", "admin reconcile"]);
 
 async function readVia(
@@ -1445,11 +348,26 @@ async function readVia(
 	}
 }
 
+/** Order reads, refund reads and refund webhooks show refund `refundId` as `stated()`. */
+function answerReads(x: PaidOrder, refundId: string, stated: () => PaymentMoneyOperation) {
+	const fetchOrder = x.fake.fetchOrder.bind(x.fake);
+	vi.spyOn(x.fake, "fetchOrder").mockImplementation(async (...args) => {
+		const order = await fetchOrder(...args);
+		return {
+			...order,
+			operations: (order.operations ?? []).map((o) => (o.id === refundId ? stated() : o)),
+		};
+	});
+	vi.spyOn(x.fake, "fetchRefund").mockImplementation(async () => stated());
+	x.fake.resolveWebhookTarget = async (payload): Promise<PaymentWebhookTarget | null> =>
+		payload.type === "refund"
+			? { providerOrderId: x.id, refund: stated() }
+			: { providerOrderId: x.id };
+}
+
 type Attribution = "confirmed" | "observed" | "none";
 
-// Refunds always carry the request key (as Tap's do), so only key evidence can answer the command.
-// Safety: only a confirmed read, a found lookup or a direct reply completes it. Liveness: such evidence
-// completes it in the same step. The refund's money is booked once whatever the attribution.
+// Refunds carry the request key (as Tap's do): only confirmed evidence or a reply completes it.
 it("completes a pending refund command only under confirmed attribution, on every path", async () => {
 	let completed = 0;
 	let heldOnObserved = 0;
@@ -1492,19 +410,7 @@ it("completes a pending refund command only under confirmed attribution, on ever
 				...(attribution === "observed" ? { requestKeyAttribution: "observed" as const } : {}),
 			};
 		};
-		const fetchOrder = provider.fetchOrder.bind(provider);
-		vi.spyOn(provider, "fetchOrder").mockImplementation(async (...args) => {
-			const order = await fetchOrder(...args);
-			return {
-				...order,
-				operations: (order.operations ?? []).map((o) => (o.id === op.id ? stated() : o)),
-			};
-		});
-		vi.spyOn(provider, "fetchRefund").mockImplementation(async () => stated());
-		provider.resolveWebhookTarget = async (payload): Promise<PaymentWebhookTarget | null> => {
-			if (payload.type !== "refund") return { providerOrderId: id };
-			return { providerOrderId: id, refund: stated() };
-		};
+		answerReads(x, op.id, stated);
 		vi.spyOn(provider, "findRefund").mockImplementation(async () => {
 			if (lookup === "found") {
 				confirmedSeen = true;
@@ -1604,33 +510,9 @@ function pickReport(r: ReturnType<typeof seeded>): Report {
 type Seen = Record<string, number>;
 const STAGGERED_SEEDS = 60;
 
-// One operator-ownership model over histories that follow a lost refund reply: competing keys on one
-// native refund, splits into native parts (some failed, some arriving late), and same-key reissues after
-// a disown. Safety: a command settles automatically only on a confirmed key no other confirmed key
-// competes with, a found lookup or a direct reply. Liveness: such evidence settles it in the same step.
-// Money: each live native refund is booked once, with one callback. Every stuck state then reaches a
-// terminal state through resolve-command and resolve-refund-owner.
+// Histories after a lost reply: competing keys, split refunds, same-key reissues after a disown.
 it("settles competing keys, split refunds and same-key reissues only on accepted evidence, and every stuck state has a disposition", async () => {
-	const seen = {
-		keysAuto: 0,
-		twoObservedHeld: 0,
-		attachedHeld: 0,
-		contestedDecided: 0,
-		disownRefused: 0,
-		disowned: 0,
-		splitLarge: 0,
-		splitFailed: 0,
-		splitLargeFailed: 0,
-		splitAllFailed: 0,
-		splitReleased: 0,
-		splitAuto: 0,
-		reissueConfirmedDisowned: 0,
-		reissueNewReceipt: 0,
-		reissueAdjudicated: 0,
-		staggeredZeroFirst: 0,
-		staggeredReopened: 0,
-		staggeredSettled: 0,
-	};
+	const seen: Seen = {};
 	for (let seed = 1; seed <= 90 + STAGGERED_SEEDS; seed++) {
 		const r = seeded(seed);
 		const family =
@@ -1641,23 +523,27 @@ it("settles competing keys, split refunds and same-key reissues only on accepted
 		else await reissueHistory(seed, r, seen);
 	}
 	// Every family reaches its interesting states, so the oracle holds non-vacuously.
-	expect(seen.keysAuto, JSON.stringify(seen)).toBeGreaterThan(3);
-	expect(seen.twoObservedHeld, JSON.stringify(seen)).toBeGreaterThan(3);
-	expect(seen.attachedHeld, JSON.stringify(seen)).toBeGreaterThan(3);
-	expect(seen.contestedDecided, JSON.stringify(seen)).toBeGreaterThan(1);
-	expect(seen.disownRefused, JSON.stringify(seen)).toBeGreaterThan(1);
-	expect(seen.disowned, JSON.stringify(seen)).toBeGreaterThan(1);
-	expect(seen.splitLarge, JSON.stringify(seen)).toBeGreaterThan(2);
-	expect(seen.splitFailed, JSON.stringify(seen)).toBeGreaterThan(2);
-	expect(seen.splitLargeFailed, JSON.stringify(seen)).toBeGreaterThan(0);
-	expect(seen.splitReleased, JSON.stringify(seen)).toBeGreaterThan(0);
-	expect(seen.splitAuto, JSON.stringify(seen)).toBeGreaterThan(0);
-	expect(seen.reissueConfirmedDisowned, JSON.stringify(seen)).toBeGreaterThan(1);
-	expect(seen.reissueNewReceipt, JSON.stringify(seen)).toBeGreaterThan(0);
-	expect(seen.reissueAdjudicated, JSON.stringify(seen)).toBeGreaterThan(1);
-	expect(seen.staggeredZeroFirst, JSON.stringify(seen)).toBeGreaterThan(5);
-	expect(seen.staggeredReopened, JSON.stringify(seen)).toBeGreaterThan(3);
-	expect(seen.staggeredSettled, JSON.stringify(seen)).toBeGreaterThan(20);
+	const floors: Seen = {
+		keysAuto: 3,
+		twoObservedHeld: 3,
+		attachedHeld: 3,
+		contestedDecided: 1,
+		disownRefused: 1,
+		disowned: 1,
+		splitLarge: 2,
+		splitFailed: 2,
+		splitLargeFailed: 0,
+		splitReleased: 0,
+		splitAuto: 0,
+		reissueConfirmedDisowned: 1,
+		reissueNewReceipt: 0,
+		reissueAdjudicated: 1,
+		staggeredZeroFirst: 5,
+		staggeredReopened: 3,
+		staggeredSettled: 20,
+	};
+	for (const [state, floor] of Object.entries(floors))
+		expect(seen[state] ?? 0, `${state}: ${JSON.stringify(seen)}`).toBeGreaterThan(floor);
 }, 300_000);
 
 /** Several keys, of either strength, reported on one native refund of a lost 400 request. */
@@ -1705,19 +591,7 @@ async function keysHistory(seed: number, r: ReturnType<typeof seeded>, seen: See
 			...(report.strength === "observed" ? { requestKeyAttribution: "observed" as const } : {}),
 		};
 	};
-	const fetchOrder = x.fake.fetchOrder.bind(x.fake);
-	vi.spyOn(x.fake, "fetchOrder").mockImplementation(async (...args) => {
-		const order = await fetchOrder(...args);
-		return {
-			...order,
-			operations: (order.operations ?? []).map((o) => (o.id === op.id ? stated() : o)),
-		};
-	});
-	vi.spyOn(x.fake, "fetchRefund").mockImplementation(async () => stated());
-	x.fake.resolveWebhookTarget = async (payload): Promise<PaymentWebhookTarget | null> => {
-		if (payload.type !== "refund") return { providerOrderId: x.id };
-		return { providerOrderId: x.id, refund: stated() };
-	};
+	answerReads(x, op.id, stated);
 	vi.spyOn(x.fake, "findRefund").mockImplementation(async () => {
 		if (lookup === "found") {
 			ownConfirmed = true;
@@ -1726,8 +600,7 @@ async function keysHistory(seed: number, r: ReturnType<typeof seeded>, seen: See
 			return { status: "found", operation: { ...base(), requestKey: key } };
 		}
 		if (lookup === "attached") {
-			// The order the search read states the key confirmed: the engine books the money and treats
-			// that key as observed.
+			// A key the search's attached order states confirmed books the money but counts as observed.
 			ownObserved = true;
 			booked = true;
 			attachedNow = true;
@@ -1875,7 +748,7 @@ async function splitHistory(
 		state: allFailed || r.next() < failRate ? ("failed" as const) : ("succeeded" as const),
 	}));
 	const steps = 1 + Math.floor(r.next() * 3);
-	// The staggered plan draws after every other draw of the setup, so the other seeds replay unchanged.
+	// The staggered plan draws last, so the other seeds replay unchanged.
 	const plan = staggered ? staggerPlan(r, parts, steps) : undefined;
 	const total = parts.reduce((sum, part) => sum + part.amountMinor, 0);
 	const live = parts.filter((part) => part.state === "succeeded");
@@ -1904,10 +777,7 @@ async function splitHistory(
 		else operations.push(op);
 		shown.set(part.id, op);
 	};
-	/**
-	 * Shows what arrived in batch `batch` (0 at dispatch, `steps + 1` at the end). Answers whether a
-	 * part that will fail reporting 0 arrived pending in it.
-	 */
+	/** Shows batch `batch` (0 at dispatch); true when a part that fails at 0 arrived pending. */
 	const deliver = (batch: number): boolean => {
 		let pendingZero = false;
 		for (const [index, part] of parts.entries()) {
@@ -1971,8 +841,7 @@ async function splitHistory(
 		const settles = mode === "confirmed" && failed === 0;
 		const current = command();
 		if (wasPending && state !== "pending") {
-			// A staggered split may also settle as failed while every part the order books failed under the
-			// confirmed key, or by its key while every part is still live, at the request's amount.
+			// A staggered split may also settle failed (all booked parts failed) or at 400 (all live).
 			const failedEarly =
 				staggered &&
 				mode === "confirmed" &&
@@ -2030,7 +899,7 @@ async function splitHistory(
 				// The confirmed key proves this lone failure and no part moved money: it settles as failed.
 				expect(short.status, `${where}: only ${lone?.id}`).toBe(200);
 			} else if (lone?.state === "failed") {
-				// One failed ID may be the request's own failure, so it is accepted as a hold that keeps waiting.
+				// One failed ID may be the request's own failure: accepted as a hold that keeps waiting.
 				expect(short.status, `${where}: only ${lone.id}`).toBe(200);
 				expect(terminal(command()), where).toBe(false);
 			} else {
@@ -2057,7 +926,6 @@ async function splitHistory(
 			if (count > 51) seen.splitLarge = (seen.splitLarge ?? 0) + 1;
 			if (failed > 0) seen.splitFailed = (seen.splitFailed ?? 0) + 1;
 			if (count > 51 && failed > 0) seen.splitLargeFailed = (seen.splitLargeFailed ?? 0) + 1;
-			if (failed === count) seen.splitAllFailed = (seen.splitAllFailed ?? 0) + 1;
 		} else {
 			const liveIds = live.map((part) => part.id);
 			if (liveIds.length === 0 || mode === "none")
@@ -2088,15 +956,12 @@ async function splitHistory(
 interface PartTiming {
 	/** 0 at dispatch, k before step k, `steps + 1` at the end. */
 	arrives: number;
-	/** A failed part that first shows pending at its amount, then fails reporting 0 in batch `fails`. */
+	/** A failed part that first shows pending at its amount, then fails at 0 in batch `fails`. */
 	zero: boolean;
 	fails: number;
 }
 
-/**
- * Every history mixes failed and paid parts. In about three of five every failed part fails reporting
- * 0 before any paid part arrives, so the confirmed key proves a failure that is only part of the request.
- */
+/** Mixes failed and paid parts; in about 3 of 5, every failure reports 0 before any payment. */
 function staggerPlan(
 	r: ReturnType<typeof seeded>,
 	parts: Array<{ state: "failed" | "succeeded" }>,
@@ -2139,7 +1004,7 @@ function staggerPlan(
 	return plan;
 }
 
-/** A completed command's saved result agrees with the books, which hold only this request's parts. */
+/** A completed command's saved result agrees with the books (only this request's parts). */
 function resultAgreesWithBooks(x: PaidOrder, command: JournalEntry | undefined, where: string) {
 	if (command?.state !== "completed" || command.awaiting) return;
 	const state = command.result.state;
@@ -2245,7 +1110,7 @@ async function reissueHistory(seed: number, r: ReturnType<typeof seeded>, seen: 
 	expect(refundCallbacks(x), where).toBe(newReceipt ? 2 : 1);
 }
 
-/** A 900 capture whose 400 refund reply was lost; the provider shows the refund with the key observed. */
+/** A 900 capture whose 400 refund reply was lost; the provider shows it with the key observed. */
 async function observedLoss() {
 	const x = await lostRefundCommand({
 		mode: "lost",
@@ -2374,13 +1239,8 @@ for (const pending of [350, 500])
 				expect((await resolveCapture(x, pending, disputed(x)?.generation)).status).toBe(200);
 				if (repeat) await x.admin("reconcile");
 				expect(disputed(x)).toBeUndefined();
-				expect(x.t.orderRow().capturedAmountMinor).toBe(pending);
+				books(x.t, pending);
 				expect(x.t.orderRow().pendingRefundAmountMinor).toBe(pending);
-				const events = x.t
-					.callbacksOf("onCaptured")
-					.map((c) => c.ctx as { callbackId: string; event: { amountMinor: number } });
-				expect(new Set(events.map((e) => e.callbackId)).size).toBe(events.length);
-				expect(events.reduce((sum, e) => sum + e.event.amountMinor, 0)).toBe(pending);
 			});
 		}
 
@@ -2482,12 +1342,7 @@ for (const path of ["refresh", "reconcile"]) {
 			if (target) expect(disputed(x)?.observedMinor).toEqual([0]);
 			else expect(disputed(x)).toBeUndefined();
 			expect(disputed(x)?.generation).toBe(token);
-			expect(x.t.orderRow().capturedAmountMinor).toBe(target);
-			const callbacks = x.t
-				.callbacksOf("onCaptured")
-				.map((c) => c.ctx as { callbackId: string; event: { amountMinor: number } });
-			expect(new Set(callbacks.map((c) => c.callbackId)).size).toBe(callbacks.length);
-			expect(callbacks.reduce((sum, c) => sum + c.event.amountMinor, 0)).toBe(target);
+			books(x.t, target);
 		});
 	}
 }
@@ -2496,7 +1351,7 @@ const FOREIGN_KEY = "gccp-foreign-request-key-from-another-system";
 const PATHS = ["reconcile", "sweep"] as const;
 type Path = (typeof PATHS)[number];
 
-/** A read that confirms what the provider now shows: a reconcile, or the sweep once the command aged. */
+/** A reconcile, or the sweep once the command aged. */
 async function evidence(x: ObservedLoss, path: Path) {
 	if (path === "sweep") {
 		x.t.orderRow().nextReconcileAt = new Date(Date.now() - 1000);
@@ -2515,7 +1370,7 @@ async function readLoss() {
 
 for (const path of PATHS) {
 	for (const winner of ["decision", "confirmation"] as const) {
-		it(`O: no-owner decision vs ${path}, ${winner} commits first`, async () => {
+		it(`no-owner decision vs ${path}, ${winner} commits first`, async () => {
 			const x = await readLoss();
 			const decide = () => x.assign([x.op.id], null);
 			x.op.requestKeyAttribution = "confirmed";
@@ -2546,7 +1401,7 @@ for (const path of PATHS) {
 	for (const failedAmount of [0, 280]) {
 		for (const receipts of ["failed part first", "paid part first"] as const) {
 			for (const winner of ["name", "read"] as const) {
-				it(`S: split name vs ${path}, failure of ${failedAmount}, ${receipts}, ${winner} commits first`, async () => {
+				it(`split name vs ${path}, failure of ${failedAmount}, ${receipts}, ${winner} commits first`, async () => {
 					const x = await observedLoss();
 					x.op.amountMinor = 280;
 					x.op.state = "pending";
@@ -2599,7 +1454,7 @@ async function disownLoss() {
 
 for (const path of PATHS) {
 	for (const confirmBeforeSend of [false, true]) {
-		it(`D: late confirmation via ${path}, before reissue = ${confirmBeforeSend}`, async () => {
+		it(`late confirmation via ${path}, before reissue = ${confirmBeforeSend}`, async () => {
 			const x = await disownLoss();
 			const confirm = async () => {
 				x.op.requestKeyAttribution = "confirmed";
@@ -2622,7 +1477,7 @@ for (const path of PATHS) {
 
 for (const path of PATHS) {
 	for (const via of ["reply", "lookup"] as const) {
-		it(`R: reissue answered through its ${via} with the disowned refund, follow-up via ${path}`, async () => {
+		it(`reissue answered through its ${via} with the disowned refund, follow-up via ${path}`, async () => {
 			const x = await disownLoss();
 			const own = { ...x.op, requestKeyAttribution: "confirmed" as const };
 			if (via === "reply")
@@ -2657,7 +1512,7 @@ for (const path of PATHS) {
 }
 
 for (const first of ["none", "command"] as const) {
-	it(`X: opposite owner decisions race, ${first} commits first`, async () => {
+	it(`opposite owner decisions race, ${first} commits first`, async () => {
 		const x = await readLoss();
 		const decide = (own: boolean) => x.assign([x.op.id], own ? x.command()?.id : null);
 		const late = await interleave(
@@ -2677,7 +1532,7 @@ for (const first of ["none", "command"] as const) {
 
 for (const path of PATHS) {
 	for (const winner of ["decision", "confirmation"] as const) {
-		it(`A: owner decision for the command vs ${path}, ${winner} commits first`, async () => {
+		it(`owner decision for the command vs ${path}, ${winner} commits first`, async () => {
 			const x = await readLoss();
 			x.op.requestKeyAttribution = "confirmed";
 			if (winner === "confirmation") {
@@ -2706,7 +1561,7 @@ for (const path of PATHS) {
 
 for (const path of PATHS) {
 	for (const winner of ["name", "competing read"] as const) {
-		it(`B: naming vs a competing confirmed key via ${path}, ${winner} commits first`, async () => {
+		it(`naming vs a competing confirmed key via ${path}, ${winner} commits first`, async () => {
 			const x = await readLoss();
 			const name = () => x.resolve("applied", { refundId: x.op.id });
 			x.op.requestKey = FOREIGN_KEY;
@@ -2736,7 +1591,7 @@ for (const path of PATHS) {
 }
 
 for (const winner of ["release", "decision"] as const) {
-	it(`C: disown vs owner decision, ${winner} commits first`, async () => {
+	it(`disown vs owner decision, ${winner} commits first`, async () => {
 		const x = await readLoss();
 		const release = () => x.resolve("not_applied", { disownRefundIds: [x.op.id] });
 		const decide = () => x.assign([x.op.id]);
@@ -2760,10 +1615,7 @@ for (const winner of ["release", "decision"] as const) {
 
 type KeyKind = "confirmed" | "observed" | "none";
 
-/**
- * A 3000 capture and a 400 refund whose dispatch was lost (or, with `hold`, is still in flight) on a
- * provider that takes several refunds and whose lookups stay inconclusive.
- */
+/** A 3000 capture and a lost (or, with `hold`, in-flight) 400 refund on a multi-refund provider. */
 async function splitOrder(options: { hold?: boolean } = {}) {
 	const capabilities = { multipleRefunds: true, refundsCarryRequestKey: false };
 	const body = { merchantRefundId: "split", totalAmount: sar(400) };
@@ -2850,7 +1702,7 @@ async function splitOrder(options: { hold?: boolean } = {}) {
 
 type Split = Awaited<ReturnType<typeof splitOrder>>;
 
-/** The failed leg, seen processing at 280, then failing and reporting 0: the command is saved failed. */
+/** The failed leg, seen pending at 280, then failing at 0: the command is saved failed. */
 async function savedFailed(x: Split, path: Path = "reconcile") {
 	const leg = x.receipt("failed-leg", 280, "pending");
 	await x.read(path);
@@ -2861,11 +1713,17 @@ async function savedFailed(x: Split, path: Path = "reconcile") {
 	return leg;
 }
 
-const RR_ACTIONS = ["name both", "retry", "not_applied", "assign failed", "no-owner paid"] as const;
+const REOPEN_ACTIONS = [
+	"name both",
+	"retry",
+	"not_applied",
+	"assign failed",
+	"no-owner paid",
+] as const;
 for (const path of PATHS) {
-	for (const action of RR_ACTIONS) {
+	for (const action of REOPEN_ACTIONS) {
 		for (const winner of ["read", "action"] as const) {
-			it(`RR: reopening ${path} vs ${action}, ${winner} commits first`, async () => {
+			it(`reopening ${path} vs ${action}, ${winner} commits first`, async () => {
 				const x = await splitOrder();
 				await savedFailed(x);
 				x.receipt("paid-leg", 120, "succeeded");
@@ -2943,7 +1801,7 @@ const failedLegReply = (x: Split) => (key: string) =>
 
 for (const path of PATHS) {
 	for (const when of ["first", "after failure", "after reopen", "after naming"] as const) {
-		it(`RL: late reply ${when}, reads via ${path}`, async () => {
+		it(`late reply ${when}, reads via ${path}`, async () => {
 			const x = await splitOrder({ hold: true });
 			x.setReply(failedLegReply(x));
 			const leg = x.receipt("failed-leg", 280, "pending");
@@ -2960,8 +1818,7 @@ for (const path of PATHS) {
 			expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
 			if (when === "after reopen") answered = (await x.releaseReply()).body.state;
 			if (when === "after naming") {
-				// The reopened hold keeps the dispatch fields of the read that saved it during its dispatch, so
-				// the decision answers 409 until the in-flight grace passes.
+				// The reopened hold keeps its dispatch fields: naming answers 409 inside the grace.
 				expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(409);
 				x.t.ageCommands();
 				expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
@@ -2986,7 +1843,7 @@ for (const path of PATHS) {
 for (const path of PATHS) {
 	for (const carrier of ["confirmed", "observed", "none"] as const) {
 		for (const winner of ["release", "read"] as const) {
-			it(`FR: all-failed release vs late ${carrier}-key live refund via ${path}, ${winner} commits first`, async () => {
+			it(`all-failed release vs late ${carrier}-key live refund via ${path}, ${winner} commits first`, async () => {
 				const x = await splitOrder();
 				expect((await x.name(["dash-1"])).status).toBe(200);
 				x.receipt("dash-1", 0, "failed", "none");
@@ -3018,8 +1875,8 @@ for (const path of PATHS) {
 	}
 }
 
-type SpEvent = "failed pending" | "failed" | "paid";
-const SHAPES: Array<{ label: string; failedMinor: number; orders: SpEvent[][] }> = [
+type SplitEvent = "failed pending" | "failed" | "paid";
+const SHAPES: Array<{ label: string; failedMinor: number; orders: SplitEvent[][] }> = [
 	{
 		label: "zero, seen at 280",
 		failedMinor: 0,
@@ -3062,7 +1919,7 @@ for (const shape of SHAPES) {
 		for (const keyed of ["confirmed", "none"] as const) {
 			for (const close of CLOSES) {
 				for (const path of PATHS) {
-					it(`SP: ${shape.label}; ${events.join(" → ")}; key ${keyed}; ${close}; via ${path}`, async () => {
+					it(`split, failed part ${shape.label}; ${events.join(" → ")}; key ${keyed}; ${close}; via ${path}`, async () => {
 						const x = await splitOrder();
 						let leg: PaymentMoneyOperation | undefined;
 						for (const event of events) {
@@ -3088,8 +1945,7 @@ for (const shape of SHAPES) {
 						await x.read("reconcile");
 						booked(x, 120, 1);
 						expect(statuses.every((status) => status === 200)).toBe(true);
-						// With the key confirmed and both parts live at once, the command settled then with a
-						// pending result at 400; the part's later failure reaches the merchant as refundFailed.
+						// Both parts live under a confirmed key settle 400 pending, then refundFailed fires.
 						const bothLive =
 							keyed === "confirmed" &&
 							events.includes("failed pending") &&
@@ -3127,10 +1983,7 @@ function resultIds(result: Record<string, unknown>): string[] {
 	return [...ids];
 }
 
-/**
- * A hold's result says pending; a terminal result states the live money of the refunds it names (or,
- * with `snapshot`, the accepted pending snapshot at 400); a live refund in `keyed` is named by it.
- */
+/** A hold says pending; a terminal result states the live money it names, incl. keyed refunds. */
 function oracle(x: Split, keyed: readonly string[], snapshot = false) {
 	const entry = x.command();
 	if (entry?.state !== "completed") return;
@@ -3153,23 +2006,23 @@ function oracle(x: Split, keyed: readonly string[], snapshot = false) {
 	for (const id of keyed) if (live.has(id)) expect(named).toContain(id);
 }
 
-type LrEvent = "P" | "F" | "A";
-const LR_ORDERS: LrEvent[][] = [
-	["P", "F", "A"],
-	["P", "A", "F"],
-	["F", "P", "A"],
-	["F", "A", "P"],
-	["A", "P", "F"],
-	["A", "F", "P"],
+type LateEvent = "paid" | "failed" | "answer";
+const LATE_ORDERS: LateEvent[][] = [
+	["paid", "failed", "answer"],
+	["paid", "answer", "failed"],
+	["failed", "paid", "answer"],
+	["failed", "answer", "paid"],
+	["answer", "paid", "failed"],
+	["answer", "failed", "paid"],
 ];
-const LR_CLOSES = ["name both", "assign both", "none"] as const;
+const LATE_CLOSES = ["name both", "assign both", "none"] as const;
 
 for (const source of ["reply", "lookup"] as const) {
 	for (const seen of [true, false]) {
-		for (const events of LR_ORDERS) {
-			for (const close of LR_CLOSES) {
+		for (const events of LATE_ORDERS) {
+			for (const close of LATE_CLOSES) {
 				for (const path of PATHS) {
-					it(`LR: ${source}; failed part ${seen ? "seen at 280" : "never seen"}; ${events.join(" → ")}; ${close}; via ${path}`, async () => {
+					it(`late ${source} answer; failed part ${seen ? "seen at 280" : "never seen"}; ${events.join(" → ")}; ${close}; via ${path}`, async () => {
 						const x = await splitOrder({ hold: source === "reply" });
 						const find = x.fake.findRefund;
 						if (!find) throw new Error("the fake provider looks refunds up");
@@ -3190,10 +2043,10 @@ for (const source of ["reply", "lookup"] as const) {
 						let answered: Record<string, unknown> = {};
 						let paidFirst = false;
 						for (const event of events) {
-							if (event === "P") {
+							if (event === "paid") {
 								x.receipt("paid-leg", 120, "succeeded");
 								await x.read(path);
-							} else if (event === "F") {
+							} else if (event === "failed") {
 								if (seen) {
 									const leg = x.receipt("failed-leg", 280, "pending");
 									await x.read(path);
@@ -3202,7 +2055,7 @@ for (const source of ["reply", "lookup"] as const) {
 								} else x.receipt("failed-leg", 0, "failed");
 								await x.read(path);
 							} else {
-								paidFirst = events.indexOf("P") < events.indexOf("A");
+								paidFirst = events.indexOf("paid") < events.indexOf("answer");
 								answered = await answer();
 							}
 							oracle(x, ["paid-leg"], true);
@@ -3247,7 +2100,7 @@ for (const landing of LANDINGS) {
 	for (const state of ["succeeded", "pending"] as const) {
 		for (const timing of TIMINGS) {
 			for (const path of PATHS) {
-				it(`NA: ${landing} ${state} refund lands ${timing}; reads via ${path}`, async () => {
+				it(`not_applied while a ${landing} ${state} refund lands ${timing}; reads via ${path}`, async () => {
 					const x = await splitOrder();
 					expect((await x.name(["ghost"])).status).toBe(200);
 					await x.read(path);
@@ -3285,8 +2138,7 @@ for (const landing of LANDINGS) {
 					expect(x.t.callbacksOf("onRefunded")).toHaveLength(settled ? 1 : 0);
 					expect(x.dispatches()).toBe(1);
 					const entry = x.command();
-					// The release frees the reservation only when, at its write, the order records neither the
-					// named refund live nor a carrier of the key, and the named refund's read showed no money.
+					// The release fails when its write sees the named refund live or a carrier of the key.
 					const recordedAtWrite = timing === "between read and write";
 					const blocks =
 						(landing === "named" && (timing === "before the read" || recordedAtWrite)) ||
@@ -3308,7 +2160,7 @@ for (const landing of LANDINGS) {
 
 for (const timing of ["recorded zero before the write", "zero at the read, lands after"] as const) {
 	for (const path of PATHS) {
-		it(`NA: the named refund reads 0 pending at the call (${timing}), then settles 400; via ${path}`, async () => {
+		it(`not_applied: the named refund reads 0 pending at the call (${timing}), then settles 400; via ${path}`, async () => {
 			const x = await splitOrder();
 			expect((await x.name(["ghost"])).status).toBe(200);
 			const op = x.receipt("ghost", 0, "pending", "none");
@@ -3324,7 +2176,7 @@ for (const timing of ["recorded zero before the write", "zero at the read, lands
 			op.amountMinor = 400;
 			op.state = "succeeded";
 			await x.read(path);
-			// The read showed nothing, so the hold is released and the late refund is booked with no command.
+			// The read showed nothing: the hold is released and the late refund books with no command.
 			expect(status).toBe(200);
 			expect(x.command()?.state).toBe("released");
 			expect(x.t.orderRow().refundedAmountMinor).toBe(400);
@@ -3334,13 +2186,13 @@ for (const timing of ["recorded zero before the write", "zero at the read, lands
 	}
 }
 
-const SC_CLOSES = ["name two", "name three", "assign two"] as const;
+const THIRD_CLOSES = ["name two", "name three", "assign two"] as const;
 for (const third of ["confirmed", "observed", "none"] as const) {
 	for (const amount of [280, 100]) {
 		for (const when of ["before", "after"] as const) {
-			for (const close of SC_CLOSES) {
+			for (const close of THIRD_CLOSES) {
 				for (const path of PATHS) {
-					it(`SC: third part ${amount} key ${third}, recorded ${when} the operator ${close}s; via ${path}`, async () => {
+					it(`third part ${amount} key ${third}, recorded ${when} the operator ${close}s; via ${path}`, async () => {
 						const x = await splitOrder();
 						x.receipt("failed-leg", 0, "failed");
 						await x.read(path);

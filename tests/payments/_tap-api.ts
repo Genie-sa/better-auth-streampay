@@ -1,7 +1,5 @@
-/**
- * A stateful Tap API built from the recorded fixtures, so the real adapter runs through the engine.
- * Charges keep the fixture's ID because the recorded webhooks are signed over it.
- */
+// A stateful Tap API over the recorded fixtures. Charges keep the fixture's ID: the recorded
+// webhooks are signed over it.
 import { createTapProvider } from "../../src/payments/providers/tap/provider";
 import {
 	type AdapterInstanceOptions,
@@ -220,13 +218,10 @@ export function tapApi(options: TapApiOptions = {}) {
 export type TapApi = ReturnType<typeof tapApi>;
 
 export interface TapOrderOptions extends TapApiOptions {
-	/** Default 1050. */
 	amountMinor?: number;
-	/** Default "review". */
 	ref?: string;
-	/** The charge fixture shown after checkout; default "charge-captured-sar". `null` shows none. */
+	/** The charge fixture shown after checkout; `null` shows none. */
 	show?: string | null;
-	/** Reconciles once the fixture is shown; default true. */
 	reconcile?: boolean;
 	customer?: AdapterInstanceOptions["customer"];
 	instance?: Omit<InstanceOptions, "gateway" | "providers" | "fake">;

@@ -13,7 +13,6 @@ import {
 	tapRefundRequestDecimals,
 	toTapChargeRequest,
 } from "../../../../src/payments/providers/tap";
-import { TAP_UNCERTAIN_ERROR_CODES } from "../../../../src/payments/providers/tap/client";
 import { createTapProvider } from "../../../../src/payments/providers/tap/provider";
 import {
 	tapCaptureChargeRequestSchema,
@@ -21,7 +20,6 @@ import {
 	tapCreateChargeRequestSchema,
 	tapCreateRefundRequestSchema,
 } from "../../../../src/payments/providers/tap/schemas";
-import type { TapEmbeddedRefund, TapRefund } from "../../../../src/payments/providers/tap/types";
 import { silentContext } from "../moyasar/helpers";
 import {
 	BASE_URL,
@@ -33,19 +31,11 @@ import {
 	logs,
 	noSleep,
 	refundFixture,
+	rejection,
 	TAP_FIXTURE_SECRET_KEY,
 	tapAdapter,
 	tapError,
 } from "./helpers";
-
-async function rejection(promise: Promise<unknown>): Promise<unknown> {
-	try {
-		await promise;
-	} catch (error) {
-		return error;
-	}
-	throw new Error("expected a rejection");
-}
 
 const ctx = silentContext();
 
@@ -71,22 +61,7 @@ const refundBody = { charge_id: "chg_fixture", amount: 2, currency: "SAR", reaso
 const tapClient = (fetch: typeof globalThis.fetch) =>
 	new TapClient({ secretKey: TAP_FIXTURE_SECRET_KEY, fetch });
 
-const provider = (routes: ReturnType<typeof fakeFetch>, now?: number) =>
-	tapAdapter([], { fetch: routes.fetch }, now === undefined ? {} : { now: () => new Date(now) })
-		.provider;
-
-function tap(routes: ReturnType<typeof fakeFetch>) {
-	return tapAdapter([], { fetch: routes.fetch }, { now: fixtureClock }).provider;
-}
-
 describe("TapClient configuration", () => {
-	it("requires a secret key and refuses publishable keys", () => {
-		expect(() => new TapClient({ secretKey: "" })).toThrow(PaymentPluginError);
-		expect(() => new TapClient({ secretKey: "pk_test_fixture-only-not-a-real-key" })).toThrow(
-			/publishable/,
-		);
-	});
-
 	it("defaults to Tap's single host and trims trailing slashes", () => {
 		expect(new TapClient({ secretKey: SECRET }).baseUrl).toBe(TAP_DEFAULT_BASE_URL);
 		expect(new TapClient({ secretKey: SECRET, baseUrl: "https://x.test//" }).baseUrl).toBe(
@@ -107,7 +82,8 @@ describe("TapClient configuration", () => {
 		}
 	});
 
-	it("trims the key before checking it", async () => {
+	it("requires a secret key, refuses publishable keys, and trims the key before checking it", async () => {
+		expect(() => new TapClient({ secretKey: "" })).toThrow(PaymentPluginError);
 		expect(() => new TapClient({ secretKey: "  pk_test_x  " })).toThrow(/publishable/);
 		expect(() => new TapClient({ secretKey: "   " })).toThrow(/required/);
 		const fake = fakeFetch([
@@ -181,12 +157,7 @@ describe("TapClient requests", () => {
 		]);
 		await tap.retrieveCharge("chg_1");
 		expect((await tap.listCharges({ limit: 50 })).charges).toHaveLength(1);
-		await tap.createRefund({
-			charge_id: "chg_1",
-			amount: 1,
-			currency: "SAR",
-			reason: "requested_by_customer",
-		});
+		await tap.createRefund(refundBody);
 		await tap.retrieveRefund("re_1");
 		expect((await tap.listRefunds({ charges: ["chg_1"] })).refunds).toHaveLength(1);
 		const authorizeBody = {
@@ -330,6 +301,7 @@ describe("TapClient requests", () => {
 		]);
 		const error = (await rejection(tap.retrieveCharge(charge.id))) as PaymentProviderError;
 		expect(error.message).toContain("unexpected shape");
+		expect(error.rejected).toBe(false);
 		expect(JSON.stringify(error)).not.toContain(hostedUrl);
 		expect(JSON.stringify(error.cause)).not.toContain(hostedUrl);
 		expect(JSON.stringify(error)).not.toContain("authentication_token");
@@ -349,9 +321,7 @@ describe("TapClient requests", () => {
 			live.retrieveCharge("chg_TS03A4120261937Bm420212603"),
 		)) as PaymentProviderError;
 		expect(read.message).toContain("live_mode");
-		const write = (await rejection(
-			live.createRefund({ charge_id: "chg_1", amount: 1, currency: "SAR", reason: "x" }),
-		)) as PaymentProviderError;
+		const write = (await rejection(live.createRefund(refundBody))) as PaymentProviderError;
 		expect(write.message).toContain("live_mode");
 		expect(isDefinitiveRejection(write)).toBe(false);
 	});
@@ -367,14 +337,7 @@ describe("TapClient errors", () => {
 				body: fixture("error-1161-refund-exceeds"),
 			},
 		]);
-		const error = (await rejection(
-			tap.createRefund({
-				charge_id: "chg_1",
-				amount: 5,
-				currency: "SAR",
-				reason: "requested_by_customer",
-			}),
-		)) as PaymentProviderError;
+		const error = (await rejection(tap.createRefund(refundBody))) as PaymentProviderError;
 		expect(error).toBeInstanceOf(PaymentProviderError);
 		expect(error.providerCode).toBe("1161");
 		expect(error.status).toBe(400);
@@ -399,14 +362,7 @@ describe("TapClient errors", () => {
 		const { client: tap } = client([
 			{ method: "POST", path: "/v2/refunds", error: new TypeError("socket hang up") },
 		]);
-		const error = (await rejection(
-			tap.createRefund({
-				charge_id: "chg_1",
-				amount: 1,
-				currency: "SAR",
-				reason: "requested_by_customer",
-			}),
-		)) as PaymentProviderError;
+		const error = (await rejection(tap.createRefund(refundBody))) as PaymentProviderError;
 		expect(error.rejected).toBe(false);
 		// A fixed message: the fetch error's own text never reaches the provider error.
 		expect(error.message).toBe("Tap createRefund request failed: network error");
@@ -450,14 +406,8 @@ describe("TapClient errors", () => {
 
 		const write = client([{ method: "POST", path: "/v2/refunds", status: 400, body: limited }]);
 		const throttled = (await rejection(
-			write.client.createRefund({
-				charge_id: "chg_1",
-				amount: 1,
-				currency: "SAR",
-				reason: "requested_by_customer",
-			}),
+			write.client.createRefund(refundBody),
 		)) as PaymentProviderError;
-		// Throttled, never retried, and not a definitive refusal.
 		expect(throttled.rateLimited).toBe(true);
 		expect(throttled.rejected).toBe(false);
 		expect(throttled.message).toBe("API Request limit exceeded. Please try again later.");
@@ -538,23 +488,6 @@ describe("TapClient errors", () => {
 		}
 	});
 
-	it("treats Tap's 9999 internal error as transient, never as a refusal", async () => {
-		const { client: tap } = client([
-			{
-				method: "POST",
-				path: "/v2/refunds",
-				status: 400,
-				body: tapError("9999", "Internal server error"),
-			},
-		]);
-		const error = (await rejection(
-			tap.createRefund({ charge_id: "chg_1", amount: 1, currency: "SAR", reason: "x" }),
-		)) as PaymentProviderError;
-		expect(error.providerCode).toBe("9999");
-		expect(error.rejected).toBe(false);
-		expect(isDefinitiveRejection(error)).toBe(false);
-	});
-
 	it.each([
 		["listRefunds", "/v2/refunds/list", "error-1251-refunds-not-found", "refunds"],
 		["listCharges", "/v2/charges/list", "error-1249-charges-not-found", "charges"],
@@ -581,23 +514,6 @@ describe("TapClient errors", () => {
 		expect(error.providerCode).toBe("1251");
 	});
 
-	it("does not treat Tap's 1202 duplicate-request answer as a refusal", async () => {
-		const { client: tap } = client([
-			{
-				method: "POST",
-				path: "/v2/refunds",
-				status: 400,
-				body: tapError("1202", "Duplicate Request. Please try again later."),
-			},
-		]);
-		const error = (await rejection(
-			tap.createRefund({ charge_id: "chg_1", amount: 1, currency: "SAR", reason: "x" }),
-		)) as PaymentProviderError;
-		expect(error.providerCode).toBe("1202");
-		expect(error.rejected).toBe(false);
-		expect(error.rateLimited).toBe(false);
-	});
-
 	it("reports a not-found read with Tap's 9997 code and no retry", async () => {
 		const { client: tap, calls } = client([
 			{
@@ -613,45 +529,9 @@ describe("TapClient errors", () => {
 		expect(error.providerCode).toBe("9997");
 		expect(calls).toHaveLength(1);
 	});
-
-	it("refuses a response of the wrong shape", async () => {
-		const { client: tap } = client([
-			{ method: "GET", path: /\/v2\/refunds\//, body: { id: "re_1" } },
-		]);
-		const error = (await rejection(tap.retrieveRefund("re_1"))) as PaymentProviderError;
-		expect(error.message).toContain("unexpected shape");
-		expect(error.rejected).toBe(false);
-	});
 });
 
 describe("Tap infrastructure error codes", () => {
-	it.each([
-		"1151",
-		"2101",
-	])("treats Tap infrastructure error %s as an uncertain response", async (code) => {
-		const stub = fakeFetch([
-			{
-				method: "POST",
-				path: "/v2/refunds",
-				status: 400,
-				body: {
-					errors: [
-						{ code, description: code === "1151" ? "Gateway timed out" : "Server unavailable" },
-					],
-				},
-			},
-		]);
-		const client = new TapClient({ secretKey: TAP_FIXTURE_SECRET_KEY, fetch: stub.fetch });
-		await expect(
-			client.createRefund({
-				charge_id: "chg_fixture",
-				amount: 1,
-				currency: "SAR",
-				reason: "requested_by_customer",
-			}),
-		).rejects.toMatchObject({ providerCode: code, rejected: false });
-	});
-
 	it.each([
 		["1151", "Gateway timed out"],
 		["2101", "The server is currently unavailable (overloaded or down)"],
@@ -667,31 +547,6 @@ describe("Tap infrastructure error codes", () => {
 		const error = await rejection(provider.createCheckout(checkoutInput(), log.ctx));
 		expect(error).toMatchObject({ providerCode: code, rejected: false });
 		expect(isDefinitiveRejection(error)).toBe(false);
-	});
-
-	it("still treats an ordinary validation error as a definitive refusal (control)", async () => {
-		const stub = fakeFetch([
-			{
-				method: "POST",
-				path: "/v2/refunds",
-				status: 400,
-				body: tapError("1117", "Amount is invalid"),
-			},
-		]);
-		const client = new TapClient({ secretKey: TAP_FIXTURE_SECRET_KEY, fetch: stub.fetch });
-		const error = await rejection(
-			client.createRefund({
-				charge_id: "chg_fixture",
-				amount: 1,
-				currency: "SAR",
-				reason: "requested_by_customer",
-			}),
-		);
-		expect(error).toMatchObject({ providerCode: "1117", rejected: true });
-	});
-
-	it("lists exactly the documented and sandbox-verified uncertain codes", () => {
-		expect([...TAP_UNCERTAIN_ERROR_CODES].sort()).toEqual(["1151", "1202", "1225", "2101", "9999"]);
 	});
 });
 
@@ -716,6 +571,7 @@ describe("error classification reads every entry", () => {
 			await expect(client.createRefund(refundBody)).rejects.toMatchObject({
 				providerCode: String(code),
 				rejected: ![1151, 2101, 9999, 1202, 1225].includes(code),
+				rateLimited: code === 1225,
 			});
 		}
 	});
@@ -776,92 +632,42 @@ describe("error classification reads every entry", () => {
 	});
 });
 
-describe("only an unambiguous empty envelope is an empty list, and cursors must advance", () => {
-	const clientWith = (body: unknown) =>
-		provider(fakeFetch([{ method: "POST", path: "/v2/refunds/list", status: 400, body }])).client;
-
-	it("reads 1251 as no refunds only when every code in the envelope is 1251", async () => {
-		await expect(
-			clientWith({ errors: [{ code: "1251", description: "Refunds not found" }] }).listRefunds({
-				charges: ["chg_x"],
-			}),
-		).resolves.toEqual({ refunds: [], has_more: false });
-		await expect(
-			clientWith({ errors: [{ code: "2107" }, { code: "1251" }] }).listRefunds({
-				charges: ["chg_x"],
-			}),
-		).rejects.toBeInstanceOf(PaymentProviderError);
-	});
-});
-
 describe("Tap's empty list needs the code on every original entry", () => {
 	it.each([
 		[[{ code: "1251", description: "Refunds not found" }]],
 		[[{ code: 1251 }, { code: "1251", description: "Refunds not found" }]],
 	])("returns an empty list for %o", async (errors) => {
-		const routes = fakeFetch([
+		const { client: tap } = client([
 			{ method: "POST", path: "/v2/refunds/list", status: 400, body: { errors } },
 		]);
-		expect(await tap(routes).client.listRefunds({ charges: ["chg_review"] })).toMatchObject({
-			refunds: [],
-		});
+		expect(await tap.listRefunds({ charges: ["chg_review"] })).toMatchObject({ refunds: [] });
 	});
 
 	it.each([
 		[["1251"]],
 		[[{ code: "1251" }, null]],
 		[[{ code: "1251" }, { code: "" }]],
-	])("refuses an envelope with an unreadable entry: %o", async (errors) => {
-		const routes = fakeFetch([
+		[[{ code: "2107" }, { code: "1251" }]],
+	])("refuses an envelope with another code or an unreadable entry: %o", async (errors) => {
+		const { client: tap } = client([
 			{ method: "POST", path: "/v2/refunds/list", status: 400, body: { errors } },
 		]);
-		await expect(tap(routes).client.listRefunds({ charges: ["chg_review"] })).rejects.toThrow();
+		await expect(tap.listRefunds({ charges: ["chg_review"] })).rejects.toBeInstanceOf(
+			PaymentProviderError,
+		);
 	});
 });
 
 it("refuses a JOD refund finer than Tap's published refund request precision before POST", async () => {
-	const owner = { ...refundFixture("refund-get-sar"), charge_id: charge.id, amount: 1 };
-	const idempotencyKey = owner.reference?.idempotent;
-	if (!idempotencyKey) throw new Error("fixture lacks request key");
-	const request = {
-		idempotencyKey,
-		currency: "SAR" as const,
-		amountMinor: 100,
-	};
-	function tapPass(entries: TapEmbeddedRefund[], rows: TapRefund[]) {
-		const provider = tapAdapter().provider;
-		const get = vi
-			.spyOn(provider.client, "retrieveCharge")
-			.mockResolvedValue({ ...charge, refunds: { refund: entries } });
-		const list = vi
-			.spyOn(provider.client, "listRefunds")
-			.mockResolvedValue({ refunds: rows, has_more: false });
-		const detail = vi.spyOn(provider.client, "retrieveRefund").mockImplementation(async (id) => {
-			const row = rows.find((refund) => refund.id === id);
-			if (!row) throw new Error("missing detail");
-			return row;
-		});
-		return {
-			provider,
-			get,
-			list,
-			detail,
-			lookup: () => provider.findRefund(charge.id, request, ctx),
-		};
-	}
-
-	const { provider } = tapPass([], []);
-	const create = vi
-		.spyOn(provider.client, "createRefund")
-		.mockResolvedValue({ ...owner, amount: 1.001, currency: "JOD" });
-	await provider
-		.refund(
+	const { provider, http } = tapAdapter();
+	await expect(
+		provider.refund(
 			charge.id,
-			{ idempotencyKey: request.idempotencyKey, totalAmount: { amount: "1.001", currency: "JOD" } },
+			{ idempotencyKey: "review-owner", totalAmount: { amount: "1.001", currency: "JOD" } },
 			ctx,
-		)
-		.catch(() => undefined);
-	expect(create.mock.calls.length).toBe(0);
+		),
+	).rejects.toMatchObject({ rejected: true });
+	expect(http.calls).toEqual([]);
 });
 
 describe("money precision on charge and refund requests", () => {
@@ -892,12 +698,13 @@ describe("money precision on charge and refund requests", () => {
 		);
 		expect(body.amount).toBe(Number(chargeAmount));
 		expect(tapCurrencyDecimals(currency)).toBe(chargePlaces);
-		const provider = tapAdapter().provider;
-		const post = vi.spyOn(provider.client, "createRefund").mockResolvedValue({
-			...owner,
-			amount: Number(refundAmount),
-			currency,
-		});
+		const { provider, http } = tapAdapter([
+			{
+				method: "POST",
+				path: "/v2/refunds",
+				body: { ...owner, amount: Number(refundAmount), currency },
+			},
+		]);
 		await provider.refund(
 			charge.id,
 			{
@@ -906,29 +713,7 @@ describe("money precision on charge and refund requests", () => {
 			},
 			ctx,
 		);
-		expect(post.mock.calls[0]?.[0].amount).toBe(Number(refundAmount));
-	});
-
-	it("rejects excess precision before either public TapClient money request reaches transport", async () => {
-		const http = fakeFetch([
-			{ method: "POST", path: "/v2/charges", body: charge },
-			{ method: "POST", path: "/v2/refunds", body: owner },
-		]);
-		const client = new TapClient({ secretKey: TAP_FIXTURE_SECRET_KEY, fetch: http.fetch });
-		const valid = toTapChargeRequest(
-			checkoutInput({ totalAmount: { amount: "1.234", currency: "KWD" } }),
-		);
-		const outcomes = await Promise.allSettled([
-			client.createCharge({ ...valid, amount: 1.2345 }),
-			client.createRefund({
-				charge_id: charge.id,
-				amount: 1.2345,
-				currency: "KWD",
-				reason: "requested_by_customer",
-			}),
-		]);
-		expect.soft(outcomes.map((result) => result.status)).toEqual(["rejected", "rejected"]);
-		expect(http.calls.map((call) => call.path)).toEqual([]);
+		expect((http.calls[0]?.body as { amount: number }).amount).toBe(Number(refundAmount));
 	});
 
 	it("keeps the exported client's charge and refund limits apart and its wider currency domain", async () => {
@@ -950,15 +735,13 @@ describe("money precision on charge and refund requests", () => {
 				reason: "requested_by_customer",
 			});
 		const outcomes = await Promise.allSettled([
-			// JOD: three decimals on a charge, two on a refund.
+			// JOD: three decimals on a charge, two on a refund; TND keeps its ISO exponent.
 			client.createCharge({ ...valid, amount: 1.001, currency: "JOD" }),
 			refund(1.001, "JOD"),
 			refund(1.01, "JOD"),
-			// A currency outside the plugin's set keeps its ISO exponent as the ceiling (TND: three on a
-			// charge, two on a refund like every currency Tap does not name).
 			client.createCharge({ ...valid, amount: 1.001, currency: "TND" }),
 			refund(1.001, "TND"),
-			// JPY has no minor unit, and a float that is not a short decimal is refused, never rounded.
+			// A float that is not a short decimal is refused, never rounded.
 			refund(1.5, "JPY"),
 			refund(0.1 + 0.2, "SAR"),
 			refund(1.5, "KWD"),

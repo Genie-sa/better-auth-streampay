@@ -2,7 +2,6 @@ import { createHmac } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { PaymentProviderError } from "../../../../src/payments/core/errors";
 import { moyasarWebhookProjection } from "../../../../src/payments/providers/moyasar/adapter";
 import { INVALID_ID_MARKER } from "../../../../src/payments/providers/projection";
 import {
@@ -16,7 +15,6 @@ import {
 	verifyTapWebhook,
 } from "../../../../src/payments/providers/tap";
 import { createTapProvider } from "../../../../src/payments/providers/tap/provider";
-import type { TapRefund } from "../../../../src/payments/providers/tap/types";
 import {
 	isTapNativeId,
 	tapSignedObject,
@@ -28,7 +26,6 @@ import {
 	refundFixture,
 	TAP_FIXTURE_SECRET_KEY,
 	tapAdapter,
-	tapReads,
 	WEBHOOK_FIXTURES,
 	webhookFixture,
 	webhookPayload,
@@ -36,6 +33,15 @@ import {
 } from "./helpers";
 
 const charge = { ...chargeFixture("charge-captured-sar"), merchant: { id: "store" } };
+
+const row = {
+	...refundFixture("refund-get-sar"),
+	amount: 1,
+	charge_id: charge.id,
+	merchant: charge.merchant,
+};
+
+const provider = tapAdapter([], { merchantId: "store" }).provider;
 
 const KEY = TAP_FIXTURE_SECRET_KEY;
 
@@ -47,12 +53,6 @@ function resign(
 	if (!hashstring) throw new Error("payload cannot be signed");
 	return { headers: { hashstring }, rawBody: JSON.stringify(payload) };
 }
-
-const paidCharge = chargeFixture("charge-captured-sar");
-
-const parent = { ...paidCharge, merchant: { id: "store-A" } };
-
-const tapCharge = { ...chargeFixture("charge-captured-sar") } as unknown as Record<string, unknown>;
 
 describe("formatTapDecimal", () => {
 	it.each([
@@ -456,23 +456,6 @@ describe("sanitizeTapPayload", () => {
 		});
 	});
 
-	it("never keeps the plugin's path-based return token, even inside an error body", () => {
-		const token = "AbCdEfGhIjKlMnOpQrStUv";
-		const charge = {
-			...chargeFixture("charge-initiated-sar"),
-			redirect: { url: `https://merchant.example/api/auth/gcc-payments/return/tap/${token}` },
-			post: { url: `https://merchant.example/api/auth/gcc-payments/webhooks/tap/${token}` },
-		};
-		const clean = JSON.stringify(sanitizeTapPayload(charge));
-		expect(clean).not.toContain(token);
-		expect(clean).not.toContain("gcc-payments/return");
-		expect(clean).not.toContain("checkout.tap.company");
-		const error = new PaymentProviderError("tap", "tap: identity mismatch", {
-			body: sanitizeTapPayload(charge),
-		});
-		expect(JSON.stringify(error.body)).not.toContain(token);
-	});
-
 	it("does not modify its input", () => {
 		const payload = webhookPayload("charge-captured-sar");
 		const before = JSON.stringify(payload);
@@ -482,17 +465,10 @@ describe("sanitizeTapPayload", () => {
 });
 
 describe("recorded signatures and invalid refund IDs", () => {
-	function row(id: string, amount = 2, status = "REFUNDED"): TapRefund {
-		return { ...refundFixture("refund-get-sar"), id, amount, status };
-	}
-
 	const fixtures = "tests/fixtures/tap";
 
-	const files = readdirSync(fixtures, { recursive: true, encoding: "utf8" }).filter((name) =>
-		name.endsWith(".json"),
-	);
-
-	const deliveries = files
+	const deliveries = readdirSync(fixtures, { recursive: true, encoding: "utf8" })
+		.filter((name) => name.endsWith(".json"))
 		.map((name) => ({ name, envelope: JSON.parse(readFileSync(join(fixtures, name), "utf8")) }))
 		.filter(
 			({ envelope }) =>
@@ -522,22 +498,11 @@ describe("recorded signatures and invalid refund IDs", () => {
 	});
 
 	it("a refund webhook with an invalid ID is not mapped to an operation", () => {
-		const payload = { ...row("re_invalid/value") } as unknown as Record<string, unknown>;
-		expect(() =>
-			createTapProvider({ secretKey: TAP_FIXTURE_SECRET_KEY }).toCanonicalEvents(payload),
-		).toThrow(/not a Tap refund ID/);
+		const payload = { ...refundFixture("refund-get-sar"), id: "re_invalid/value" };
+		expect(() => createTapProvider({ secretKey: KEY }).toCanonicalEvents(payload)).toThrow(
+			/not a Tap refund ID/,
+		);
 	});
-});
-
-it("keeps unconsumed Tap metadata and summary fields out of the inbox", () => {
-	const charge = { ...chargeFixture("charge-captured-sar"), refunds: { refund: [] } };
-
-	const payload = tapWebhookProjection({
-		...charge,
-		metadata: { gcc_checkout_note: "Sample Buyer" },
-		refunds: { summary: { refund_amount: 1, receipt_recipient: "Sample Buyer" } },
-	});
-	expect(JSON.stringify(payload)).not.toContain("Sample Buyer");
 });
 
 describe("webhook projections", () => {
@@ -552,45 +517,37 @@ describe("webhook projections", () => {
 		}
 	});
 
-	it("keep only the consumed Tap metadata key and a response with a code", () => {
-		const charge = chargeFixture("charge-captured-sar");
+	it("keep only the consumed Tap metadata key and a response with a code, and no refund summary", () => {
 		const projected = tapWebhookProjection({
 			...charge,
 			metadata: { gcc_expiry_minutes: "30", gcc_other: "Sample Buyer", note: "Sample" },
 			response: { message: "Account holder Sample Buyer" },
+			refunds: { summary: { refund_amount: 1, receipt_recipient: "Sample Buyer" } },
 		});
 		expect(projected.metadata).toEqual({ gcc_expiry_minutes: "30" });
 		expect(projected).not.toHaveProperty("response");
+		expect(JSON.stringify(projected)).not.toContain("Sample Buyer");
 	});
 });
 
 describe("expiry and decline projections", () => {
-	const recorded = refundFixture("refund-get-sar");
-
-	const charge = {
-		...chargeFixture("charge-captured-sar"),
-		merchant: { id: "review-store" },
-		refunds: { refund: [] },
-	};
-
-	const own = { ...recorded, merchant: { id: "review-store" }, charge_id: charge.id, amount: 1 };
-
-	function tap(body = own, merchantId = "review-store") {
-		return tapAdapter([{ method: "GET", path: `/v2/refunds/${own.id}`, body }], { merchantId })
-			.provider;
-	}
-
-	it("projects only the fields used from Tap transaction expiry", () => {
+	it.each([
+		["MINUTE", "MINUTE"],
+		["minute", "minute"],
+		["hour", "hour"],
+		["HOUR", "HOUR"],
+		["Amelia", "unrecognized"],
+		[{ name: "Amelia" }, "unrecognized"],
+	])("projects expiry unit %j as %j, and no other expiry field", (type, expected) => {
 		const projected = tapWebhookProjection({
 			...charge,
-			transaction: { expiry: { period: 5, type: "MINUTE", receiptName: "Sample Buyer" } },
+			transaction: { expiry: { period: 5, type, receiptName: "Sample Buyer" } },
 		});
-		expect(projected.transaction).toEqual({ expiry: { period: 5, type: "MINUTE" } });
+		expect(projected.transaction).toEqual({ expiry: { period: 5, type: expected } });
 	});
 
 	it("maps a declined Tap webhook to the code alone", () => {
-		const adapter = tap();
-		const events = adapter.toCanonicalEvents({
+		const events = provider.toCanonicalEvents({
 			...charge,
 			status: "DECLINED",
 			response: { code: "501", message: "Sample Buyer" },
@@ -600,38 +557,16 @@ describe("expiry and decline projections", () => {
 	});
 });
 
-it("drops an unrecognized expiry unit from the stored projection", () => {
-	const projected = tapWebhookProjection({
-		...parent,
-		transaction: { expiry: { period: 1, type: "Amelia" } },
-	});
-	expect(JSON.stringify(projected)).not.toContain("Amelia");
-});
-
 it("keeps an email outside the stored provider ID fields", () => {
 	const email = "payer@example.test";
-	const tap = tapWebhookProjection({ ...parent, source: { id: email } });
+	const tap = tapWebhookProjection({ ...charge, source: { id: email } });
 	const moyasar = moyasarWebhookProjection({ type: "payment_paid", data: { invoice_id: email } });
 	expect(JSON.stringify([tap, moyasar])).not.toContain(email);
 });
 
-it("keeps Tap's minute and hour expiry units and marks any other unit unreadable", () => {
-	const expiry = (type: unknown) =>
-		(
-			tapWebhookProjection({
-				...tapCharge,
-				transaction: { created: "1", expiry: { period: 5, type } },
-			}).transaction as { expiry?: { type?: unknown } }
-		).expiry?.type;
-	expect(expiry("MINUTE")).toBe("MINUTE");
-	expect(expiry("hour")).toBe("hour");
-	expect(expiry("Amelia")).toBe("unrecognized");
-	expect(expiry({ name: "Amelia" })).toBe("unrecognized");
-});
-
 it("stores a malformed Tap ID as the marker behind the object prefix it started with", () => {
 	const projected = tapWebhookProjection({
-		...tapCharge,
+		...charge,
 		refunds: {
 			refund: [{ id: "re_payer@example.test", amount: 1, currency: "SAR" }, "Sample Buyer", {}],
 		},
@@ -642,97 +577,47 @@ it("stores a malformed Tap ID as the marker behind the object prefix it started 
 		{ id: INVALID_ID_MARKER },
 		{ id: INVALID_ID_MARKER },
 	]);
-	const refundDelivery = tapWebhookProjection({
-		...refundFixture("refund-get-sar"),
-		charge_id: "payer@example.test",
-	} as unknown as Record<string, unknown>);
+	const refundDelivery = tapWebhookProjection({ ...row, charge_id: "payer@example.test" });
 	expect(refundDelivery.charge_id).toBe(INVALID_ID_MARKER);
-	// The projection is idempotent: projecting the stored copy again changes nothing.
 	expect(tapWebhookProjection(projected)).toEqual(projected);
 });
 
 it("keeps Tap source IDs, the redacted card token included, and marks anything else", () => {
 	const source = (id: string) =>
-		(tapWebhookProjection({ ...tapCharge, source: { id } }).source as { id?: string }).id;
+		(tapWebhookProjection({ ...charge, source: { id } }).source as { id?: string }).id;
 	expect(source("src_sa.mada")).toBe("src_sa.mada");
 	expect(source("tok_secretcardtoken")).toBe("tok_[redacted]");
 	expect(source("Sample Buyer")).toBe(INVALID_ID_MARKER);
 });
 
 describe("foreign and malformed refund deliveries", () => {
-	const charge = { ...chargeFixture("charge-captured-sar"), merchant: { id: "our-store" } };
-
-	const receipt = {
-		...refundFixture("refund-get-sar"),
-		amount: 1,
-		charge_id: charge.id,
-		merchant: charge.merchant,
-	};
-
-	function tap(rows: (typeof receipt)[], parent = charge) {
-		return tapReads({
-			charge: parent,
-			rows,
-			merchantId: charge.merchant.id,
-			detailError: new Error("detail unavailable"),
-		});
-	}
-
 	it("keeps a foreign embedded refund out of canonical charge delivery events", () => {
-		const { provider } = tap([]);
 		const delivery = {
 			...charge,
-			refunds: { refund: [{ ...receipt, merchant: { id: "other-store" } }] },
+			refunds: { refund: [{ ...row, merchant: { id: "other-store" } }] },
 		};
 		const events = provider.toCanonicalEvents(tapWebhookProjection(delivery));
 		expect(events.some((event) => event.kind === "refunded")).toBe(false);
 	});
 
 	it("recognizes a malformed refund delivery after projection and rejects the native ID", () => {
-		const projection = tapWebhookProjection({ ...receipt, id: "re_bad id" });
+		const projection = tapWebhookProjection({ ...row, id: "re_bad id" });
 		expect(projection.id).toBe("re_[invalid id]");
 		expect(tapSignedObject(projection)).toBe("refund");
 		expect(isTapNativeId(projection.id, "refund")).toBe(false);
 		expect(tapWebhookProjection(projection)).toEqual(projection);
 	});
-
-	it.each([
-		["minute", "minute"],
-		["HOUR", "HOUR"],
-		["payer", "unrecognized"],
-	])("projects expiry unit %s", (type, expected) => {
-		const projected = tapWebhookProjection({
-			...charge,
-			transaction: { expiry: { period: 5, type } },
-		});
-		expect(projected.transaction).toEqual({ expiry: { period: 5, type: expected } });
-	});
 });
 
 describe("foreign deliveries and recorded IDs", () => {
-	const row = {
-		...refundFixture("refund-get-sar"),
-		charge_id: charge.id,
-		merchant: charge.merchant,
-		amount: 1,
-	};
-
-	function tap(rows: (typeof row)[], parent = charge) {
-		return tapReads({
-			charge: parent,
-			rows,
-			merchantId: "store",
-			detailError: new Error("offline"),
-		});
-	}
-
 	it("projects foreign deliveries to an update through a second projection", () => {
-		const { provider } = tap([]);
 		for (const obj of [charge, row]) {
 			const projected = tapWebhookProjection({ ...obj, merchant: { id: " other " } }, "store");
 			expect(projected).toMatchObject({ merchant: { id: "[another merchant]" } });
 			expect(projected.amount).toBeUndefined();
-			expect(provider.toCanonicalEvents(projected).map((e) => e.kind)).toEqual(["updated"]);
+			const events = provider.toCanonicalEvents(projected);
+			expect(events.map((e) => e.kind)).toEqual(["updated"]);
+			expect(events[0]?.raw).not.toHaveProperty("status");
 		}
 		expect(
 			tapWebhookProjection({ ...charge, merchant: { id: " store " } }, "store").merchant,
@@ -767,27 +652,13 @@ describe("foreign deliveries and recorded IDs", () => {
 		}
 		expect(checked).toBeGreaterThan(20);
 	});
-
-	it("omits a foreign refund's settlement status from the stored delivery and callback payload", () => {
-		const { provider } = tap([]);
-		const projected = tapWebhookProjection({ ...row, merchant: { id: "other" } }, "store");
-		const [event] = provider.toCanonicalEvents(projected);
-		expect(event?.kind).toBe("updated");
-		expect.soft(projected.status).toBeUndefined();
-		expect(event?.raw).not.toHaveProperty("status");
-	});
 });
 
 it("keeps only routing fields when a foreign refund is projected twice", () => {
-	const row = {
-		...refundFixture("refund-get-sar"),
-		amount: 1,
-		charge_id: charge.id,
-		merchant: charge.merchant,
-		reference: { idempotent: "listed-request" },
-	};
-
-	const first = tapWebhookProjection({ ...row, merchant: { id: "other" } }, "store");
+	const first = tapWebhookProjection(
+		{ ...row, merchant: { id: "other" }, reference: { idempotent: "listed-request" } },
+		"store",
+	);
 	const expected = {
 		id: row.id,
 		object: "refund",

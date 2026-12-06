@@ -34,9 +34,8 @@ describe("gccPayments()", () => {
 
 	it("requires at least one provider and matching provider keys", () => {
 		expect(() => gccPayments({ providers: {}, use: [] })).toThrow(/at least one provider/);
-		const gateway = new FakeGateway();
 		expect(() =>
-			gccPayments({ providers: { tap: fakeProvider("fake", gateway) }, use: [] }),
+			gccPayments({ providers: { tap: fakeProvider("fake", new FakeGateway()) }, use: [] }),
 		).toThrow(/must match provider.id/);
 	});
 
@@ -75,12 +74,7 @@ describe("coexistence with StreamPay", () => {
 	it.skipIf(!hasNodeSqlite)(
 		"migrates and serves both plugins in one Better Auth instance",
 		async () => {
-			const gateway = new FakeGateway();
-			const instance = await createStreamPayTestInstance({
-				additionalPlugins: [plugin({ fake: fakeProvider("fake", gateway) })],
-			});
-			const ids = (instance.auth.options.plugins ?? []).map((p) => p.id);
-			expect(ids).toEqual(expect.arrayContaining(["streampay", "gcc-payments"]));
+			const instance = await createStreamPayTestInstance({ additionalPlugins: [plugin()] });
 			const ctx = await instance.auth.$context;
 			const created = await ctx.adapter.create<{ id: string }>({
 				model: "gccPaymentOrder",

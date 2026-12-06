@@ -122,8 +122,7 @@ describe("gccPaymentsClient", () => {
 	});
 
 	it("narrows provider ids to the configured map", () => {
-		const gateway = new FakeGateway();
-		const providers = { tap: fakeProvider("tap", gateway) };
+		const providers = { tap: fakeProvider("tap", new FakeGateway()) };
 		const { client } = recordingClient<typeof providers>();
 		expectTypeOf(client.gccPayments.tap.startCheckout).toBeFunction();
 		expectTypeOf(client.gccPayments.startCheckout)
@@ -181,21 +180,19 @@ describe("gccPaymentsClient", () => {
 		expect(listed[1]).toMatchObject({
 			capabilities: { void: false, cancelPendingCheckout: false, multipleRefunds: false },
 		});
-		const small = await t.http("GET", "/gcc-payments/providers?currency=SAR&amount=0.50");
-		expect((small.body.providers as Array<Record<string, unknown>>)[0]).toMatchObject({
+		const first = async (query: string) =>
+			((await t.http("GET", `/gcc-payments/providers?${query}`)).body.providers as unknown[])[0];
+		expect(await first("currency=SAR&amount=0.50")).toMatchObject({
 			available: false,
 			reason: "amount_below_minimum",
 		});
-		const euro = await t.http("GET", "/gcc-payments/providers?currency=EUR");
-		expect((euro.body.providers as Array<Record<string, unknown>>)[0]).toMatchObject({
+		expect(await first("currency=EUR")).toMatchObject({
 			available: false,
 			reason: "currency_not_supported",
 		});
-		const ok = await t.http("GET", "/gcc-payments/providers?currency=SAR&amount=10.00");
-		expect((ok.body.providers as Array<Record<string, unknown>>)[0]).toMatchObject({
-			available: true,
-		});
-		expect(ok.body.providers).not.toHaveProperty("0.reason");
+		const ok = await first("currency=SAR&amount=10.00");
+		expect(ok).toMatchObject({ available: true });
+		expect(ok).not.toHaveProperty("reason");
 		expect((await t.http("GET", "/gcc-payments/providers?amount=10.00")).status).toBe(400);
 	});
 
@@ -237,10 +234,9 @@ describe("createPaymentClient", () => {
 	});
 
 	it("leaves out optional methods the provider lacks; the generic call rejects them", async () => {
-		const gateway = new FakeGateway();
 		const client = createPaymentClient({
 			providers: {
-				fake: fakeProvider("fake", gateway, {
+				fake: fakeProvider("fake", new FakeGateway(), {
 					capabilities: { void: false, cancelPendingCheckout: false },
 					without: [
 						"voidPayment",
@@ -277,8 +273,7 @@ describe("createPaymentClient", () => {
 		]) {
 			const error = await call().catch((e: unknown) => e);
 			expect(error).toBeInstanceOf(PaymentPluginError);
-			expect((error as PaymentPluginError).code).toBe("OPERATION_NOT_SUPPORTED");
-			expect((error as PaymentPluginError).rejected).toBe(true);
+			expect(error).toMatchObject({ code: "OPERATION_NOT_SUPPORTED", rejected: true });
 		}
 	});
 
@@ -302,10 +297,11 @@ describe("createPaymentClient", () => {
 	});
 
 	it("refuses a provider map whose key differs from the provider's id", () => {
-		const gateway = new FakeGateway();
 		expect(() =>
 			createPaymentClient({
-				providers: { moyasar: fakeProvider("tap", gateway) as unknown as PaymentProvider },
+				providers: {
+					moyasar: fakeProvider("tap", new FakeGateway()) as unknown as PaymentProvider,
+				},
 			}),
 		).toThrow(/must match provider.id/);
 	});
@@ -368,8 +364,7 @@ describe("createPaymentClient", () => {
 		).toBe(true);
 		expect(serverClient.parseAmount({ amount: "1.500", currency: "KWD" })).toBe(1500);
 		expect(serverClient.formatAmount(1500, "KWD")).toEqual({ amount: "1.500", currency: "KWD" });
-		const gateway = new FakeGateway();
-		const map = serverClient.PaymentProviders({ fake: fakeProvider("fake", gateway) });
+		const map = serverClient.PaymentProviders({ fake: fakeProvider("fake", new FakeGateway()) });
 		expect(Object.keys(map)).toEqual(["fake"]);
 	});
 

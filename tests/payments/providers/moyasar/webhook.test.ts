@@ -1,13 +1,15 @@
 import * as crypto from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { PaymentPluginError, PaymentProviderError } from "../../../../src/payments/core/errors";
+import { PaymentProviderError } from "../../../../src/payments/core/errors";
 import {
+	type EnsureMoyasarWebhookOptions,
+	type EnsureMoyasarWebhookResult,
 	ensureMoyasarWebhook,
 	handleMoyasarWebhookHandshake,
 	MOYASAR_ORDER_WEBHOOK_EVENTS,
 	MoyasarClient,
 	type MoyasarWebhook,
-	type MoyasarWebhookList,
+	type MoyasarWebhookVerifyConfig,
 	moyasarSecretsEqual,
 	readMoyasarHandshakeCode,
 	verifyMoyasarWebhook,
@@ -16,8 +18,10 @@ import {
 	apiBody,
 	apiFixture,
 	BASE_URL,
+	type FakeRoute,
 	FIXTURE_WEBHOOK_SECRET,
 	fakeFetch,
+	route,
 	TEST_SECRET_KEY,
 	webhookFixture,
 	webhookRequest,
@@ -30,6 +34,33 @@ vi.mock("node:crypto", async (importOriginal) => {
 
 const config = { secret: FIXTURE_WEBHOOK_SECRET, live: false };
 
+/** A real client over `fakeFetch(routes)`; `beforeRequest` runs before each request is answered. */
+function routed(routes: FakeRoute[], beforeRequest: (url: string) => unknown = () => {}) {
+	const fake = fakeFetch(routes);
+	const fetch: typeof globalThis.fetch = async (input, init) => {
+		await beforeRequest(String(input));
+		return fake.fetch(input, init);
+	};
+	return {
+		fake,
+		client: new MoyasarClient({
+			secretKey: TEST_SECRET_KEY,
+			baseUrl: BASE_URL,
+			fetch,
+			sleep: async () => {},
+		}),
+	};
+}
+
+/** `it.each` rows titled by their `name`, printed in full (`$name` would quote and truncate it). */
+function named<T extends { name: string }>(rows: T[]): [string, T][] {
+	return rows.map((row) => [row.name, row]);
+}
+
+const methods = (fake: ReturnType<typeof fakeFetch>) => fake.calls.map((call) => call.method);
+const sent = (fake: ReturnType<typeof fakeFetch>) =>
+	fake.calls.map((call) => `${call.method} ${call.path}`);
+
 describe("moyasarSecretsEqual", () => {
 	it("accepts equal secrets and rejects different ones", () => {
 		expect(moyasarSecretsEqual("abc123", "abc123")).toBe(true);
@@ -38,7 +69,6 @@ describe("moyasarSecretsEqual", () => {
 	});
 
 	it("never throws on a length mismatch (timingSafeEqual alone would raise RangeError)", () => {
-		expect(() => moyasarSecretsEqual("a", "a much longer secret")).not.toThrow();
 		expect(moyasarSecretsEqual("a", "a much longer secret")).toBe(false);
 		expect(moyasarSecretsEqual("ü", "ü ")).toBe(false);
 	});
@@ -56,9 +86,18 @@ describe("moyasarSecretsEqual", () => {
 
 describe("verifyMoyasarWebhook", () => {
 	const paid = webhookFixture("payment-paid");
+	const verify = (
+		overrides: Parameters<typeof webhookRequest>[1] = {},
+		cfg: MoyasarWebhookVerifyConfig = config,
+	) => verifyMoyasarWebhook(webhookRequest(paid, overrides), cfg);
+	const paidBody = (edit: (body: Record<string, unknown>) => void) => {
+		const body = JSON.parse(paid.rawBody) as Record<string, unknown>;
+		edit(body);
+		return JSON.stringify(body);
+	};
 
 	it("accepts a recorded delivery and returns a sanitized payload with the event id", () => {
-		const result = verifyMoyasarWebhook(webhookRequest(paid), config);
+		const result = verify();
 		expect(result.ok).toBe(true);
 		if (!result.ok) return;
 		expect(result.deliveryId).toBe("d156f7e8-9cf7-443f-869b-06f086cca171");
@@ -69,99 +108,105 @@ describe("verifyMoyasarWebhook", () => {
 	});
 
 	it("accepts the header alone or the body secret alone", () => {
-		const body = JSON.parse(paid.rawBody) as Record<string, unknown>;
-		const { secret_token: _secret, ...withoutBodySecret } = body;
-		expect(
-			verifyMoyasarWebhook(
-				webhookRequest(paid, { rawBody: JSON.stringify(withoutBodySecret) }),
-				config,
-			).ok,
-		).toBe(true);
-		expect(
-			verifyMoyasarWebhook(webhookRequest(paid, { headers: { "x-event-secret": null } }), config)
-				.ok,
-		).toBe(true);
-	});
-
-	it("requires both to match when both are present", () => {
-		const wrongHeader = verifyMoyasarWebhook(
-			webhookRequest(paid, { headers: { "x-event-secret": "wrong" } }),
-			config,
-		);
-		expect(wrongHeader).toEqual({ ok: false, reason: "webhook secret mismatch" });
-		const body = { ...(JSON.parse(paid.rawBody) as object), secret_token: "wrong" };
-		const wrongBody = verifyMoyasarWebhook(
-			webhookRequest(paid, { rawBody: JSON.stringify(body) }),
-			config,
-		);
-		expect(wrongBody).toEqual({ ok: false, reason: "webhook secret mismatch" });
-	});
-
-	it("rejects a delivery without any secret", () => {
-		const body = JSON.parse(paid.rawBody) as Record<string, unknown>;
-		delete body.secret_token;
-		const result = verifyMoyasarWebhook(
-			webhookRequest(paid, { headers: { "x-event-secret": null }, rawBody: JSON.stringify(body) }),
-			config,
-		);
-		expect(result).toEqual({ ok: false, reason: "missing webhook secret" });
-	});
-
-	it("rejects a secret with a different length without throwing", () => {
-		const result = verifyMoyasarWebhook(
-			webhookRequest(paid, { headers: { "x-event-secret": `${FIXTURE_WEBHOOK_SECRET}x` } }),
-			config,
-		);
-		expect(result.ok).toBe(false);
-	});
-
-	it("rejects a non-string secret_token", () => {
-		const body = { ...(JSON.parse(paid.rawBody) as object), secret_token: 12345 };
-		const result = verifyMoyasarWebhook(
-			webhookRequest(paid, { rawBody: JSON.stringify(body) }),
-			config,
-		);
-		expect(result).toEqual({ ok: false, reason: "webhook secret_token is not a string" });
-	});
-
-	it("rejects when no secret is configured", () => {
-		expect(verifyMoyasarWebhook(webhookRequest(paid), { secret: "" }).ok).toBe(false);
-	});
-
-	it("rejects malformed bodies", () => {
-		expect(verifyMoyasarWebhook(webhookRequest(paid, { rawBody: "{not json" }), config)).toEqual({
-			ok: false,
-			reason: "body is not valid JSON",
+		const withoutBodySecret = paidBody((body) => {
+			delete body.secret_token;
 		});
-		expect(verifyMoyasarWebhook(webhookRequest(paid, { rawBody: "[1,2]" }), config)).toEqual({
-			ok: false,
-			reason: "body is not a JSON object",
-		});
-		const noId = { secret_token: FIXTURE_WEBHOOK_SECRET, type: "payment_paid", live: false };
-		expect(
-			verifyMoyasarWebhook(webhookRequest(paid, { rawBody: JSON.stringify(noId) }), config).ok,
-		).toBe(false);
+		expect(verify({ rawBody: withoutBodySecret }).ok).toBe(true);
+		expect(verify({ headers: { "x-event-secret": null } }).ok).toBe(true);
 	});
 
-	it("rejects an X-Event-Id that disagrees with the body", () => {
-		const result = verifyMoyasarWebhook(
-			webhookRequest(paid, { headers: { "x-event-id": "another-event" } }),
-			config,
-		);
-		expect(result).toEqual({ ok: false, reason: "X-Event-Id does not match the event id" });
+	it.each(
+		named<{
+			name: string;
+			request?: Parameters<typeof webhookRequest>[1];
+			cfg?: MoyasarWebhookVerifyConfig;
+			reason: string;
+		}>([
+			{
+				name: "a wrong header secret beside the right body secret",
+				request: { headers: { "x-event-secret": "wrong" } },
+				reason: "webhook secret mismatch",
+			},
+			{
+				name: "a wrong body secret beside the right header secret",
+				request: {
+					rawBody: paidBody((body) => {
+						body.secret_token = "wrong";
+					}),
+				},
+				reason: "webhook secret mismatch",
+			},
+			{
+				name: "a delivery without any secret",
+				request: {
+					headers: { "x-event-secret": null },
+					rawBody: paidBody((body) => {
+						delete body.secret_token;
+					}),
+				},
+				reason: "missing webhook secret",
+			},
+			{
+				name: "a non-string secret_token",
+				request: {
+					rawBody: paidBody((body) => {
+						body.secret_token = 12345;
+					}),
+				},
+				reason: "webhook secret_token is not a string",
+			},
+			{
+				name: "any delivery when no secret is configured",
+				cfg: { secret: "" },
+				reason: "webhook secret is not configured",
+			},
+			{
+				name: "a body that is not JSON",
+				request: { rawBody: "{not json" },
+				reason: "body is not valid JSON",
+			},
+			{
+				name: "a body that is not a JSON object",
+				request: { rawBody: "[1,2]" },
+				reason: "body is not a JSON object",
+			},
+			{
+				name: "a body without an event id",
+				request: {
+					rawBody: JSON.stringify({
+						secret_token: FIXTURE_WEBHOOK_SECRET,
+						type: "payment_paid",
+						live: false,
+					}),
+				},
+				reason: "webhook body is not a Moyasar event",
+			},
+			{
+				name: "an X-Event-Id that disagrees with the body",
+				request: { headers: { "x-event-id": "another-event" } },
+				reason: "X-Event-Id does not match the event id",
+			},
+			{
+				name: "a test delivery for a live key",
+				cfg: { ...config, live: true },
+				reason: "webhook live flag (false) does not match the live key",
+			},
+			{
+				name: "an event without a live flag",
+				request: {
+					rawBody: paidBody((body) => {
+						delete body.live;
+					}),
+				},
+				reason: "webhook event has no live flag",
+			},
+		]),
+	)("rejects %s", (_, { request, cfg, reason }) => {
+		expect(verify(request, cfg)).toEqual({ ok: false, reason });
 	});
 
-	it("rejects a live/test mismatch and a missing live flag", () => {
-		expect(verifyMoyasarWebhook(webhookRequest(paid), { ...config, live: true }).ok).toBe(false);
-		const body = JSON.parse(paid.rawBody) as Record<string, unknown>;
-		delete body.live;
-		expect(
-			verifyMoyasarWebhook(webhookRequest(paid, { rawBody: JSON.stringify(body) }), config),
-		).toEqual({ ok: false, reason: "webhook event has no live flag" });
-		// Without a configured mode, the flag is not compared.
-		expect(verifyMoyasarWebhook(webhookRequest(paid), { secret: FIXTURE_WEBHOOK_SECRET }).ok).toBe(
-			true,
-		);
+	it("does not compare the live flag when no mode is configured", () => {
+		expect(verify({}, { secret: FIXTURE_WEBHOOK_SECRET }).ok).toBe(true);
 	});
 
 	it("accepts the verification event without a live flag and extracts its code", () => {
@@ -207,120 +252,89 @@ describe("readMoyasarHandshakeCode", () => {
 });
 
 describe("handleMoyasarWebhookHandshake", () => {
-	const payload = {
-		id: "evt_1",
-		type: "webhook_verification",
-		data: { webhook_id: "wh_1" },
-	};
+	const payload = { id: "evt_1", type: "webhook_verification", data: { webhook_id: "wh_1" } };
+	const handshake = { webhookId: "wh_1", code: "482913" };
+	const verifyRoute = (status: number, body: unknown): FakeRoute => ({
+		method: "POST",
+		path: "/v1/webhooks/wh_1/verify",
+		status,
+		body,
+	});
 
-	function setup(verify: (id: string, code: string) => Promise<unknown>) {
-		const handshake = { webhookId: "wh_1", code: "482913" };
-		const client = { verifyWebhookEndpoint: vi.fn(verify) } as unknown as Pick<
-			MoyasarClient,
-			"verifyWebhookEndpoint"
-		>;
-		return { handshake, client };
+	function handle(
+		routes: FakeRoute[],
+		event: Record<string, unknown> = payload,
+		options: Partial<Parameters<typeof handleMoyasarWebhookHandshake>[1]> = {},
+	) {
+		const { fake, client } = routed(routes);
+		const result = handleMoyasarWebhookHandshake(event, {
+			client,
+			handshake,
+			autoVerify: true,
+			...options,
+		});
+		return { fake, result };
 	}
 
 	it("ignores ordinary events", async () => {
-		const { handshake, client } = setup(async () => ({}));
-		const result = await handleMoyasarWebhookHandshake(
-			{ id: "evt_2", type: "payment_paid" },
-			{ client, handshake, autoVerify: true },
-		);
-		expect(result).toEqual({ handled: false });
-		expect(client.verifyWebhookEndpoint).not.toHaveBeenCalled();
+		const { fake, result } = handle([], { id: "evt_2", type: "payment_paid" });
+		expect(await result).toEqual({ handled: false });
+		expect(fake.calls).toHaveLength(0);
 	});
 
 	it("posts the passed-through code back and reports success without the code", async () => {
-		const { client } = setup(async () => apiBody("webhook-verify-ok"));
-		const fetched = { ...payload, data: { webhook_id: "fce22ac1-fb01-4d7f-b7f8-77a80cfb2d67" } };
-		const result = await handleMoyasarWebhookHandshake(fetched, {
-			client,
-			handshake: { webhookId: "fce22ac1-fb01-4d7f-b7f8-77a80cfb2d67", code: "482913" },
-			autoVerify: true,
-		});
-		expect(client.verifyWebhookEndpoint).toHaveBeenCalledWith(
-			"fce22ac1-fb01-4d7f-b7f8-77a80cfb2d67",
-			"482913",
-		);
-		expect(result.handled).toBe(true);
-		expect(result.detail).not.toContain("482913");
+		const { fake, result } = handle([
+			verifyRoute(200, { ...apiBody<MoyasarWebhook>("webhook-verify-ok"), id: "wh_1" }),
+		]);
+		expect(await result).toEqual({ handled: true, detail: "verified webhook wh_1" });
+		expect(fake.calls[0]?.body).toEqual({ code: "482913" });
 	});
 
 	it("swallows the event without posting when autoVerify is off", async () => {
-		const { handshake, client } = setup(async () => ({}));
 		const warnings: string[] = [];
-		const result = await handleMoyasarWebhookHandshake(payload, {
-			client,
-			handshake,
+		const { fake, result } = handle([], payload, {
 			autoVerify: false,
 			logger: { info: () => {}, warn: (msg) => warnings.push(msg) },
 		});
-		expect(result.handled).toBe(true);
-		expect(client.verifyWebhookEndpoint).not.toHaveBeenCalled();
+		expect((await result).handled).toBe(true);
+		expect(fake.calls).toHaveLength(0);
 		expect(warnings[0]).toContain("verify it manually");
 	});
 
-	it("fails when the code was not passed through", async () => {
-		const { client } = setup(async () => ({}));
-		await expect(
-			handleMoyasarWebhookHandshake(payload, {
-				client,
-				handshake: undefined,
-				autoVerify: true,
-			}),
-		).rejects.toMatchObject({ code: "WEBHOOK_HANDSHAKE_FAILED" });
-	});
-
-	it("fails when the payload names another webhook than the code", async () => {
-		const { handshake, client } = setup(async () => ({}));
-		await expect(
-			handleMoyasarWebhookHandshake(
-				{ ...payload, data: { webhook_id: "wh_other" } },
-				{ client, handshake, autoVerify: true },
-			),
-		).rejects.toBeInstanceOf(PaymentPluginError);
-		expect(client.verifyWebhookEndpoint).not.toHaveBeenCalled();
+	it.each([
+		["the code was not passed through", payload, undefined],
+		[
+			"the payload names another webhook than the code",
+			{ ...payload, data: { webhook_id: "wh_other" } },
+			handshake,
+		],
+	])("fails without posting when %s", async (_, event, passed) => {
+		const { fake, result } = handle([], event, { handshake: passed });
+		await expect(result).rejects.toMatchObject({ code: "WEBHOOK_HANDSHAKE_FAILED" });
+		expect(fake.calls).toHaveLength(0);
 	});
 
 	it("treats webhook_already_verified as success", async () => {
-		const { handshake, client } = setup(async () => {
-			throw new PaymentProviderError("moyasar", "Webhook already verified", {
-				status: 400,
-				providerCode: "webhook_already_verified",
-				rejected: true,
-			});
-		});
-		const result = await handleMoyasarWebhookHandshake(payload, {
-			client,
-			handshake,
-			autoVerify: true,
-		});
-		expect(result).toEqual({ handled: true, detail: "webhook wh_1 was already verified" });
+		const { result } = handle([
+			verifyRoute(400, { type: "webhook_already_verified", message: "Webhook already verified" }),
+		]);
+		expect(await result).toEqual({ handled: true, detail: "webhook wh_1 was already verified" });
 	});
 
-	it("maps a wrong or expired code to WEBHOOK_HANDSHAKE_FAILED", async () => {
-		const { handshake, client } = setup(async () => {
-			throw new PaymentProviderError("moyasar", "Verification code is incorrect", {
-				status: 400,
-				providerCode: "webhook_verification_invalid",
-				rejected: true,
-			});
-		});
-		await expect(
-			handleMoyasarWebhookHandshake(payload, { client, handshake, autoVerify: true }),
-		).rejects.toMatchObject({
+	const wrong = apiFixture("webhook-verify-wrong");
+	it.each([
+		["a wrong or expired code", wrong.status, wrong.body, "Verification code is incorrect"],
+		[
+			"an answer that does not confirm the verification",
+			200,
+			{ ...apiBody("webhook-verify-ok"), id: "wh_1", verified: false },
+			"did not confirm",
+		],
+	])("fails the handshake on %s", async (_, status, body, message) => {
+		await expect(handle([verifyRoute(status, body)]).result).rejects.toMatchObject({
 			code: "WEBHOOK_HANDSHAKE_FAILED",
-			message: expect.stringContaining("Verification code is incorrect"),
+			message: expect.stringContaining(message),
 		});
-	});
-
-	it("fails when Moyasar does not confirm the verification", async () => {
-		const { handshake, client } = setup(async () => ({ id: "wh_1", verified: false }));
-		await expect(
-			handleMoyasarWebhookHandshake(payload, { client, handshake, autoVerify: true }),
-		).rejects.toMatchObject({ code: "WEBHOOK_HANDSHAKE_FAILED" });
 	});
 });
 
@@ -328,6 +342,10 @@ describe("ensureMoyasarWebhook", () => {
 	const url = "https://merchant.example/api/auth/gcc-payments/webhooks/moyasar";
 	const events = [...MOYASAR_ORDER_WEBHOOK_EVENTS];
 	const verifiedWebhook: MoyasarWebhook = { ...apiBody<MoyasarWebhook>("webhook-verify-ok"), url };
+	const oldId = verifiedWebhook.id;
+	const unverified = { ...verifiedWebhook, verified: false, verified_at: null };
+	const partial = { ...verifiedWebhook, id: "wh_old", events: ["payment_paid"] };
+	const replacement = { ...verifiedWebhook, id: "wh_new", verified: false };
 	const list = (webhooks: unknown[], next: number | null = null, current = 1) => ({
 		webhooks,
 		meta: {
@@ -338,40 +356,55 @@ describe("ensureMoyasarWebhook", () => {
 			total_count: webhooks.length,
 		},
 	});
+	const listed = (...webhooks: unknown[]): FakeRoute =>
+		route("GET", "/v1/webhooks?page=1", list(webhooks));
+	const created = (body: unknown): FakeRoute => ({ method: "POST", path: "/v1/webhooks", body });
+	const read = (body: unknown, status = 200, id = "wh_new"): FakeRoute => ({
+		method: "GET",
+		path: `/v1/webhooks/${id}`,
+		status,
+		body,
+	});
+	const deleted = (
+		id: string,
+		status = 200,
+		body: unknown = apiBody("webhook-deleted"),
+	): FakeRoute => ({
+		method: "DELETE",
+		path: `/v1/webhooks/${id}`,
+		status,
+		body,
+	});
+	const resend = (status = 200, body: unknown = { message: "ok" }): FakeRoute => ({
+		method: "POST",
+		path: `/v1/webhooks/${oldId}/resend_verification`,
+		status,
+		body,
+	});
+	/** Two minutes after the fixture webhook's creation: past Moyasar's resend throttle. */
+	const later = () => new Date(Date.parse(String(verifiedWebhook.created_at)) + 120_000);
+	const noSleep = async () => {};
 
-	function client(routes: Parameters<typeof fakeFetch>[0]) {
-		const fake = fakeFetch(routes);
+	function ensure(routes: FakeRoute[], options: Partial<EnsureMoyasarWebhookOptions> = {}) {
+		const { fake, client } = routed(routes);
 		return {
 			fake,
-			client: new MoyasarClient({
-				secretKey: TEST_SECRET_KEY,
-				baseUrl: BASE_URL,
-				fetch: fake.fetch,
+			result: ensureMoyasarWebhook({
+				url,
+				sharedSecret: "s3cret",
+				client,
+				sleep: noSleep,
+				...options,
 			}),
 		};
 	}
 
-	it("reuses a verified webhook that already has every event", async () => {
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([verifiedWebhook]) },
-		]);
-		const result = await ensureMoyasarWebhook({ url, sharedSecret: "s3cret", client: c });
-		expect(result).toMatchObject({ action: "reused", verificationResent: false });
-		expect(fake.calls).toHaveLength(1);
-	});
-
 	it("creates a webhook with the order events when none matches", async () => {
-		const created = { ...apiBody<Record<string, unknown>>("webhook-created"), url, events };
-		const { fake, client: c } = client([
-			{
-				method: "GET",
-				path: "/v1/webhooks?page=1",
-				body: list([{ ...verifiedWebhook, url: "https://other.example/hook" }]),
-			},
-			{ method: "POST", path: "/v1/webhooks", body: created },
+		const { fake, result } = ensure([
+			listed({ ...verifiedWebhook, url: "https://other.example/hook" }),
+			created({ ...apiBody<MoyasarWebhook>("webhook-created"), url, events }),
 		]);
-		const result = await ensureMoyasarWebhook({ url, sharedSecret: "s3cret", client: c });
-		expect(result.action).toBe("created");
+		expect((await result).action).toBe("created");
 		expect(fake.calls[1]?.body).toEqual({
 			http_method: "post",
 			url,
@@ -380,213 +413,110 @@ describe("ensureMoyasarWebhook", () => {
 		});
 	});
 
-	/** Two minutes after the fixture webhook's creation: past Moyasar's resend throttle. */
-	const later = () => new Date(Date.parse(String(verifiedWebhook.created_at)) + 120_000);
-	const noSleep = async () => {};
-
 	it("asks an unverified matching webhook to resend its verification", async () => {
-		const unverified = { ...verifiedWebhook, verified: false, verified_at: null };
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([unverified]) },
-			{
-				method: "POST",
-				path: `/v1/webhooks/${String(unverified.id)}/resend_verification`,
-				body: { message: "ok" },
-			},
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "s3cret",
-			client: c,
-			now: later,
-		});
-		expect(result).toMatchObject({ action: "reused", verificationResent: true, deleted: [] });
+		const { fake, result } = ensure([listed(unverified), resend()], { now: later });
+		expect(await result).toMatchObject({ action: "reused", verificationResent: true, deleted: [] });
 		expect(fake.pending()).toEqual([]);
 	});
 
-	it("does not resend for a webhook created under a minute ago (its first code may be in flight)", async () => {
-		const unverified = { ...verifiedWebhook, verified: false, verified_at: null };
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([unverified]) },
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "s3cret",
-			client: c,
-			now: () => new Date(Date.parse(String(unverified.created_at)) + 30_000),
-		});
-		expect(result).toMatchObject({ action: "reused", verificationResent: false });
-		expect(fake.calls).toHaveLength(1);
-	});
-
-	it("treats a throttled resend as another instance having just asked (recorded refusal)", async () => {
-		const unverified = { ...verifiedWebhook, verified: false, verified_at: null };
-		const throttled = apiFixture("webhook-resend-throttled");
-		const { client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([unverified]) },
-			{
-				method: "POST",
-				path: `/v1/webhooks/${String(unverified.id)}/resend_verification`,
-				status: throttled.status,
-				body: throttled.body,
-			},
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "s3cret",
-			client: c,
-			now: later,
-		});
-		expect(result).toMatchObject({ action: "reused", verificationResent: false });
-	});
-
-	it("treats webhook_already_verified on resend as verified, and keeps the duplicates", async () => {
-		const unverified = { ...verifiedWebhook, verified: false, verified_at: null };
-		const duplicate = {
-			...unverified,
-			id: "wh_duplicate",
-			created_at: "2026-12-01T09:00:00.000Z",
-		};
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([duplicate, unverified]) },
-			{
-				method: "POST",
-				path: `/v1/webhooks/${String(unverified.id)}/resend_verification`,
-				status: 400,
-				body: { type: "webhook_already_verified", message: "Webhook is already verified" },
-			},
-		]);
-		const warnings: string[] = [];
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "s3cret",
-			client: c,
-			now: later,
-			logger: { info: () => {}, warn: (message) => warnings.push(message) },
-		});
-		expect(result).toMatchObject({
-			action: "reused",
-			webhook: { id: unverified.id, verified: true },
-			verificationResent: false,
-			deleted: [],
-			retained: ["wh_duplicate"],
-		});
-		expect(fake.pending()).toEqual([]);
-		expect(fake.calls.some((call) => call.method === "DELETE")).toBe(false);
-		expect(warnings.join(" ")).toContain("wh_duplicate");
-	});
-
-	it("keeps the other same-URL webhooks, reported as retained, while the reused one is unverified", async () => {
-		const unverified = { ...verifiedWebhook, verified: false, verified_at: null };
+	it("does not resend for a webhook created under a minute ago, and keeps the other same-URL webhooks as retained", async () => {
 		const older = { ...unverified, id: "wh_older", created_at: "2026-12-01T09:00:00.000Z" };
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([older, unverified]) },
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "s3cret",
-			client: c,
+		const { fake, result } = ensure([listed(older, unverified)], {
 			now: () => new Date(Date.parse(String(unverified.created_at)) + 30_000),
 		});
-		expect(result).toMatchObject({
+		expect(await result).toMatchObject({
 			action: "reused",
-			webhook: { id: unverified.id },
+			webhook: { id: oldId },
+			verificationResent: false,
 			deleted: [],
 			retained: ["wh_older"],
 		});
 		expect(fake.calls).toHaveLength(1);
 	});
 
-	it("still fails on other resend errors", async () => {
-		const unverified = { ...verifiedWebhook, verified: false, verified_at: null };
-		const { client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([unverified]) },
-			{
-				method: "POST",
-				path: `/v1/webhooks/${String(unverified.id)}/resend_verification`,
-				status: 401,
-				body: { type: "authentication_error", message: "Invalid authorization credentials" },
-			},
+	it("treats a throttled resend as another instance having just asked (recorded refusal)", async () => {
+		const throttled = apiFixture("webhook-resend-throttled");
+		const { result } = ensure([listed(unverified), resend(throttled.status, throttled.body)], {
+			now: later,
+		});
+		expect(await result).toMatchObject({ action: "reused", verificationResent: false });
+	});
+
+	it("treats webhook_already_verified on resend as verified, and keeps the duplicates", async () => {
+		const duplicate = { ...unverified, id: "wh_duplicate", created_at: "2026-12-01T09:00:00.000Z" };
+		const warnings: string[] = [];
+		const { fake, result } = ensure(
+			[
+				listed(duplicate, unverified),
+				resend(400, { type: "webhook_already_verified", message: "Webhook is already verified" }),
+			],
+			{ now: later, logger: { info: () => {}, warn: (message) => warnings.push(message) } },
+		);
+		expect(await result).toMatchObject({
+			action: "reused",
+			webhook: { id: oldId, verified: true },
+			verificationResent: false,
+			deleted: [],
+			retained: ["wh_duplicate"],
+		});
+		expect(sent(fake)).toEqual([
+			"GET /v1/webhooks?page=1",
+			`POST /v1/webhooks/${oldId}/resend_verification`,
 		]);
-		await expect(
-			ensureMoyasarWebhook({ url, sharedSecret: "s3cret", client: c, now: later }),
-		).rejects.toBeInstanceOf(PaymentProviderError);
+		expect(warnings.join(" ")).toContain("wh_duplicate");
+	});
+
+	it("still fails on other resend errors", async () => {
+		const { result } = ensure(
+			[
+				listed(unverified),
+				resend(401, { type: "authentication_error", message: "Invalid authorization credentials" }),
+			],
+			{ now: later },
+		);
+		await expect(result).rejects.toBeInstanceOf(PaymentProviderError);
 	});
 
 	it("reuses the newest verified webhook and keeps same-URL duplicates (a routine setup never deletes)", async () => {
 		const older = { ...verifiedWebhook, id: "wh_older", created_at: "2026-12-01T10:00:00.000Z" };
 		const unverifiedDuplicate = {
-			...verifiedWebhook,
+			...unverified,
 			id: "wh_unverified",
-			verified: false,
 			created_at: "2026-12-01T09:00:00.000Z",
 		};
-		const { fake, client: c } = client([
-			{
-				method: "GET",
-				path: "/v1/webhooks?page=1",
-				body: list([older, unverifiedDuplicate, verifiedWebhook]),
-			},
-		]);
-		const result = await ensureMoyasarWebhook({ url, sharedSecret: "s3cret", client: c });
-		expect(result).toMatchObject({
+		const { fake, result } = ensure([listed(older, unverifiedDuplicate, verifiedWebhook)]);
+		expect(await result).toMatchObject({
 			action: "reused",
-			webhook: { id: verifiedWebhook.id },
+			webhook: { id: oldId },
+			verificationResent: false,
 			deleted: [],
 			retained: ["wh_older", "wh_unverified"],
 		});
-		expect(fake.calls.map((call) => call.method)).toEqual(["GET"]);
-	});
-
-	it("keeps an old webhook a rotation could not delete in `retained` instead of failing", async () => {
-		const { client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([verifiedWebhook]) },
-			{ method: "POST", path: "/v1/webhooks", body: { ...verifiedWebhook, id: "wh_new" } },
-			{
-				method: "DELETE",
-				path: `/v1/webhooks/${String(verifiedWebhook.id)}`,
-				status: 403,
-				body: { type: "authentication_error", message: "Forbidden" },
-			},
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "rotated",
-			client: c,
-			recreate: true,
-		});
-		expect(result).toMatchObject({
-			action: "recreated",
-			deleted: [],
-			retained: [verifiedWebhook.id],
-		});
+		expect(fake.calls).toHaveLength(1);
 	});
 
 	it("supersedes a same-URL webhook that misses events: create and wait for verification, keeping the old one", async () => {
-		const partial = { ...verifiedWebhook, id: "wh_old", events: ["payment_paid"] };
 		// Recorded: Moyasar accepts a second webhook for the same URL, so create can come first.
-		const duplicate = apiBody<MoyasarWebhook>("webhook-created-duplicate-url");
-		const created = { ...duplicate, id: "wh_new", url, events, verified: false };
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([partial]) },
-			{ method: "POST", path: "/v1/webhooks", body: created },
-			{ method: "GET", path: "/v1/webhooks/wh_new", body: created },
-			{ method: "GET", path: "/v1/webhooks/wh_new", body: { ...created, verified: true } },
-			{ method: "DELETE", path: "/v1/webhooks/wh_old", body: apiBody("webhook-deleted") },
-		]);
-		const result = await ensureMoyasarWebhook({
+		const fresh = {
+			...apiBody<MoyasarWebhook>("webhook-created-duplicate-url"),
+			id: "wh_new",
 			url,
-			sharedSecret: "s3cret",
-			client: c,
-			sleep: noSleep,
-		});
-		expect(result).toMatchObject({
+			events,
+			verified: false,
+		};
+		const { fake, result } = ensure([
+			listed(partial),
+			created(fresh),
+			read(fresh),
+			read({ ...fresh, verified: true }),
+		]);
+		expect(await result).toMatchObject({
 			action: "recreated",
 			webhook: { id: "wh_new", verified: true },
 			deleted: [],
 			retained: ["wh_old"],
 		});
-		expect(fake.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+		expect(sent(fake)).toEqual([
 			"GET /v1/webhooks?page=1",
 			"POST /v1/webhooks",
 			"GET /v1/webhooks/wh_new",
@@ -595,40 +525,26 @@ describe("ensureMoyasarWebhook", () => {
 	});
 
 	it("keeps the superseded webhook even when Moyasar creates the new one verified", async () => {
-		const partial = { ...verifiedWebhook, id: "wh_old", events: ["payment_paid"] };
-		const created = { ...verifiedWebhook, id: "wh_new", events, verified: true };
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([partial]) },
-			{ method: "POST", path: "/v1/webhooks", body: created },
+		const { fake, result } = ensure([
+			listed(partial),
+			created({ ...verifiedWebhook, id: "wh_new", events, verified: true }),
 		]);
-		const sleep = async () => {
-			throw new Error("must not wait for a webhook that is already verified");
-		};
-		const result = await ensureMoyasarWebhook({ url, sharedSecret: "s3cret", client: c, sleep });
-		expect(result).toMatchObject({ action: "recreated", deleted: [], retained: ["wh_old"] });
-		expect(fake.calls.map((call) => call.method)).toEqual(["GET", "POST"]);
+		expect(await result).toMatchObject({ action: "recreated", deleted: [], retained: ["wh_old"] });
+		expect(methods(fake)).toEqual(["GET", "POST"]);
 	});
 
 	it("keeps the old webhook when the replacement is not verified in time", async () => {
-		const partial = { ...verifiedWebhook, id: "wh_old", events: ["payment_paid"] };
-		const created = { ...verifiedWebhook, id: "wh_new", verified: false };
 		const sleeps: number[] = [];
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([partial]) },
-			{ method: "POST", path: "/v1/webhooks", body: created },
-			{ method: "GET", path: "/v1/webhooks/wh_new", body: created },
-			{ method: "GET", path: "/v1/webhooks/wh_new", status: 404, body: {} },
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "s3cret",
-			client: c,
-			verificationTimeoutMs: 1_500,
-			sleep: async (ms) => {
-				sleeps.push(ms);
+		const { fake, result } = ensure(
+			[listed(partial), created(replacement), read(replacement), read({}, 404)],
+			{
+				verificationTimeoutMs: 1_500,
+				sleep: async (ms) => {
+					sleeps.push(ms);
+				},
 			},
-		});
-		expect(result).toMatchObject({
+		);
+		expect(await result).toMatchObject({
 			action: "recreated",
 			webhook: { id: "wh_new" },
 			deleted: [],
@@ -636,156 +552,193 @@ describe("ensureMoyasarWebhook", () => {
 		});
 		// The first read comes before any sleep: unverified, one pause, then the 404 ends the wait.
 		expect(sleeps).toEqual([1_000]);
-		expect(fake.calls.some((call) => call.method === "DELETE")).toBe(false);
+		expect(methods(fake)).not.toContain("DELETE");
 	});
 
 	it("leaves the old webhook untouched when the create fails", async () => {
-		const partial = { ...verifiedWebhook, id: "wh_old", events: ["payment_paid"] };
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([partial]) },
-			{
-				method: "POST",
-				path: "/v1/webhooks",
-				status: 400,
-				body: { type: "validation_error", message: "Data validation failed" },
-			},
+		const { fake, result } = ensure([
+			listed(partial),
+			route(
+				"POST",
+				"/v1/webhooks",
+				{ type: "validation_error", message: "Data validation failed" },
+				400,
+			),
 		]);
-		await expect(
-			ensureMoyasarWebhook({ url, sharedSecret: "s3cret", client: c, sleep: noSleep }),
-		).rejects.toBeInstanceOf(PaymentProviderError);
-		expect(fake.calls.some((call) => call.method === "DELETE")).toBe(false);
+		await expect(result).rejects.toBeInstanceOf(PaymentProviderError);
+		expect(methods(fake)).toEqual(["GET", "POST"]);
 	});
 
 	it("recreates on request, e.g. after rotating the secret: create first, then delete the old ones", async () => {
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([verifiedWebhook]) },
-			{ method: "POST", path: "/v1/webhooks", body: { ...verifiedWebhook, id: "wh_new" } },
-			{
-				method: "DELETE",
-				path: `/v1/webhooks/${String(verifiedWebhook.id)}`,
-				body: apiBody("webhook-deleted"),
-			},
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "rotated",
-			client: c,
-			recreate: true,
-		});
-		expect(result).toMatchObject({ action: "recreated", deleted: [verifiedWebhook.id] });
-		expect(fake.calls.map((call) => call.method)).toEqual(["GET", "POST", "DELETE"]);
+		const { fake, result } = ensure(
+			[listed(verifiedWebhook), created({ ...verifiedWebhook, id: "wh_new" }), deleted(oldId)],
+			{ sharedSecret: "rotated", recreate: true },
+		);
+		expect(await result).toMatchObject({ action: "recreated", deleted: [oldId] });
+		expect(methods(fake)).toEqual(["GET", "POST", "DELETE"]);
 		expect(fake.calls[1]?.body).toMatchObject({ shared_secret: "rotated" });
 	});
 
 	it("rotates in order: create, wait for verification, then delete only the webhooks listed before", async () => {
-		const created = { ...verifiedWebhook, id: "wh_new", verified: false };
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([verifiedWebhook]) },
-			{ method: "POST", path: "/v1/webhooks", body: created },
-			{ method: "GET", path: "/v1/webhooks/wh_new", body: created },
-			{ method: "GET", path: "/v1/webhooks/wh_new", body: { ...created, verified: true } },
-			{
-				method: "DELETE",
-				path: `/v1/webhooks/${String(verifiedWebhook.id)}`,
-				body: apiBody("webhook-deleted"),
-			},
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "rotated",
-			client: c,
-			recreate: true,
-			sleep: noSleep,
-		});
-		expect(result).toMatchObject({
+		const { fake, result } = ensure(
+			[
+				listed(verifiedWebhook),
+				created(replacement),
+				read(replacement),
+				read({ ...replacement, verified: true }),
+				deleted(oldId),
+			],
+			{ recreate: true },
+		);
+		expect(await result).toMatchObject({
 			action: "recreated",
 			webhook: { id: "wh_new", verified: true },
-			deleted: [verifiedWebhook.id],
+			deleted: [oldId],
 			retained: [],
 		});
-		expect(fake.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+		expect(sent(fake)).toEqual([
 			"GET /v1/webhooks?page=1",
 			"POST /v1/webhooks",
 			"GET /v1/webhooks/wh_new",
 			"GET /v1/webhooks/wh_new",
-			`DELETE /v1/webhooks/${String(verifiedWebhook.id)}`,
+			`DELETE /v1/webhooks/${oldId}`,
 		]);
 	});
 
 	it("deletes nothing on rotation when the new webhook is not verified in time, and says so", async () => {
-		const created = { ...verifiedWebhook, id: "wh_new", verified: false };
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([verifiedWebhook]) },
-			{ method: "POST", path: "/v1/webhooks", body: created },
-			{ method: "GET", path: "/v1/webhooks/wh_new", body: created },
-			{ method: "GET", path: "/v1/webhooks/wh_new", body: created },
-		]);
 		const warnings: string[] = [];
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "rotated",
-			client: c,
-			recreate: true,
-			verificationTimeoutMs: 2_000,
-			sleep: noSleep,
-			logger: { info: () => {}, warn: (message) => warnings.push(message) },
-		});
-		expect(result).toMatchObject({
+		const { fake, result } = ensure(
+			[
+				listed(verifiedWebhook),
+				created(replacement),
+				read(replacement),
+				read(replacement),
+				read(replacement),
+			],
+			{
+				recreate: true,
+				verificationTimeoutMs: 2_000,
+				logger: { info: () => {}, warn: (message) => warnings.push(message) },
+			},
+		);
+		expect(await result).toMatchObject({
 			action: "recreated",
 			webhook: { id: "wh_new", verified: false },
 			deleted: [],
-			retained: [verifiedWebhook.id],
+			retained: [oldId],
 		});
-		expect(fake.calls.some((call) => call.method === "DELETE")).toBe(false);
+		expect(methods(fake)).not.toContain("DELETE");
 		expect(warnings.join(" ")).toContain("deleted nothing");
 	});
 
+	it("keeps polling past a read that fails for now, and deletes once the replacement verifies", async () => {
+		const failed: FakeRoute = route("GET", "/v1/webhooks/wh_new", new TypeError("fetch failed"));
+		const { fake, result } = ensure(
+			[
+				listed(verifiedWebhook),
+				created(replacement),
+				failed,
+				failed,
+				failed,
+				read({ ...replacement, verified: true }),
+				deleted(oldId),
+			],
+			{ recreate: true },
+		);
+		expect(await result).toMatchObject({ deleted: [oldId], retained: [] });
+		expect(fake.pending()).toEqual([]);
+	});
+
 	it("stops waiting and deletes nothing when the rotation's new webhook can no longer be read", async () => {
-		const created = { ...verifiedWebhook, id: "wh_new", verified: false };
 		const sleeps: number[] = [];
-		const { fake, client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([verifiedWebhook]) },
-			{ method: "POST", path: "/v1/webhooks", body: created },
+		const { fake, result } = ensure(
+			[
+				listed(verifiedWebhook),
+				created(replacement),
+				read({ type: "record_not_found", message: "Object not found" }, 404),
+			],
 			{
-				method: "GET",
-				path: "/v1/webhooks/wh_new",
-				status: 404,
-				body: { type: "record_not_found", message: "Object not found" },
+				recreate: true,
+				sleep: async (ms) => {
+					sleeps.push(ms);
+				},
 			},
-		]);
-		const result = await ensureMoyasarWebhook({
-			url,
-			sharedSecret: "rotated",
-			client: c,
-			recreate: true,
-			sleep: async (ms) => {
-				sleeps.push(ms);
-			},
-		});
-		expect(result).toMatchObject({ deleted: [], retained: [verifiedWebhook.id] });
+		);
+		expect(await result).toMatchObject({ deleted: [], retained: [oldId] });
 		// The first read comes before any sleep, and its 404 ends the wait.
 		expect(sleeps).toEqual([]);
-		expect(fake.calls.some((call) => call.method === "DELETE")).toBe(false);
+		expect(methods(fake)).not.toContain("DELETE");
+	});
+
+	it("counts a rotation's 404 deletes as deleted and keeps a webhook whose delete is refused", async () => {
+		const { result } = ensure(
+			[
+				listed(
+					...["wh_gone", "wh_missing", "wh_refused"].map((id) => ({ ...verifiedWebhook, id })),
+				),
+				created({ ...verifiedWebhook, id: "wh_new" }),
+				deleted("wh_gone", 404, { type: "record_not_found", message: "Not found" }),
+				deleted("wh_missing", 404, {}),
+				deleted("wh_refused", 403, { type: "authentication_error", message: "Forbidden" }),
+			],
+			{ recreate: true },
+		);
+		expect(await result).toMatchObject({
+			action: "recreated",
+			deleted: ["wh_gone", "wh_missing"],
+			retained: ["wh_refused"],
+		});
 	});
 
 	it("follows pagination", async () => {
-		const { client: c } = client([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([], 2) },
-			{ method: "GET", path: "/v1/webhooks?page=2", body: list([verifiedWebhook], null, 2) },
+		const { result } = ensure([
+			route("GET", "/v1/webhooks?page=1", list([], 2)),
+			route("GET", "/v1/webhooks?page=2", list([verifiedWebhook], null, 2)),
 		]);
-		const result = await ensureMoyasarWebhook({ url, sharedSecret: "s3cret", client: c });
-		expect(result.action).toBe("reused");
+		expect((await result).action).toBe("reused");
+	});
+
+	it("reads a listing without pagination meta as one page", async () => {
+		const { fake, result } = ensure([
+			route("GET", "/v1/webhooks?page=1", { webhooks: [verifiedWebhook] }),
+		]);
+		expect((await result).action).toBe("reused");
+		expect(fake.calls).toHaveLength(1);
+	});
+
+	it.each(
+		named([
+			{
+				name: "a list that ends early",
+				pages: [{ current_page: 1, next_page: null, total_pages: 2 }],
+				error: /page 1 names no next page, but reports 2 pages/,
+			},
+			{
+				name: "a list that jumps over a page",
+				pages: [{ current_page: 1, next_page: 3, total_pages: 3 }],
+				error: /webhook listing is incomplete: page 1 names page 3/,
+			},
+			{
+				name: "a page that answers as another page",
+				pages: [
+					{ current_page: 1, next_page: 2 },
+					{ current_page: 3, next_page: null },
+				],
+				error: /webhook listing is incomplete: asked for page 2, got page 3/,
+			},
+		]),
+	)("creates no webhook on %s", async (_, { pages, error }) => {
+		const { fake, result } = ensure(
+			pages.map((meta, index) =>
+				route("GET", `/v1/webhooks?page=${index + 1}`, { webhooks: [], meta }),
+			),
+		);
+		await expect(result).rejects.toThrow(error);
+		expect(methods(fake)).not.toContain("POST");
 	});
 
 	it("passes custom events and builds its own client from a secret key", async () => {
-		const fake = fakeFetch([
-			{ method: "GET", path: "/v1/webhooks?page=1", body: list([]) },
-			{
-				method: "POST",
-				path: "/v1/webhooks",
-				body: { ...verifiedWebhook, events: ["payment_paid"] },
-			},
-		]);
+		const fake = fakeFetch([listed(), created({ ...verifiedWebhook, events: ["payment_paid"] })]);
 		await ensureMoyasarWebhook({
 			url,
 			sharedSecret: "s3cret",
@@ -814,97 +767,68 @@ describe("ensureMoyasarWebhook", () => {
 		await expect(ensureMoyasarWebhook(options)).rejects.toThrow(message);
 	});
 
-	/** A client whose webhook calls are spies; only `listWebhooks` answers until a test mocks more. */
-	function spied(listed: MoyasarWebhook[] = [verifiedWebhook], meta?: MoyasarWebhookList["meta"]) {
-		const { client: c } = client([]);
-		vi.spyOn(c, "listWebhooks").mockResolvedValue({ webhooks: listed, meta });
-		return c;
-	}
-
 	describe("rotation deadline", () => {
-		const replacement = { ...verifiedWebhook, id: "wh_new", verified: false };
+		const verified = { ...replacement, verified: true };
 
-		function rotation(read: () => Promise<MoyasarWebhook>) {
-			const c = spied();
-			vi.spyOn(c, "createWebhook").mockResolvedValue(replacement);
-			const get = vi.spyOn(c, "getWebhook").mockImplementation(read);
-			const remove = vi.spyOn(c, "deleteWebhook").mockResolvedValue(undefined);
-			return { c, get, remove };
+		/** A rotation whose reads of the replacement answer `reads` in turn, each after `beforeRead`. */
+		function rotation(reads: MoyasarWebhook[], beforeRead: () => unknown = () => {}) {
+			const { fake, client } = routed(
+				[
+					listed(verifiedWebhook),
+					created(replacement),
+					...reads.map((body) => read(body)),
+					deleted(oldId),
+				],
+				(requested) => (requested.endsWith("/v1/webhooks/wh_new") ? beforeRead() : undefined),
+			);
+			const run = (options: Partial<EnsureMoyasarWebhookOptions>) =>
+				ensureMoyasarWebhook({ client, url, sharedSecret: "new", recreate: true, ...options });
+			return { fake, run };
 		}
 
 		/** A clock that only moves when a read or a sleep spends time. */
 		function clock() {
-			const state = { elapsed: 0 };
+			let elapsed = 0;
+			const spend = (ms: number) => {
+				elapsed += ms;
+			};
 			return {
-				state,
-				now: () => new Date(2_000_000_000_000 + state.elapsed),
-				sleep: async (ms: number) => {
-					state.elapsed += ms;
-				},
+				spend,
+				now: () => new Date(2_000_000_000_000 + elapsed),
+				sleep: async (ms: number) => spend(ms),
 			};
 		}
 
 		it("still deletes once the replacement verifies within the deadline, reads included", async () => {
 			const time = clock();
-			const { c, remove } = rotation(async () => {
-				time.state.elapsed += 400;
-				return { ...replacement, verified: time.state.elapsed > 1000 };
-			});
-			const result = await ensureMoyasarWebhook({
-				client: c,
-				url,
-				sharedSecret: "new",
-				recreate: true,
-				verificationTimeoutMs: 3000,
-				now: time.now,
-				sleep: time.sleep,
-			});
-			expect(remove).toHaveBeenCalledWith(verifiedWebhook.id);
-			expect(result.deleted).toEqual([verifiedWebhook.id]);
+			const { run } = rotation([replacement, verified], () => time.spend(400));
+			const result = await run({ verificationTimeoutMs: 3000, now: time.now, sleep: time.sleep });
+			expect(result.deleted).toEqual([oldId]);
 		});
 
 		it("deletes nothing when the verified read itself returns after the deadline", async () => {
 			const time = clock();
-			const { c, remove } = rotation(async () => {
-				time.state.elapsed += 5000;
-				return { ...replacement, verified: true };
-			});
-			const result = await ensureMoyasarWebhook({
-				client: c,
-				url,
-				sharedSecret: "new",
-				recreate: true,
-				verificationTimeoutMs: 3000,
-				now: time.now,
-				sleep: time.sleep,
-			});
-			expect(remove).not.toHaveBeenCalled();
-			expect(result.retained).toEqual([verifiedWebhook.id]);
+			const { run } = rotation([verified], () => time.spend(5000));
+			const result = await run({ verificationTimeoutMs: 3000, now: time.now, sleep: time.sleep });
+			expect(result).toMatchObject({ deleted: [], retained: [oldId] });
 		});
 
 		it("bounds rotation wait when the last webhook read is still in flight", async () => {
 			vi.useFakeTimers();
 			try {
-				const { c, remove } = rotation(async () => {
-					await new Promise((resolve) => setTimeout(resolve, 6000));
-					return { ...replacement, verified: true };
-				});
+				const { run } = rotation(
+					[verified],
+					() => new Promise((resolve) => setTimeout(resolve, 6000)),
+				);
 				let finished = false;
-				const run = ensureMoyasarWebhook({
-					client: c,
-					url,
-					recreate: true,
-					sharedSecret: "new",
-					verificationTimeoutMs: 2000,
-				}).then((result) => {
+				const done = run({ verificationTimeoutMs: 2000 }).then((result) => {
 					finished = true;
 					return result;
 				});
 				await vi.advanceTimersByTimeAsync(2001);
 				const finishedAtDeadline = finished;
 				await vi.advanceTimersByTimeAsync(6000);
-				expect((await run).retained).toContain(verifiedWebhook.id);
-				expect(remove).not.toHaveBeenCalled();
+				expect(await done).toMatchObject({ deleted: [], retained: [oldId] });
 				expect(finishedAtDeadline).toBe(true);
 			} finally {
 				vi.useRealTimers();
@@ -914,239 +838,169 @@ describe("ensureMoyasarWebhook", () => {
 		it("a positive half-second verification wait checks a replacement that verified after create", async () => {
 			vi.useFakeTimers();
 			try {
-				const { c, get } = rotation(async () => ({ ...replacement, verified: true }));
-				const run = ensureMoyasarWebhook({
-					client: c,
-					url,
-					recreate: true,
-					verificationTimeoutMs: 500,
-					sharedSecret: "fixture-only",
-				});
+				const { run } = rotation([verified]);
+				const done = run({ verificationTimeoutMs: 500 });
 				await vi.advanceTimersByTimeAsync(500);
-				const result = await run;
-				expect(get).toHaveBeenCalled();
-				expect(result.deleted).toEqual([verifiedWebhook.id]);
+				expect((await done).deleted).toEqual([oldId]);
 			} finally {
 				vi.useRealTimers();
 			}
 		});
 
 		it("makes no verification read for a zero budget", async () => {
-			const { c, get, remove } = rotation(async () => ({ ...replacement, verified: true }));
-			const result = await ensureMoyasarWebhook({
-				client: c,
-				url,
-				recreate: true,
-				verificationTimeoutMs: 0,
-				sharedSecret: "fixture-only",
+			const { fake, run } = rotation([verified]);
+			expect(await run({ verificationTimeoutMs: 0 })).toMatchObject({
+				deleted: [],
+				retained: [oldId],
 			});
-			expect(get).not.toHaveBeenCalled();
-			expect(remove).not.toHaveBeenCalled();
-			expect(result.retained).toEqual([verifiedWebhook.id]);
+			expect(sent(fake)).not.toContain("GET /v1/webhooks/wh_new");
 		});
 	});
 
 	describe("setup and rotation interleave safely", () => {
-		/** Webhooks held in a map that list, delete and read share, so concurrent calls see each other. */
-		function stateful() {
-			const { client: c } = client([]);
-			const webhooks = new Map([[verifiedWebhook.id, verifiedWebhook]]);
-			vi.spyOn(c, "listWebhooks").mockImplementation(async () => ({
-				webhooks: [...webhooks.values()],
-				meta: { current_page: 1, next_page: null },
-			}));
-			vi.spyOn(c, "deleteWebhook").mockImplementation(async (id) => {
-				webhooks.delete(id);
+		/** An account whose list, read and delete share one map, so concurrent calls see each other. */
+		function account(onCreate: (webhooks: Map<string, MoyasarWebhook>) => Promise<MoyasarWebhook>) {
+			const webhooks = new Map([[oldId, verifiedWebhook]]);
+			const client = new MoyasarClient({
+				secretKey: TEST_SECRET_KEY,
+				baseUrl: BASE_URL,
+				fetch: async (input, init) => {
+					const method = init?.method ?? "GET";
+					const id = new URL(String(input)).pathname.split("/")[3];
+					if (method === "POST") return Response.json(await onCreate(webhooks));
+					if (!id) return Response.json(list([...webhooks.values()]));
+					if (method === "DELETE") {
+						webhooks.delete(id);
+						return Response.json(apiBody("webhook-deleted"));
+					}
+					const webhook = webhooks.get(id);
+					return webhook
+						? Response.json(webhook)
+						: Response.json(
+								{ type: "record_not_found", message: "Object not found" },
+								{ status: 404 },
+							);
+				},
 			});
-			vi.spyOn(c, "getWebhook").mockImplementation(async (id) => {
-				const webhook = webhooks.get(id);
-				if (!webhook) {
-					throw new PaymentProviderError("moyasar", "moyasar: Object not found", { status: 404 });
-				}
-				return webhook;
-			});
-			return { c, webhooks };
+			return { client, webhooks };
 		}
 
 		it("ends with only the rotation's webhook once it verifies, while the overlapping boot deletes nothing", async () => {
-			const { c, webhooks } = stateful();
 			const next = { ...verifiedWebhook, id: "wh_next", verified: false };
-			const options = { client: c, url, sharedSecret: "new-secret" };
-			let boot: Awaited<ReturnType<typeof ensureMoyasarWebhook>> | undefined;
-			vi.spyOn(c, "createWebhook").mockImplementation(async () => {
+			let boot: EnsureMoyasarWebhookResult | undefined;
+			const { client, webhooks } = account(async (webhooks) => {
 				webhooks.set(next.id, { ...next, created_at: new Date().toISOString() });
-				boot = await ensureMoyasarWebhook(options);
+				boot = await ensureMoyasarWebhook({ client, url, sharedSecret: "new-secret" });
 				// The engine's handshake verifies the new webhook while the rotation waits.
 				webhooks.set(next.id, { ...next, verified: true });
 				return next;
 			});
-			const result = await ensureMoyasarWebhook({ ...options, recreate: true, sleep: noSleep });
-			expect(boot).toMatchObject({
-				action: "reused",
-				webhook: { id: verifiedWebhook.id },
-				deleted: [],
-				retained: [next.id],
-			});
-			expect(result).toMatchObject({
-				webhook: { id: next.id },
-				deleted: [verifiedWebhook.id],
-				retained: [],
-			});
-			expect([...webhooks.keys()]).toEqual([next.id]);
-		});
-
-		it("leaves a verified webhook when two rotations overlap", async () => {
-			const { c, webhooks } = stateful();
-			const first = { ...verifiedWebhook, id: "wh_first", verified: false };
-			const second = { ...verifiedWebhook, id: "wh_second", verified: true };
-			const options = {
-				client: c,
+			const result = await ensureMoyasarWebhook({
+				client,
 				url,
 				sharedSecret: "new-secret",
 				recreate: true,
 				sleep: noSleep,
-			};
-			vi.spyOn(c, "createWebhook")
-				.mockImplementationOnce(async () => {
-					webhooks.set(first.id, {
-						...first,
-						created_at: new Date(Date.now() - 1000).toISOString(),
-					});
-					// A second rotation lists the first one's new webhook and replaces it.
-					await ensureMoyasarWebhook(options);
-					return first;
-				})
-				.mockImplementationOnce(async () => {
+			});
+			expect(boot).toMatchObject({
+				action: "reused",
+				webhook: { id: oldId },
+				deleted: [],
+				retained: [next.id],
+			});
+			expect(result).toMatchObject({ webhook: { id: next.id }, deleted: [oldId], retained: [] });
+			expect([...webhooks.keys()]).toEqual([next.id]);
+		});
+
+		it("leaves a verified webhook when two rotations overlap", async () => {
+			const first = { ...verifiedWebhook, id: "wh_first", verified: false };
+			const second = { ...verifiedWebhook, id: "wh_second", verified: true };
+			const options = { url, sharedSecret: "new-secret", recreate: true, sleep: noSleep };
+			let creates = 0;
+			const { client, webhooks } = account(async (webhooks) => {
+				if (creates++ > 0) {
 					webhooks.set(second.id, { ...second, created_at: new Date().toISOString() });
 					return second;
-				});
-			const result = await ensureMoyasarWebhook(options);
+				}
+				webhooks.set(first.id, { ...first, created_at: new Date(Date.now() - 1000).toISOString() });
+				// A second rotation lists the first one's new webhook and replaces it.
+				await ensureMoyasarWebhook({ client, ...options });
+				return first;
+			});
+			const result = await ensureMoyasarWebhook({ client, ...options });
 			// The first rotation's webhook is gone, so it stops waiting and deletes nothing more.
 			expect(result).toMatchObject({ webhook: { id: first.id }, deleted: [] });
 			expect([...webhooks.keys()]).toEqual([second.id]);
 			expect(webhooks.get(second.id)?.verified).toBe(true);
-		});
-
-		it("reports the 404 webhook as deleted and keeps a refused one", async () => {
-			const gone = { ...verifiedWebhook, id: "wh_gone" };
-			const missing = { ...verifiedWebhook, id: "wh_missing" };
-			const refused = { ...verifiedWebhook, id: "wh_refused" };
-			const c = spied([gone, missing, refused]);
-			vi.spyOn(c, "createWebhook").mockResolvedValue({ ...verifiedWebhook, id: "wh_new" });
-			vi.spyOn(c, "deleteWebhook").mockImplementation(async (id) => {
-				if (id === gone.id) {
-					throw new PaymentProviderError("moyasar", "Not found", {
-						status: 404,
-						providerCode: "record_not_found",
-					});
-				}
-				if (id === missing.id)
-					throw new PaymentProviderError("moyasar", "Not found", { status: 404 });
-				throw new PaymentProviderError("moyasar", "Forbidden", { status: 403 });
-			});
-			const result = await ensureMoyasarWebhook({
-				client: c,
-				url,
-				sharedSecret: "new",
-				recreate: true,
-			});
-			expect(result.deleted).toEqual([gone.id, missing.id]);
-			expect(result.retained).toEqual([refused.id]);
-		});
-	});
-
-	describe("listing pages", () => {
-		it("keeps Moyasar setup from creating a webhook on a prematurely terminal list", async () => {
-			const c = spied([], { current_page: 1, next_page: null, total_pages: 2 });
-			const create = vi.spyOn(c, "createWebhook");
-			await expect(
-				ensureMoyasarWebhook({ client: c, url, sharedSecret: "review" }),
-			).rejects.toThrow(/page 1 names no next page, but reports 2 pages/);
-			expect(create).not.toHaveBeenCalled();
-		});
-
-		it("refuses a webhook listing that jumps over a page", async () => {
-			const c = spied([], { current_page: 1, next_page: 3, total_pages: 3 });
-			const create = vi.spyOn(c, "createWebhook");
-			await expect(
-				ensureMoyasarWebhook({ client: c, url, sharedSecret: "review" }),
-			).rejects.toThrow(/webhook listing is incomplete: page 1 names page 3/);
-			expect(create).not.toHaveBeenCalled();
-		});
-
-		it("does not create a webhook when a listing page answers as another page", async () => {
-			const c = spied([]);
-			vi.spyOn(c, "listWebhooks")
-				.mockResolvedValueOnce({ webhooks: [], meta: { current_page: 1, next_page: 2 } })
-				.mockResolvedValueOnce({ webhooks: [], meta: { current_page: 3, next_page: null } });
-			const create = vi.spyOn(c, "createWebhook");
-			await expect(ensureMoyasarWebhook({ client: c, url, sharedSecret: "test" })).rejects.toThrow(
-				/webhook listing is incomplete: asked for page 2, got page 3/,
-			);
-			expect(create).not.toHaveBeenCalled();
 		});
 	});
 
 	describe("a replacement must be the webhook requested before old ones go", () => {
 		const current = { ...verifiedWebhook, events: ["payment_failed"] };
 
-		it("deletes nothing on recreate when the create answers for another URL", async () => {
-			const c = spied([current]);
-			vi.spyOn(c, "createWebhook").mockResolvedValue({
-				...current,
-				id: "other",
-				url: "https://other.invalid/hook",
-				events: ["payment_paid"],
-			});
-			const remove = vi.spyOn(c, "deleteWebhook");
-			await expect(
-				ensureMoyasarWebhook({
-					client: c,
-					url,
-					events: ["payment_paid"],
-					sharedSecret: "rotated",
+		it.each(
+			named([
+				{
+					name: "answers for another URL",
+					answer: {
+						...current,
+						id: "other",
+						url: "https://other.invalid/hook",
+						events: ["payment_paid"],
+					},
 					recreate: true,
-				}),
-			).rejects.toThrow(/not the one requested \(it is registered for another URL\)/);
-			expect(remove).not.toHaveBeenCalled();
-		});
-
-		it("deletes nothing when the create reuses the old webhook's ID or misses an event", async () => {
-			for (const answer of [
-				{ ...current, events: ["payment_paid"], verified: true },
-				{ ...current, id: "fresh", events: ["payment_failed"], verified: true },
-				{ ...current, id: "fresh", http_method: "put", events: ["payment_paid"], verified: true },
-			]) {
-				const c = spied([current]);
-				vi.spyOn(c, "createWebhook").mockResolvedValue(answer);
-				const remove = vi.spyOn(c, "deleteWebhook");
-				await expect(
-					ensureMoyasarWebhook({ client: c, url, events: ["payment_paid"], sharedSecret: "test" }),
-				).rejects.toThrow(/not the one requested/);
-				expect(remove).not.toHaveBeenCalled();
-			}
+					mismatch: "it is registered for another URL",
+				},
+				{
+					name: "reuses the old webhook's ID",
+					answer: { ...current, events: ["payment_paid"], verified: true },
+					recreate: false,
+					mismatch: `its ID ${current.id} is an existing webhook's`,
+				},
+				{
+					name: "misses an event",
+					answer: { ...current, id: "fresh", events: ["payment_failed"], verified: true },
+					recreate: false,
+					mismatch: "it does not cover payment_paid",
+				},
+				{
+					name: "uses another HTTP method",
+					answer: {
+						...current,
+						id: "fresh",
+						http_method: "put",
+						events: ["payment_paid"],
+						verified: true,
+					},
+					recreate: false,
+					mismatch: "it uses HTTP put, not POST",
+				},
+			]),
+		)("deletes nothing when the create %s", async (_, { answer, recreate, mismatch }) => {
+			const { fake, result } = ensure([listed(current), created(answer)], {
+				events: ["payment_paid"],
+				recreate,
+			});
+			await expect(result).rejects.toThrow(
+				`the webhook create answered with a webhook that is not the one requested (${mismatch}); no webhook was deleted`,
+			);
+			expect(methods(fake)).not.toContain("DELETE");
 		});
 
 		it("deletes nothing when the verification read describes another webhook", async () => {
-			const c = spied([current]);
-			const created = { ...current, id: "fresh", events: ["payment_paid"], verified: false };
-			vi.spyOn(c, "createWebhook").mockResolvedValue(created);
-			vi.spyOn(c, "getWebhook").mockResolvedValue({
-				...created,
-				url: "https://other.invalid/hook",
-				verified: true,
-			});
-			const remove = vi.spyOn(c, "deleteWebhook");
-			await expect(
-				ensureMoyasarWebhook({
-					client: c,
-					url,
-					events: ["payment_paid"],
-					sharedSecret: "test",
-					sleep: noSleep,
-				}),
-			).rejects.toThrow(/verification read answered with a webhook that is not the one requested/);
-			expect(remove).not.toHaveBeenCalled();
+			const fresh = { ...current, id: "fresh", events: ["payment_paid"], verified: false };
+			const { fake, result } = ensure(
+				[
+					listed(current),
+					created(fresh),
+					read({ ...fresh, url: "https://other.invalid/hook", verified: true }, 200, "fresh"),
+				],
+				{ events: ["payment_paid"] },
+			);
+			await expect(result).rejects.toThrow(
+				/verification read answered with a webhook that is not the one requested/,
+			);
+			expect(methods(fake)).not.toContain("DELETE");
 		});
 	});
 });

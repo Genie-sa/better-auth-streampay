@@ -30,6 +30,7 @@ import {
 	type FakeProviderOptions,
 	type Instance,
 	makeInstance,
+	refundOp,
 	sar,
 	settledCheckout,
 } from "../_harness";
@@ -43,23 +44,27 @@ import {
 	withOwnKey,
 } from "../providers/tap/helpers";
 
-const row = (t: Instance) => t.orderRow() as unknown as OrderRecord;
-const refund = (
-	id: string,
-	amountMinor: number,
-	extra: Partial<PaymentMoneyOperation> = {},
-): PaymentMoneyOperation => ({
-	id,
-	kind: "refunded",
-	currency: "SAR",
-	amountMinor,
-	state: "succeeded",
-	...extra,
-});
 const openRefunds = async (t: Instance, id: string) =>
 	((await t.admin(id)).body.openRefunds as PaymentOrderOpenRefund[] | undefined) ?? [];
 
-/** A fake-provider order the engine learned through the payer's return. */
+/** Replaces the next provider read with the gateway's answer changed by `change`. */
+function nextRead(
+	t: Instance,
+	change: Partial<PaymentOrderState> | ((state: PaymentOrderState) => Partial<PaymentOrderState>),
+) {
+	t.gateway.snapshotOverrides.push((state) => ({
+		...state,
+		...(typeof change === "function" ? change(state) : change),
+	}));
+}
+const UNLISTED_9000 = { refundedAmountMinor: 9000, incomplete: "refund page unavailable" };
+const listedRefunds = (state: PaymentOrderState, keep: (op: PaymentMoneyOperation) => boolean) =>
+	state.operations?.filter((op) => op.kind !== "refunded" || keep(op)) ?? [];
+const hideChargeRefunds = (api: TapApi) =>
+	api.patch((charge) => {
+		delete charge.refunds;
+	});
+
 async function settled(fake: FakeProviderOptions = {}) {
 	const t = await makeInstance({ fake });
 	const { providerOrderId: id } = await settledCheckout(t);
@@ -67,7 +72,7 @@ async function settled(fake: FakeProviderOptions = {}) {
 	return { t, id, admin, ops: t.gateway.order(id).operations };
 }
 
-/** Direct reconcile passes over statements the test builds: the paid order plus the given refunds. */
+/** Direct reconcile passes over statements the test builds: the paid order plus these refunds. */
 async function statements() {
 	const t = await makeInstance();
 	const { providerOrderId: id } = await settledCheckout(t);
@@ -84,14 +89,7 @@ async function statements() {
 	const fetch = vi.spyOn(provider, "fetchOrder");
 	const detail = vi.spyOn(provider, "fetchRefund");
 	const pass = () =>
-		reconcileOrder(
-			ctx,
-			{ callbacks: undefined },
-			provider,
-			structuredClone(t.orderRow()) as unknown as OrderRecord,
-			id,
-		);
-	/** Starts a pass whose read answers only when the returned function runs. */
+		reconcileOrder(ctx, { callbacks: undefined }, provider, structuredClone(t.record()), id);
 	async function delayPass(answer: PaymentOrderState) {
 		const reading = deferred();
 		const release = deferred();
@@ -113,7 +111,7 @@ async function statements() {
 	return { t, statement, fetch, detail, pass, delayPass, open, admin };
 }
 const receipt = (amountMinor: number, state: PaymentRefundState = "succeeded") =>
-	refund("receipt", amountMinor, { state });
+	refundOp("receipt", amountMinor, { state });
 
 const PHANTOM = "re_TS00A0000000000Fake0000000";
 const refundReads = (api: TapApi) =>
@@ -124,7 +122,7 @@ it("one rewritten list books no phantom, owes no callback, and the clean read ne
 	const a = api.refundOnProvider(0.1);
 	api.refundOnProvider(0.2);
 	expect((await admin("reconcile")).status).toBe(200);
-	expect(row(t).refundedAmountMinor).toBe(30);
+	expect(t.record().refundedAmountMinor).toBe(30);
 	expect(t.callbacksOf("onRefunded")).toHaveLength(2);
 	const original = api.provider.client.listRefunds.bind(api.provider.client);
 	vi.spyOn(api.provider.client, "listRefunds").mockImplementationOnce(async (args) => {
@@ -144,7 +142,7 @@ it("one rewritten list books no phantom, owes no callback, and the clean read ne
 		| undefined;
 	expect(remote?.incompleteKind).toBe("gap");
 	expect(remote?.incomplete).toContain(PHANTOM);
-	expect(row(t).refundedAmountMinor).toBe(30);
+	expect(t.record().refundedAmountMinor).toBe(30);
 	expect(Object.keys(t.ledger().entries).some((key) => key.includes(PHANTOM))).toBe(false);
 	expect(t.callbacksOf("onRefunded")).toHaveLength(2);
 	expect(
@@ -156,56 +154,46 @@ it("one rewritten list books no phantom, owes no callback, and the clean read ne
 	const after = await admin("reconcile");
 	expect(after.status).toBe(200);
 	expect((after.body.remote as { incomplete?: string } | undefined)?.incomplete).toBeUndefined();
-	expect(row(t).refundedAmountMinor).toBe(30);
+	expect(t.record().refundedAmountMinor).toBe(30);
 	expect(refundReads(api)).toHaveLength(clean);
 	expect(t.ledger().discrepancy).toBeUndefined();
 });
 
 it("raises the hold when a complete read omits a booked refund, and drops it once the refund shows again", async () => {
 	const { t, admin, ops } = await settled();
-	ops.push(refund("r1", 1000), refund("r2", 500));
+	ops.push(refundOp("r1", 1000), refundOp("r2", 500));
 	expect((await admin("reconcile")).status).toBe(200);
-	expect(row(t).refundedAmountMinor).toBe(1500);
-	const hidden = ops.splice(
-		ops.findIndex((op) => op.id === "r1"),
-		1,
-	);
+	expect(t.record().refundedAmountMinor).toBe(1500);
+	const hidden = ops.splice(ops.length - 2, 1);
 	expect((await admin("reconcile")).status).toBe(200);
 	expect(t.ledger().discrepancy?.unshown).toMatchObject({
 		refundIds: ["r1"],
 		shortfallMinor: 1000,
 	});
-	expect(row(t).refundedAmountMinor).toBe(1500);
+	expect(t.record().refundedAmountMinor).toBe(1500);
 	ops.push(...hidden);
 	expect((await admin("reconcile")).status).toBe(200);
 	expect(t.ledger().discrepancy).toBeUndefined();
-	expect(row(t).refundedAmountMinor).toBe(1500);
+	expect(t.record().refundedAmountMinor).toBe(1500);
 });
 
 it("raises the hold when a complete read shows less settled money than the order books", async () => {
 	const { t, admin, ops } = await settled();
-	ops.push(refund("r1", 1000));
+	ops.push(refundOp("r1", 1000));
 	expect((await admin("reconcile")).status).toBe(200);
 	const [booked] = ops.filter((op) => op.id === "r1");
 	if (booked) booked.amountMinor = 400;
 	expect((await admin("reconcile")).status).toBe(200);
 	expect(t.ledger().discrepancy?.unshown).toMatchObject({ refundIds: ["r1"], shortfallMinor: 600 });
-	expect(row(t).refundedAmountMinor).toBe(1000);
+	expect(t.record().refundedAmountMinor).toBe(1000);
 });
 
 it("raises nothing on an incomplete read that omits a booked refund", async () => {
 	const { t, admin, ops } = await settled();
-	ops.push(refund("r1", 1000));
+	ops.push(refundOp("r1", 1000));
 	expect((await admin("reconcile")).status).toBe(200);
-	ops.splice(
-		ops.findIndex((op) => op.id === "r1"),
-		1,
-	);
-	t.gateway.snapshotOverrides.push((state) => ({
-		...state,
-		incomplete: "refund page unavailable",
-		incompleteKind: "gap",
-	}));
+	ops.pop();
+	nextRead(t, { incomplete: "refund page unavailable", incompleteKind: "gap" });
 	expect((await admin("reconcile")).status).toBe(200);
 	expect(t.ledger().discrepancy).toBeUndefined();
 });
@@ -237,7 +225,7 @@ it("an older read need only show the amount booked when it started", async () =>
 		return x.statement(receipt(250));
 	});
 	await finish();
-	expect(row(x.t).refundedAmountMinor).toBe(250);
+	expect(x.t.record().refundedAmountMinor).toBe(250);
 	expect(raisedDuringReplan).toBe(false);
 	expect(x.t.ledger().discrepancy?.unshown).toBeUndefined();
 });
@@ -256,7 +244,7 @@ it("merchants subscribed to refund callbacks receive the restored settled total"
 	await x.admin("reconcile");
 	x.fetch.mockResolvedValue(x.statement(paid));
 	await x.admin("reconcile");
-	expect(row(x.t).refundedAmountMinor).toBe(125);
+	expect(x.t.record().refundedAmountMinor).toBe(125);
 	const last = x.t.callbacks
 		.filter((event) => ["onRefunded", "onRefundFailed", "onRefundPending"].includes(event.type))
 		.at(-1);
@@ -303,32 +291,16 @@ it("hints a grown acknowledged refund to the adapter as booked", async () => {
 	expect(hint?.get("receipt")).toEqual({ state: "succeeded", amountMinor: 250 });
 });
 
-it("does not dispatch above the remaining balance a partial snapshot explicitly reports", async () => {
-	const { t, admin } = await settled();
-	t.gateway.snapshotOverrides.push((state) => ({
-		...state,
-		refundedAmountMinor: 9000,
-		incomplete: "detail page unavailable",
-	}));
-	expect((await admin("reconcile")).status).toBe(200);
-	// The provider would refuse it too; the engine must not ask.
-	t.gateway.refundMode = "reject";
-	await admin("refund", { merchantRefundId: "r", totalAmount: sar(3000) });
-	expect(t.gateway.callsOf("refund")).toHaveLength(0);
-});
-
 it("limits spending to what an incomplete snapshot's totals leave, and money moved later never hides in them", async () => {
 	const { t, admin } = await settled();
-	t.gateway.snapshotOverrides.push((state) => ({
-		...state,
-		refundedAmountMinor: 9000,
-		incomplete: "detail page unavailable",
-	}));
+	nextRead(t, UNLISTED_9000);
 	expect((await admin("reconcile")).status).toBe(200);
 	const held = t.ledger().discrepancy;
 	expect(held?.unexplained?.refunds).toMatchObject({ requiredMinor: 9000, unexplainedMinor: 9000 });
-	expect(refundableMinor(row(t))).toBe(1000);
+	expect(refundableMinor(t.record())).toBe(1000);
 	expect((await admin("void")).body.code).toBe("PROVIDER_DISCREPANCY");
+	t.gateway.refundMode = "reject";
+	await admin("refund", { merchantRefundId: "r", totalAmount: sar(3000) });
 	const small = await admin("refund", { merchantRefundId: "small", totalAmount: sar(1000) });
 	expect(small.body.code).toBe("PROVIDER_DISCREPANCY");
 	expect(t.gateway.callsOf("refund")).toHaveLength(0);
@@ -343,58 +315,20 @@ it("limits spending to what an incomplete snapshot's totals leave, and money mov
 		lift.body.outcome,
 		(lift.body.resolution as { unexplained: unknown }).unexplained,
 	]).toEqual([200, "lifted", { refunds: { requiredMinor: 9000, countedMinor: 0 } }]);
-	expect(refundableMinor(row(t))).toBe(10000);
-});
-
-it("clears the unexplained hold once a complete read lists the refunds the totals stood for", async () => {
-	const { t, admin, ops } = await settled();
-	t.gateway.snapshotOverrides.push((state) => ({
-		...state,
-		refundedAmountMinor: 9000,
-		incomplete: "detail page unavailable",
-	}));
-	await admin("reconcile");
-	ops.push(refund("dashboard", 9000));
-	await admin("reconcile");
-	// No read can tell which money explains the hold, so the complete read books the 9,000 and the
-	// operator lifts it.
-	const held = t.ledger().discrepancy;
-	expect(held?.unexplained?.refunds).toMatchObject({ requiredMinor: 9000, unexplainedMinor: 9000 });
-	expect([row(t).refundedAmountMinor, refundableMinor(row(t))]).toEqual([9000, 0]);
-	const lifted = await admin("resolve-discrepancy", {
-		generation: held?.generation,
-		reason: "the dashboard refund is the 9,000",
-	});
-	expect([lifted.status, lifted.body.outcome]).toEqual([200, "lifted"]);
-	expect(
-		(lifted.body.resolution as { unexplained: { refunds?: unknown } }).unexplained.refunds,
-	).toEqual({ requiredMinor: 9000, countedMinor: 9000 });
-	expect(t.ledger().discrepancy).toBeUndefined();
-	// Counted once: the listed refund, not the listed refund and the earlier total.
-	expect([row(t).refundedAmountMinor, refundableMinor(row(t))]).toEqual([9000, 1000]);
+	expect(refundableMinor(t.record())).toBe(10000);
 });
 
 it("a stale internally complete read cannot spend the refund amount missing from a preceding incomplete page", async () => {
 	const { t, admin, ops } = await settled();
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
-		refundedAmountMinor: 9000,
-		incomplete: "page unavailable",
-	}));
+	nextRead(t, UNLISTED_9000);
 	await admin("reconcile");
-	expect(refundableMinor(row(t))).toBe(1000);
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
-		refundedAmountMinor: 0,
-		incomplete: "still incomplete",
-	}));
+	expect(refundableMinor(t.record())).toBe(1000);
+	nextRead(t, { refundedAmountMinor: 0, incomplete: "still incomplete" });
 	await admin("reconcile");
-	expect(refundableMinor(row(t))).toBe(1000);
-	// The provider has the dashboard refund. Its next snapshot is an older, complete projection.
-	ops.push(refund("dashboard", 9000));
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
-		operations: s.operations?.filter((op) => op.kind !== "refunded") ?? [],
+	expect(refundableMinor(t.record())).toBe(1000);
+	ops.push(refundOp("dashboard", 9000));
+	nextRead(t, (s) => ({
+		operations: listedRefunds(s, () => false),
 		refundedAmountMinor: 0,
 		status: "fully_captured",
 	}));
@@ -412,11 +346,7 @@ it("fallback recovery applies a newly read incomplete spending bound before the 
 	t.gateway.refundMode = "dropped";
 	expect((await admin("refund", request)).status).toBe(409);
 	t.ageCommands();
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
-		incomplete: "missing refund page",
-		refundedAmountMinor: 9000,
-	}));
+	nextRead(t, UNLISTED_9000);
 	t.gateway.refundMode = "succeeded";
 	await admin("refund", request);
 	expect(t.gateway.callsOf("refund")).toHaveLength(1);
@@ -424,49 +354,49 @@ it("fallback recovery applies a newly read incomplete spending bound before the 
 
 it("holds discovered money through successive incomplete pages and restores the remainder on a complete read", async () => {
 	const { t, admin, ops } = await settled();
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
-		refundedAmountMinor: 9000,
-		incomplete: "missing page",
-	}));
+	nextRead(t, UNLISTED_9000);
 	await admin("reconcile");
-	ops.push(refund("dashboard", 9000));
+	ops.push(refundOp("dashboard", 9000));
 	const remaining = { merchantRefundId: "remaining", totalAmount: sar(1000) };
 	for (let i = 0; i < 3; i++) {
-		t.gateway.snapshotOverrides.push((s) => ({ ...s, incomplete: "other page still unavailable" }));
+		nextRead(t, { incomplete: "other page still unavailable" });
 		await admin("reconcile");
 		// The booked refund may not be the money behind the hold, so the block keeps all 9,000.
-		expect([row(t).refundedAmountMinor, refundableMinor(row(t))]).toEqual([9000, 0]);
+		expect([t.record().refundedAmountMinor, refundableMinor(t.record())]).toEqual([9000, 0]);
 		expect((await admin("refund", remaining)).body.code).toBe("PROVIDER_DISCREPANCY");
 	}
 	await admin("reconcile");
-	expect(refundableMinor(row(t))).toBe(0);
-	const generation = t.ledger().discrepancy?.generation;
+	const held = t.ledger().discrepancy;
+	expect(held?.unexplained?.refunds).toMatchObject({ requiredMinor: 9000, unexplainedMinor: 9000 });
+	expect(refundableMinor(t.record())).toBe(0);
+	const lifted = await admin("resolve-discrepancy", {
+		generation: held?.generation,
+		reason: "dashboard refund confirmed",
+	});
+	expect([lifted.status, lifted.body.outcome]).toEqual([200, "lifted"]);
 	expect(
-		(await admin("resolve-discrepancy", { generation, reason: "dashboard refund confirmed" }))
-			.status,
-	).toBe(200);
-	expect(refundableMinor(row(t))).toBe(1000);
+		(lifted.body.resolution as { unexplained: { refunds?: unknown } }).unexplained.refunds,
+	).toEqual({ requiredMinor: 9000, countedMinor: 9000 });
+	expect(t.ledger().discrepancy).toBeUndefined();
+	// Counted once: the listed refund, not the listed refund and the earlier total.
+	expect([t.record().refundedAmountMinor, refundableMinor(t.record())]).toEqual([9000, 1000]);
 	expect((await admin("refund", remaining)).status).toBe(200);
 });
 
 it("holds an incomplete status-only voided total until a complete read lists the reversal", async () => {
 	const { t, id, admin, ops } = await settled();
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
+	nextRead(t, {
 		status: "voided",
 		voidedAmountMinor: 10000,
 		incomplete: "reversal page unavailable",
-	}));
+	});
 	expect((await admin("reconcile")).status).toBe(200);
-	// The status books a reversal of the rest, which is not counted as booked money, so the reported
-	// total is held until a read lists the reversals behind it.
 	expect(t.ledger().discrepancy?.unexplained?.voids).toMatchObject({
 		requiredMinor: 10000,
 		unexplainedMinor: 10000,
 	});
 	expect(t.ledger().incompleteRead).toBeDefined();
-	expect(refundableMinor(row(t))).toBe(0);
+	expect(refundableMinor(t.record())).toBe(0);
 	ops.push({ id: "v", kind: "voided", amountMinor: 10000, currency: "SAR" });
 	t.gateway.setStatus(id, "voided");
 	expect((await admin("reconcile")).status).toBe(200);
@@ -480,16 +410,16 @@ it("holds an incomplete status-only voided total until a complete read lists the
 		(lifted.body.resolution as { unexplained: { voids?: unknown } }).unexplained.voids,
 	).toEqual({ requiredMinor: 10000, countedMinor: 10000 });
 	expect(t.ledger().discrepancy).toBeUndefined();
-	expect([row(t).voidedAmountMinor, refundableMinor(row(t))]).toEqual([10000, 0]);
+	expect([t.record().voidedAmountMinor, refundableMinor(t.record())]).toEqual([10000, 0]);
 });
 
 it("a later refund alone cannot explain an earlier unlisted total on a lagging collection", async () => {
 	const { t, admin, ops } = await settled();
 	const at = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString();
-	ops.push({ ...refund("earlier-dashboard", 3000), createdAt: at(-60_000) });
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
-		operations: s.operations?.filter((op) => op.id !== "earlier-dashboard") ?? [],
+	const notEarlier = (op: PaymentMoneyOperation) => op.id !== "earlier-dashboard";
+	ops.push({ ...refundOp("earlier-dashboard", 3000), createdAt: at(-60_000) });
+	nextRead(t, (s) => ({
+		operations: listedRefunds(s, notEarlier),
 		refundedAmountMinor: 3000,
 		incomplete: "dashboard refund not indexed",
 	}));
@@ -499,19 +429,17 @@ it("a later refund alone cannot explain an earlier unlisted total on a lagging c
 	expect(
 		(await admin("refund", { merchantRefundId: "later", totalAmount: sar(3000) })).body.code,
 	).toBe("PROVIDER_DISCREPANCY");
-	expect(refundableMinor(row(t))).toBe(7000);
-	// A later dashboard refund of the same amount, created after the hold rose, is indexed first and a
-	// page that claims to be complete lists only it. It cannot be the money behind the hold.
-	ops.push({ ...refund("later-dashboard", 3000), createdAt: at(60_000) });
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
-		operations: s.operations?.filter((op) => op.id !== "earlier-dashboard") ?? [],
+	expect(refundableMinor(t.record())).toBe(7000);
+	// A same-amount refund created after the hold rose, alone on a page that claims to be complete.
+	ops.push({ ...refundOp("later-dashboard", 3000), createdAt: at(60_000) });
+	nextRead(t, (s) => ({
+		operations: listedRefunds(s, notEarlier),
 		refundedAmountMinor: (s.refundedAmountMinor ?? 0) - 3000,
 	}));
 	expect((await admin("reconcile")).status).toBe(200);
 	expect(t.ledger().discrepancy?.generation).toBe(held?.generation);
-	expect(refundableMinor(row(t))).toBeLessThanOrEqual(4000);
-	// A complete page that lists both refunds still does not clear the hold; the operator does.
+	expect(refundableMinor(t.record())).toBeLessThanOrEqual(4000);
+	// Even a complete page listing both refunds leaves the hold to the operator.
 	expect((await admin("reconcile")).status).toBe(200);
 	const standing = t.ledger().discrepancy;
 	expect(standing?.unexplained?.refunds?.requiredMinor).toBe(3000);
@@ -523,60 +451,55 @@ it("a later refund alone cannot explain an earlier unlisted total on a lagging c
 			})
 		).status,
 	).toBe(200);
-	expect([t.ledger().discrepancy, refundableMinor(row(t))]).toEqual([undefined, 4000]);
+	expect([t.ledger().discrepancy, refundableMinor(t.record())]).toEqual([undefined, 4000]);
 });
 
 it("keeps a newer unlisted amount when a complete older prefix arrives", async () => {
 	const { t, admin, ops } = await settled();
-	ops.push(refund("older", 3000));
+	ops.push(refundOp("older", 3000));
 	expect((await admin("reconcile")).status).toBe(200);
-	ops.push(refund("newer", 3000));
-	// A partial projection only sees the newer money as an unattributed subtotal.
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
-		operations: s.operations?.filter((op) => op.kind !== "refunded") ?? [],
+	ops.push(refundOp("newer", 3000));
+	nextRead(t, (s) => ({
+		operations: listedRefunds(s, () => false),
 		refundedAmountMinor: 3000,
 		incomplete: "partial projection",
 	}));
 	expect((await admin("reconcile")).status).toBe(200);
-	expect(refundableMinor(row(t))).toBe(4000);
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
-		operations: s.operations?.filter((op) => op.id !== "newer") ?? [],
+	expect(refundableMinor(t.record())).toBe(4000);
+	nextRead(t, (s) => ({
+		operations: listedRefunds(s, (op) => op.id !== "newer"),
 		refundedAmountMinor: 3000,
 	}));
 	expect((await admin("reconcile")).status).toBe(200);
-	expect(refundableMinor(row(t))).toBeLessThanOrEqual(4000);
+	expect(refundableMinor(t.record())).toBeLessThanOrEqual(4000);
 });
 
 it("a rejected partial read still starts discovery for operations that never had an ID on the page", async () => {
 	const { t, admin, ops } = await settled({ without: ["fetchRefund"] });
-	ops.push(refund("prior", 8000, { state: "pending" }));
+	ops.push(refundOp("prior", 8000, { state: "pending" }));
 	expect((await admin("reconcile")).status).toBe(200);
 	ops.splice(
 		-1,
 		1,
-		refund("prior", 8000, { state: "failed" }),
-		refund("visible", 3000),
-		refund("unseen", 1000),
+		refundOp("prior", 8000, { state: "failed" }),
+		refundOp("visible", 3000),
+		refundOp("unseen", 1000),
 	);
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
+	nextRead(t, (s) => ({
 		refundedAmountMinor: 3000,
-		operations: s.operations?.filter((op) => op.id !== "prior" && op.id !== "unseen") ?? [],
+		operations: listedRefunds(s, (op) => op.id !== "prior" && op.id !== "unseen"),
 		incomplete: "page unavailable",
 	}));
 	expect((await admin("reconcile")).status).toBe(409);
-	t.gateway.snapshotOverrides.push((s) => ({
-		...s,
+	nextRead(t, (s) => ({
 		refundedAmountMinor: 3000,
-		operations: s.operations?.filter((op) => op.id !== "unseen") ?? [],
+		operations: listedRefunds(s, (op) => op.id !== "unseen"),
 	}));
 	expect((await admin("reconcile")).status).toBe(200);
 	expect({
 		blocked: !!t.ledger().discrepancy,
-		booked: row(t).refundedAmountMinor,
-		due: !!row(t).nextReconcileAt,
+		booked: t.record().refundedAmountMinor,
+		due: !!t.record().nextReconcileAt,
 	}).toSatisfy(
 		(s: { blocked: boolean; booked: number; due: boolean }) =>
 			s.blocked || s.booked === 4000 || s.due,
@@ -585,29 +508,25 @@ it("a rejected partial read still starts discovery for operations that never had
 
 it("books what an incomplete snapshot lists but never clears a block with it", async () => {
 	const { t, admin, ops } = await settled();
-	ops.push(refund("excess", 11000));
+	ops.push(refundOp("excess", 11000));
 	await admin("reconcile");
 	const raised = t.ledger().discrepancy;
 	expect(raised?.refundIds).toEqual(["excess"]);
-	// The provider corrects the impossible refund and records a new one, but its refund list fails:
-	// the snapshot is incomplete, and its totals report more than it lists.
-	ops[ops.length - 1] = refund("excess", 0, { state: "failed" });
-	ops.push(refund("listed", 1000));
-	t.gateway.snapshotOverrides.push((state) => ({
-		...state,
+	// The provider corrects the impossible refund and lists a new one, but its totals exceed the list.
+	ops[ops.length - 1] = refundOp("excess", 0, { state: "failed" });
+	ops.push(refundOp("listed", 1000));
+	nextRead(t, (state) => ({
 		refundedAmountMinor: state.refundedAmountMinor + 4000,
 		incomplete: "refund list page 2 failed",
 	}));
 	expect((await admin("reconcile")).status).toBe(200);
-	// The unlisted 4,000 joins the block under a new generation, so a pass planned before it cannot
-	// clear it.
+	// A new generation, so a pass planned before the unlisted 4,000 joined cannot clear it.
 	const held = t.ledger().discrepancy;
-	expect(row(t).refundedAmountMinor).toBe(1000);
+	expect(t.record().refundedAmountMinor).toBe(1000);
 	expect(held?.generation).not.toBe(raised?.generation);
 	expect(held?.unexplained?.refunds).toMatchObject({ requiredMinor: 5000, unexplainedMinor: 4000 });
-	// A complete read that lists only 1,000 is an older projection: the block stands.
 	expect((await admin("reconcile")).status).toBe(200);
-	expect([t.ledger().discrepancy?.generation, refundableMinor(row(t))]).toEqual([
+	expect([t.ledger().discrepancy?.generation, refundableMinor(t.record())]).toEqual([
 		held?.generation,
 		5000,
 	]);
@@ -615,14 +534,13 @@ it("books what an incomplete snapshot lists but never clears a block with it", a
 
 it("never lets an incomplete snapshot cover a required refund on a provider without refund reads", async () => {
 	const { t, admin, ops } = await settled({ without: ["fetchRefund"] });
-	ops.push(refund("excess", 11000));
+	ops.push(refundOp("excess", 11000));
 	await admin("reconcile");
 	expect(t.ledger().discrepancy?.refundIds).toEqual(["excess"]);
-	ops[ops.length - 1] = refund("excess", 0, { state: "failed" });
-	t.gateway.snapshotOverrides.push((state) => ({ ...state, incomplete: "capped" }));
+	ops[ops.length - 1] = refundOp("excess", 0, { state: "failed" });
+	nextRead(t, { incomplete: "capped" });
 	await admin("reconcile");
 	expect(t.ledger().discrepancy).toBeDefined();
-	// Without refund reads, a complete snapshot that lists every required refund covers them.
 	await admin("reconcile");
 	expect(t.ledger().discrepancy).toBeUndefined();
 });
@@ -637,7 +555,7 @@ it("still rejects an incomplete snapshot that lists more money than its totals",
 		refundedAmountMinor: 1000,
 		operations: [
 			{ id: "c", kind: "captured" as const, amountMinor: 10000, currency: "SAR" as const },
-			refund("r", 2000),
+			refundOp("r", 2000),
 		],
 		incomplete: "list failed",
 		raw: {},
@@ -656,7 +574,7 @@ it.each([
 	"scope",
 ] as const)("classifies the pass when a detail reports %s", async (kind) => {
 	const { t, id } = await settled();
-	const stored = row(t);
+	const stored = t.record();
 	const ledger = readLedger(stored.appliedOperations);
 	ledger.discrepancy = {
 		generation: "review",
@@ -691,17 +609,17 @@ it.each([
 it("re-reads an incomplete Tap discovery with backoff until a complete read books the missing refund", async () => {
 	const { api, t, admin } = await tapOrder({ reconcile: false });
 	api.refundOnProvider(9);
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
+	hideChargeRefunds(api);
 	const list = vi
 		.spyOn(api.provider.client, "listRefunds")
 		.mockRejectedValue(new Error("service unavailable"));
 	expect((await admin("reconcile")).status).toBe(200);
+	expect(list).toHaveBeenCalled();
 	const marker = () => t.ledger().incompleteRead;
 	const first = marker();
 	expect(first).toBeDefined();
-	expect(row(t).nextReconcileAt).not.toBeNull();
+	expect(t.record().nextReconcileAt).not.toBeNull();
+	expect([t.record().refundedAmountMinor ?? 0, t.callbacksOf("onRefunded").length]).toEqual([0, 0]);
 	const due = () => {
 		t.orderRow().nextReconcileAt = new Date(Date.now() - 1000);
 	};
@@ -711,10 +629,9 @@ it("re-reads an incomplete Tap discovery with backoff until a complete read book
 		const before = Date.now();
 		const swept = await t.sweep();
 		expect(swept.checked).toBe(1);
-		// Nothing changed: the marker keeps its generation, and the sweeper backs off.
 		expect(marker()).toEqual(first);
-		expect(row(t).reconcileAttempts).toBe(attempt);
-		delays.push(new Date(String(row(t).nextReconcileAt)).getTime() - before);
+		expect(t.record().reconcileAttempts).toBe(attempt);
+		delays.push(new Date(String(t.record().nextReconcileAt)).getTime() - before);
 	}
 	expect(delays[0]).toBeGreaterThanOrEqual(4 * 60_000);
 	expect(delays[1]).toBeGreaterThan(delays[0] ?? 0);
@@ -723,11 +640,10 @@ it("re-reads an incomplete Tap discovery with backoff until a complete read book
 	list.mockRestore();
 	due();
 	await t.sweep();
-	// The first complete read books the refund and confirms the marker; one more complete read at
-	// least DISCOVERY_CONFIRM_MS later clears it.
-	expect(row(t).refundedAmountMinor).toBe(900);
+	// The first complete read confirms the marker; one at least DISCOVERY_CONFIRM_MS later clears it.
+	expect(t.record().refundedAmountMinor).toBe(900);
 	expect(marker()?.confirmedAt).toBeDefined();
-	expect(row(t).nextReconcileAt).not.toBeNull();
+	expect(t.record().nextReconcileAt).not.toBeNull();
 	const ledger = t.ledger();
 	if (ledger.incompleteRead)
 		ledger.incompleteRead.confirmedAt = new Date(Date.now() - 6 * 60_000).toISOString();
@@ -735,7 +651,7 @@ it("re-reads an incomplete Tap discovery with backoff until a complete read book
 	due();
 	await t.sweep();
 	expect(marker()).toBeUndefined();
-	expect([row(t).refundedAmountMinor, row(t).nextReconcileAt ?? null]).toEqual([900, null]);
+	expect([t.record().refundedAmountMinor, t.record().nextReconcileAt ?? null]).toEqual([900, null]);
 	expect(t.callbacksOf("onRefunded")).toHaveLength(1);
 });
 
@@ -754,10 +670,9 @@ it("withdraws a discovery confirmation when another incomplete read follows it",
 	const withdrawn = t.ledger().incompleteRead;
 	expect(withdrawn?.confirmedAt).toBeUndefined();
 	expect(withdrawn?.generation).not.toBe(first?.generation);
-	// The next complete read starts the confirmation over: it confirms the new generation only.
 	await admin("reconcile");
 	expect(t.ledger().incompleteRead?.confirmedAt).toBeDefined();
-	expect(row(t).nextReconcileAt).not.toBeNull();
+	expect(t.record().nextReconcileAt).not.toBeNull();
 });
 
 it("keeps discovery when a detail settles an open refund beside an inconclusive lookup without an order", async () => {
@@ -776,47 +691,28 @@ it("keeps discovery when a detail settles an open refund beside an inconclusive 
 		.mockResolvedValue({ status: "inconclusive", reason: "could not return a complete search" });
 	expect((await admin("reconcile")).status).toBe(200);
 	expect(find).toHaveBeenCalled();
-	expect(row(t).refundedAmountMinor).toBe(200);
-	expect([!!t.ledger().incompleteRead, !!row(t).nextReconcileAt]).toEqual([true, true]);
-});
-
-it("a partial Tap collection on first capture schedules another read for the missing refund", async () => {
-	const { api, t, admin } = await tapOrder({ reconcile: false });
-	api.refundOnProvider(9);
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
-	const list = vi
-		.spyOn(api.provider.client, "listRefunds")
-		.mockRejectedValueOnce(new Error("service unavailable"));
-	expect((await admin("reconcile")).status).toBe(200);
-	expect(list).toHaveBeenCalled();
-	expect(t.callbacksOf("onRefunded")).toHaveLength(0);
-	expect({
-		refunded: row(t).refundedAmountMinor ?? 0,
-		scheduled: row(t).nextReconcileAt != null,
-	}).toEqual({ refunded: 0, scheduled: true });
+	expect(t.record().refundedAmountMinor).toBe(200);
+	expect([!!t.ledger().incompleteRead, !!t.record().nextReconcileAt]).toEqual([true, true]);
 });
 
 it("exposes Tap's incomplete reason only on the admin refresh and books the missing refund on a later complete read", async () => {
 	const { api, t, id, admin } = await tapOrder({ reconcile: false });
 	api.refundOnProvider(9);
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
+	hideChargeRefunds(api);
 	const failure = vi
 		.spyOn(api.provider.client, "listRefunds")
 		.mockRejectedValue(new Error("temporary outage"));
-	const route = `/orders/${id}?refresh=true`;
-	const staff = await t.http("GET", `/gcc-payments/admin${route}`, { headers: t.adminHeaders });
-	const buyer = await t.http("GET", `/gcc-payments${route}`, { headers: t.user });
+	const staff = await t.http("GET", `/gcc-payments/admin/orders/${id}?refresh=true`, {
+		headers: t.adminHeaders,
+	});
+	const buyer = await t.refresh(id);
 	expect(staff.body.remote).toHaveProperty("incomplete");
 	expect(buyer.body.remote).toHaveProperty("capturedAmountMinor", 1050);
 	expect(buyer.body.remote).not.toHaveProperty("incomplete");
 	failure.mockRestore();
 	await admin("reconcile");
 	await admin("reconcile");
-	expect([row(t).refundedAmountMinor, t.callbacksOf("onRefunded").length]).toEqual([900, 1]);
+	expect([t.record().refundedAmountMinor, t.callbacksOf("onRefunded").length]).toEqual([900, 1]);
 });
 
 it("Tap books a failed pending refund after its named read raced the initial capture", async () => {
@@ -826,7 +722,7 @@ it("Tap books a failed pending refund after its named read raced the initial cap
 	const pending = api.refundOnProvider(9);
 	const native = String(pending.id);
 	api.refunds.delete(native);
-	// The charge GET precedes capture. The named refund GET follows it.
+	// The charge GET precedes capture; the named refund GET follows it.
 	vi.spyOn(api.provider, "fetchOrder").mockImplementationOnce(async (...args) => {
 		const old = await fetch(...args);
 		api.show("charge-captured-sar");
@@ -835,7 +731,7 @@ it("Tap books a failed pending refund after its named read raced the initial cap
 		return old;
 	});
 	await expect(
-		reconcileOrder(await t.context(), { callbacks: undefined }, api.provider, row(t), id, {
+		reconcileOrder(await t.context(), { callbacks: undefined }, api.provider, t.record(), id, {
 			refundIds: [native],
 		}),
 	).rejects.toThrow(/exceed/);
@@ -845,15 +741,13 @@ it("Tap books a failed pending refund after its named read raced the initial cap
 	});
 	pending.status = "FAILED";
 	expect((await admin("reconcile")).status).toBe(200);
-	expect([t.ledger().discrepancy, refundableMinor(row(t))]).toEqual([undefined, 1050]);
+	expect([t.ledger().discrepancy, refundableMinor(t.record())]).toEqual([undefined, 1050]);
 });
 
 it("Tap keeps discovery scheduled when its refund list recovers before the new refund is visible", async () => {
 	const { api, t, admin } = await tapOrder({ reconcile: false });
 	api.refundOnProvider(9);
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
+	hideChargeRefunds(api);
 	const list = vi
 		.spyOn(api.provider.client, "listRefunds")
 		.mockRejectedValueOnce(new Error("list unavailable"))
@@ -864,17 +758,15 @@ it("Tap keeps discovery scheduled when its refund list recovers before the new r
 	await t.sweep();
 	list.mockRestore();
 	expect({
-		booked: row(t).refundedAmountMinor,
-		scheduled: row(t).nextReconcileAt != null,
+		booked: t.record().refundedAmountMinor,
+		scheduled: t.record().nextReconcileAt != null,
 	}).toSatisfy((s: { booked: number; scheduled: boolean }) => s.booked === 900 || s.scheduled);
 });
 
 it("a slow Tap read started before confirmation cannot provide the later freshness check", async () => {
 	const { api, t, admin } = await tapOrder();
 	api.refundOnProvider(3);
-	api.patch((charge) => {
-		delete charge.refunds;
-	});
+	hideChargeRefunds(api);
 	const list = vi
 		.spyOn(api.provider.client, "listRefunds")
 		.mockRejectedValueOnce(new Error("outage"))
@@ -900,7 +792,7 @@ it("a slow Tap read started before confirmation cannot provide the later freshne
 		vi.setSystemTime(Date.now() + 360_000);
 		release.resolve();
 		expect((await slow).status).toBe(200);
-		expect([row(t).refundedAmountMinor, !!row(t).nextReconcileAt]).toEqual([0, true]);
+		expect([t.record().refundedAmountMinor, !!t.record().nextReconcileAt]).toEqual([0, true]);
 	} finally {
 		release.resolve();
 		vi.useRealTimers();
@@ -919,7 +811,7 @@ it("ends discovery after a recovered ordinary Tap refund and two spaced complete
 	expect((await admin("refund", { merchantRefundId: "own", totalAmount: sar(200) })).status).toBe(
 		200,
 	);
-	expect(row(t).refundedAmountMinor).toBe(500);
+	expect(t.record().refundedAmountMinor).toBe(500);
 	vi.useFakeTimers({ toFake: ["Date"] });
 	try {
 		expect((await admin("reconcile")).status).toBe(200);
@@ -927,7 +819,7 @@ it("ends discovery after a recovered ordinary Tap refund and two spaced complete
 		vi.setSystemTime(Date.now() + DISCOVERY_CONFIRM_MS + 1);
 		expect((await admin("reconcile")).status).toBe(200);
 		expect(t.ledger().incompleteRead).toBeUndefined();
-		expect(row(t).nextReconcileAt).toBeFalsy();
+		expect(t.record().nextReconcileAt).toBeFalsy();
 	} finally {
 		vi.useRealTimers();
 	}
@@ -951,10 +843,10 @@ it("preserves a new unlisted Tap refund when a complete old charge returns", asy
 		.mockRejectedValueOnce(new TypeError("partial index"))
 		.mockResolvedValue({ refunds: [], has_more: false });
 	expect((await admin("reconcile")).status).toBe(200);
-	expect(refundableMinor(row(t))).toBe(450);
+	expect(refundableMinor(t.record())).toBe(450);
 	partial = false;
 	expect((await admin("reconcile")).status).toBe(200);
-	expect(refundableMinor(row(t))).toBeLessThanOrEqual(450);
+	expect(refundableMinor(t.record())).toBeLessThanOrEqual(450);
 });
 
 it("a complete earlier Tap prefix cannot explain an as-yet-unbooked different refund", async () => {
@@ -975,11 +867,11 @@ it("a complete earlier Tap prefix cannot explain an as-yet-unbooked different re
 	expect(t.ledger().discrepancy?.unexplained?.refunds?.requiredMinor).toBe(300);
 	partial = false;
 	expect((await admin("reconcile")).status).toBe(200);
-	expect([row(t).refundedAmountMinor, refundableMinor(row(t)), !!t.ledger().discrepancy]).toEqual([
-		300,
-		450,
-		true,
-	]);
+	expect([
+		t.record().refundedAmountMinor,
+		refundableMinor(t.record()),
+		!!t.ledger().discrepancy,
+	]).toEqual([300, 450, true]);
 });
 
 it("a Tap refund already listed pending beside missing settled money cannot later explain that money", async () => {
@@ -1003,17 +895,17 @@ it("a Tap refund already listed pending beside missing settled money cannot late
 		});
 	expect((await admin("reconcile")).status).toBe(200);
 	expect([
-		row(t).pendingRefundAmountMinor,
+		t.record().pendingRefundAmountMinor,
 		t.ledger().discrepancy?.unexplained?.refunds?.requiredMinor,
 	]).toEqual([300, 300]);
 	own.status = "REFUNDED";
 	partial = false;
 	expect((await admin("reconcile")).status).toBe(200);
-	expect([row(t).refundedAmountMinor, refundableMinor(row(t)), !!t.ledger().discrepancy]).toEqual([
-		300,
-		450,
-		true,
-	]);
+	expect([
+		t.record().refundedAmountMinor,
+		refundableMinor(t.record()),
+		!!t.ledger().discrepancy,
+	]).toEqual([300, 450, true]);
 });
 
 it("Tap keeps refund discovery scheduled after a partial page conflicts with an older reservation", async () => {
@@ -1021,7 +913,7 @@ it("Tap keeps refund discovery scheduled after a partial page conflicts with an 
 	const prior = api.refundOnProvider(8);
 	prior.status = "PENDING";
 	expect((await admin("reconcile")).status).toBe(200);
-	expect(row(t).pendingRefundAmountMinor).toBe(800);
+	expect(t.record().pendingRefundAmountMinor).toBe(800);
 	prior.status = "FAILED";
 	const visible = api.refundOnProvider(3);
 	const hidden = api.refundOnProvider(1);
@@ -1045,7 +937,7 @@ it("Tap keeps refund discovery scheduled after a partial page conflicts with an 
 	expect((await admin("reconcile")).status).toBe(409);
 	partial = false;
 	expect((await admin("reconcile")).status).toBe(200);
-	expect({ booked: row(t).refundedAmountMinor, due: !!row(t).nextReconcileAt }).toSatisfy(
+	expect({ booked: t.record().refundedAmountMinor, due: !!t.record().nextReconcileAt }).toSatisfy(
 		(s: { booked: number; due: boolean }) => s.booked === 400 || s.due,
 	);
 });
@@ -1118,8 +1010,8 @@ it("keeps a Tap success listed for this charge when its detail still says pendin
 	const fetch = vi.spyOn(api.provider, "fetchOrder");
 	expect((await admin("reconcile")).status).toBe(200);
 	expect([
-		row(t).refundedAmountMinor,
-		row(t).pendingRefundAmountMinor,
+		t.record().refundedAmountMinor,
+		t.record().pendingRefundAmountMinor,
 		(await fetch.mock.results[0]?.value)?.incompleteKind,
 	]).toEqual([200, 0, "gap"]);
 });
@@ -1184,9 +1076,9 @@ it("retains the four refunds on a same-key Tap checkout replay despite a lagging
 	expect((await t.startCheckout(body)).status).toBe(200);
 	expect(api.requests.filter((r) => r.path === "/v2/charges")).toHaveLength(2);
 	expect([
-		row(t).capturedAmountMinor,
-		row(t).refundedAmountMinor,
-		!!row(t).nextReconcileAt,
+		t.record().capturedAmountMinor,
+		t.record().refundedAmountMinor,
+		!!t.record().nextReconcileAt,
 	]).toEqual([1050, 750, expect.any(Boolean)]);
 });
 
@@ -1199,15 +1091,14 @@ it.each([
 	const first = api.refundOnProvider(3);
 	first.status = "PENDING";
 	expect((await admin("reconcile")).status).toBe(200);
-	expect(row(t).pendingRefundAmountMinor).toBe(300);
-	const beforeBlock = structuredClone(row(t));
-	// The 300 refund failed before the 900 refund succeeded. Both provider balances fit the charge.
+	expect(t.record().pendingRefundAmountMinor).toBe(300);
+	const beforeBlock = structuredClone(t.record());
 	first.status = "FAILED";
 	const second = api.refundOnProvider(9);
 	let includeSecond = mode === "matching list and detail";
 	const readOrder = provider.fetchOrder.bind(provider);
+	// Both lists serve an older view; individual GETs still see the current refunds.
 	provider.fetchOrder = async (...args) => {
-		// Both lists serve an older view; individual GETs still see the current refunds.
 		const current = [...api.refunds];
 		api.refunds.clear();
 		if (includeSecond) api.refunds.set(String(second.id), second);
@@ -1228,7 +1119,7 @@ it.each([
 	const ctx = await t.context();
 	const engine = { callbacks: undefined };
 	await expect(
-		reconcileOrder(ctx, engine, provider, row(t), id, { refundIds: [String(second.id)] }),
+		reconcileOrder(ctx, engine, provider, t.record(), id, { refundIds: [String(second.id)] }),
 	).rejects.toThrow(/exceed/);
 	expect(t.ledger().discrepancy).toBeDefined();
 	if (mode === "cached local row") expect(t.ledger().discrepancy?.refundIds).toContain(second.id);
@@ -1236,15 +1127,15 @@ it.each([
 	firstDetailOffline = false;
 	detailReads.length = 0;
 	await new Promise((resolve) => setTimeout(resolve, 5));
-	// The webhook dispatcher can retain this row across onPayload before calling reconcileOrder.
+	// The webhook dispatcher can hold this row across onPayload before reconciling.
 	await reconcileOrder(
 		ctx,
 		engine,
 		provider,
-		mode === "cached local row" ? beforeBlock : row(t),
+		mode === "cached local row" ? beforeBlock : t.record(),
 		id,
 	);
-	const current = row(t);
+	const current = t.record();
 	if (readLedger(current.appliedOperations).discrepancy) return;
 	expect({
 		available: refundableMinor(current),
@@ -1297,14 +1188,12 @@ it("admin reconcile retains the block or reserves the listed-only pending siblin
 });
 
 /**
- * A Tap order with a dashboard refund the charge shows pending and the refund list never shows
- * (reserved SAR 3.00 when `known`), then a refund command whose reply was lost, so the next refresh
- * runs the lookup inline. Unknown, the dashboard refund appears only after the command, settled.
+ * A Tap order with a dashboard refund only the charge shows (pending and reserved when `known`, else
+ * settled after the command), and a refund command whose reply was lost, so a refresh looks it up.
  */
 async function dashboardReservation(known = true) {
 	const { api, t, id } = await tapOrder();
-	const refresh = () =>
-		t.http("GET", `/gcc-payments/orders/${id}?refresh=true`, { headers: t.user });
+	const refresh = () => t.refresh(id);
 	let dashboardId = "";
 	const createDashboard = (status: string) => {
 		const dashboard = api.refundOnProvider(3, {});
@@ -1313,7 +1202,6 @@ async function dashboardReservation(known = true) {
 	};
 	if (known) createDashboard("PENDING");
 	const realList = api.provider.client.listRefunds.bind(api.provider.client);
-	/** What the list shows of the dashboard refund on each call of a refresh (nothing by default). */
 	const list: { show?: (row: TapRefund, call: number) => TapRefund | undefined } = {};
 	let listCalls = 0;
 	vi.spyOn(api.provider.client, "listRefunds").mockImplementation(async (body) => {
@@ -1337,11 +1225,7 @@ async function dashboardReservation(known = true) {
 	api.refundOnProvider(2, reference);
 	if (!known) createDashboard("REFUNDED");
 	listCalls = 0;
-	/**
-	 * Charge reads from here on: read 1 (the refresh's order read) as Tap has it when `known`; read 2
-	 * (the lookup's first, shown not yet captured) and later reads with the dashboard entry as `entry`
-	 * says.
-	 */
+	/** Read 1 is the refresh's own (as Tap has it when `known`); read 2 shows the charge uncaptured. */
 	const chargeReads = (entry: (item: TapEmbeddedRefund, read: number) => TapEmbeddedRefund[]) => {
 		const realCharge = api.provider.client.retrieveCharge.bind(api.provider.client);
 		let reads = 0;
@@ -1359,7 +1243,6 @@ async function dashboardReservation(known = true) {
 			};
 		});
 	};
-	/** The dashboard refund's own GET fails, or answers FAILED; every other GET answers as Tap has it. */
 	const ownRead = (fails: boolean) => {
 		const realRefund = api.provider.client.retrieveRefund.bind(api.provider.client);
 		return vi.spyOn(api.provider.client, "retrieveRefund").mockImplementation(async (refundId) => {
@@ -1383,8 +1266,18 @@ async function dashboardReservation(known = true) {
 	};
 }
 
-/** One charge read shows the dashboard refund settled; every later one shows it failed. */
-async function refreshAcrossReads(ownReadFails: boolean) {
+it.each([
+	[
+		"a reserved charge-only refund is not released by a pass that also saw it settled",
+		true,
+		{ answer: "inconclusive" },
+	],
+	[
+		"the same pass with a successful own GET keeps the reservation",
+		false,
+		{ answer: "found", state: "pending", disputed: true },
+	],
+])("%s", async (_title, ownReadFails, expected) => {
 	const run = await dashboardReservation();
 	const reads = run.chargeReads((item, read) => [
 		{ ...item, status: read === 2 ? "REFUNDED" : "FAILED" },
@@ -1396,34 +1289,13 @@ async function refreshAcrossReads(ownReadFails: boolean) {
 	expect(lookup).toHaveBeenCalledTimes(1);
 	expect(reads.mock.calls.length).toBeGreaterThanOrEqual(3);
 	const answer = await lookup.mock.results[0]?.value;
-	return {
-		answer: answer?.status as string | undefined,
-		booked: answer?.order?.operations?.find((op: { id: string }) => op.id === run.dashboardId) as
-			| { state?: string; disputed?: boolean }
-			| undefined,
-		reservedMinor: await run.reservedOf(),
-	};
-}
-
-it("a reserved charge-only refund is not released by a pass that also saw it settled", async () => {
-	const run = await refreshAcrossReads(true);
-	// The reservation stands until the conflict is resolved.
-	expect({ answer: run.answer, reservedMinor: run.reservedMinor }).toEqual({
-		answer: "inconclusive",
-		reservedMinor: 300,
-	});
-});
-
-it("the same pass with a successful own GET keeps the reservation", async () => {
-	const run = await refreshAcrossReads(false);
-	// The command's own refund is consistent everywhere, so its lookup is found; the dashboard refund
-	// is booked pending and disputed and stays reserved.
+	const booked = answer?.order?.operations?.find((op: { id: string }) => op.id === run.dashboardId);
 	expect({
-		answer: run.answer,
-		state: run.booked?.state,
-		disputed: run.booked?.disputed,
-		reservedMinor: run.reservedMinor,
-	}).toEqual({ answer: "found", state: "pending", disputed: true, reservedMinor: 300 });
+		answer: answer?.status,
+		state: booked?.state,
+		disputed: booked?.disputed,
+	}).toMatchObject(expected);
+	expect(await run.reservedOf()).toBe(300);
 });
 
 it("a reservation the engine already holds is never lowered by the smaller claim", async () => {
@@ -1437,7 +1309,6 @@ it("a reservation the engine already holds is never lowered by the smaller claim
 	expect((await run.refresh()).status).toBe(200);
 	const answer = await lookup.mock.results[0]?.value;
 	const booked = answer?.order?.operations?.find((op: { id: string }) => op.id === run.dashboardId);
-	// The lookup's order carries the larger claim an earlier read saw, and the reservation stays.
 	expect({ amount: booked?.amountMinor, disputed: booked?.disputed }).toEqual({
 		amount: 300,
 		disputed: true,
@@ -1478,7 +1349,6 @@ it("books new listed pending rows from their own reads, complete", async () => {
 	};
 	// Two refunds copied from one recording would contest its key, making the read a gap.
 	const b = withOwnKey({ ...a, id: "re_B" });
-	// Both pending at list and first detail. Then A settles, then B settles.
 	const { provider, http } = tapAdapter([
 		{ method: "GET", path: `/v2/charges/${charge.id}`, body: charge },
 		{ method: "POST", path: "/v2/refunds/list", body: { refunds: [a, b], has_more: false } },
@@ -1567,7 +1437,6 @@ it("keeps a row newly visible below the same head during Tap pagination", async 
 		.mockResolvedValueOnce({ refunds: rows.slice(0, 50), has_more: true })
 		.mockResolvedValueOnce({ refunds: rows.slice(50), has_more: false })
 		.mockResolvedValueOnce({ refunds: [head, fresh, ...rows.slice(1, 49)], has_more: true });
-	// The settled row the charge does not embed is booked from its own read.
 	detail.mockResolvedValue({ ...fresh });
 	const charge = chargeFixture("charge-captured-sar");
 	const result = await provider.fetchOrder(charge.id, logs().ctx);
@@ -1670,7 +1539,7 @@ describe("unshownRefunds and the reducer's hold", () => {
 
 	it("expects only the refunds the read was planned against, and none an operator acknowledged", () => {
 		const booked = bookedLedger(["r1", 1000, "succeeded"], ["r2", 300, "succeeded"]);
-		// r2 was booked after the read was planned: not expected of it.
+		// r2 was booked after the read was planned.
 		expect(unshownRefunds(booked, [shown([], ["r1"], booked)])).toEqual({
 			refundIds: ["r1"],
 			shortfallMinor: 1000,
@@ -1688,7 +1557,6 @@ describe("unshownRefunds and the reducer's hold", () => {
 			refundIds: [],
 			shortfallMinor: 0,
 		});
-		// A refund still open is not settled money the read must show.
 		const open = bookedLedger(["r1", 1000, "pending"]);
 		expect(unshownRefunds(open, [shown([], ["r1"], open)])).toEqual({
 			refundIds: [],
@@ -1750,7 +1618,6 @@ describe("unshownRefunds and the reducer's hold", () => {
 		});
 		const after = readLedger(String(lifted.patch?.appliedOperations));
 		expect(after.discrepancy).toBeUndefined();
-		// The acknowledgement records the settled amount it covered.
 		expect(after.entries["fake:refunded:r1"]).toMatchObject({
 			money: { acknowledged: { resolution: "lift-1", amountMinor: 1000 } },
 		});

@@ -10,6 +10,7 @@ import {
 	ledgerOf,
 	makeInstance,
 	paidCheckout,
+	refundOp,
 	settledCheckout,
 } from "../_harness";
 import { tapOrder } from "../_tap-api";
@@ -399,7 +400,6 @@ describe("webhook processing", () => {
 		expect(res.status).toBe(503);
 		expect(res.body.code).toBe("WEBHOOK_PROCESSING");
 		expect(payloads).toBe(0);
-		// The money was still written, and the other worker's claim was left alone.
 		expect(t.orderRow("lease").status).toBe("fully_captured");
 		expect(t.rows("gccPaymentWebhookEvent")[0]).toMatchObject({
 			status: "processing",
@@ -505,16 +505,9 @@ describe("routing reads on Tap webhooks", () => {
 	] as const)("applies a webhook routing read only in the order's currency (%s)", async (currency) => {
 		const { api, t, id } = await tapOrder();
 		api.refundOnProvider(2);
-		// The refund the webhook names exists; the adapter's routing read is in `currency`.
 		vi.spyOn(api.provider, "resolveWebhookTarget").mockResolvedValue({
 			providerOrderId: id,
-			refund: {
-				kind: "refunded",
-				id: "re_routing_read",
-				amountMinor: 200,
-				currency,
-				state: "succeeded",
-			},
+			refund: refundOp("re_routing_read", 200, { currency }),
 		});
 		const res = await t.http("POST", "/gcc-payments/webhooks/tap", api.webhook("refund-sar"));
 		expect(res.status).toBe(200);
@@ -550,7 +543,6 @@ describe("callback delivery", () => {
 		await settledCheckout(t, { orderReferenceId: "cb-sweep" });
 		expect(seen).toHaveLength(1);
 		expect(t.orderRow("cb-sweep").callbacksDueAt).toBeInstanceOf(Date);
-		// Nothing about the paid order needs a provider read.
 		expect(t.orderRow("cb-sweep").nextReconcileAt ?? null).toBeNull();
 		fail = false;
 		const reads = t.gateway.callsOf("fetchOrder").length;
@@ -572,7 +564,6 @@ describe("callback delivery", () => {
 			},
 		});
 		await settledCheckout(t, { orderReferenceId: "cb-backoff" });
-		// The first retry is due at once.
 		expect((await t.sweep()).callbacks).toEqual({ orders: 1, delivered: 0, failed: 1 });
 		const due = t.orderRow("cb-backoff").callbacksDueAt as Date;
 		expect(due.getTime()).toBeGreaterThan(Date.now() + 20_000);

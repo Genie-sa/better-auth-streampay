@@ -17,9 +17,8 @@ import {
 	refundAllowanceUsed,
 	refundableMinor,
 } from "../../../src/payments/plugins/order";
-import { snapshotFacts } from "../../../src/payments/plugins/reconcile";
-import { statusVoidId } from "../../../src/payments/plugins/snapshot";
-import { makeInstance, paidOrder, sar } from "../_harness";
+import { snapshotFacts, statusVoidId } from "../../../src/payments/plugins/snapshot";
+import { makeInstance, paidOrder, refundOp, sar } from "../_harness";
 
 const provider = { id: "fake" };
 const options = {
@@ -48,7 +47,6 @@ function order(overrides: Partial<OrderRecord> = {}): OrderRecord {
 	};
 }
 
-/** Applies facts the way the store does: patch onto the row. */
 function apply(row: OrderRecord, facts: OrderFact[]): OrderRecord {
 	const { patch } = reduceFacts(row, provider, facts, options);
 	return patch ? ({ ...row, ...patch, version: (row.version ?? 0) + 1 } as OrderRecord) : row;
@@ -57,8 +55,12 @@ function apply(row: OrderRecord, facts: OrderFact[]): OrderRecord {
 const capture: OrderFact = { kind: "captured", id: "pay_1", amountMinor: 10000, currency: "SAR" };
 const paid = () => apply(order(), [capture]);
 
-function refundFact(amountMinor: number, id = "re_1"): OrderFact {
-	return { kind: "refund", id, amountMinor, currency: "SAR", state: "succeeded" };
+function refundFact(
+	amountMinor: number,
+	id = "re_1",
+	state: "succeeded" | "pending" | "unknown" | "failed" = "succeeded",
+): OrderFact {
+	return { kind: "refund", id, amountMinor, currency: "SAR", state };
 }
 
 function owed(row: OrderRecord) {
@@ -89,9 +91,7 @@ describe("reduceFacts", () => {
 	});
 
 	it("reserves a pending refund, then settles it into refunded money", () => {
-		const pending = apply(paid(), [
-			{ kind: "refund", id: "re_1", amountMinor: 4000, currency: "SAR", state: "pending" },
-		]);
+		const pending = apply(paid(), [refundFact(4000, "re_1", "pending")]);
 		expect(pending).toMatchObject({ pendingRefundAmountMinor: 4000, refundedAmountMinor: 0 });
 		expect(refundableMinor(pending)).toBe(6000);
 		const settled = apply(pending, [refundFact(4000)]);
@@ -104,12 +104,8 @@ describe("reduceFacts", () => {
 	});
 
 	it("releases the reserved amount when a refund fails with amount 0", () => {
-		const pending = apply(paid(), [
-			{ kind: "refund", id: "re_1", amountMinor: 4000, currency: "SAR", state: "unknown" },
-		]);
-		const failed = apply(pending, [
-			{ kind: "refund", id: "re_1", amountMinor: 0, currency: "SAR", state: "failed" },
-		]);
+		const pending = apply(paid(), [refundFact(4000, "re_1", "unknown")]);
+		const failed = apply(pending, [refundFact(0, "re_1", "failed")]);
 		expect(failed).toMatchObject({ pendingRefundAmountMinor: 0, refundedAmountMinor: 0 });
 		expect(refundableMinor(failed)).toBe(10000);
 		expect(refundAllowanceUsed(failed)).toBe(false);
@@ -117,9 +113,7 @@ describe("reduceFacts", () => {
 	});
 
 	it("never moves settled refund money back on a later failure report", () => {
-		const after = apply(apply(paid(), [refundFact(4000)]), [
-			{ kind: "refund", id: "re_1", amountMinor: 0, currency: "SAR", state: "failed" },
-		]);
+		const after = apply(apply(paid(), [refundFact(4000)]), [refundFact(0, "re_1", "failed")]);
 		expect(after.refundedAmountMinor).toBe(4000);
 	});
 
@@ -160,12 +154,6 @@ describe("reduceFacts", () => {
 		expect(() =>
 			reduceFacts(order(), provider, [{ ...capture, currency: "USD" }], options),
 		).toThrow(/USD/);
-	});
-
-	it("retains previously recorded capture columns without an attempt balance journal", async () => {
-		const { t, id } = await paidOrder({ ref: "existing-money" });
-		await t.webhook({ type: "updated", orderId: id });
-		expect(t.orderRow("existing-money").capturedAmountMinor).toBe(10000);
 	});
 
 	it("owes callbacks with stable IDs", () => {
@@ -225,13 +213,9 @@ describe("reduceFacts validation", () => {
 	});
 
 	it("holds one total per order: captures beyond the order amount are refused", () => {
-		const second: OrderFact = {
-			kind: "captured",
-			id: "pay_2",
-			amountMinor: 10000,
-			currency: "SAR",
-		};
-		expect(() => reduceFacts(paid(), provider, [second], options)).toThrow(/exceed/);
+		expect(() => reduceFacts(paid(), provider, [{ ...capture, id: "pay_2" }], options)).toThrow(
+			/exceed/,
+		);
 	});
 });
 
@@ -335,8 +319,8 @@ describe("callbacks carry totals; voids are one order total", () => {
 		gateway
 			.order(id)
 			.operations.push(
-				{ id: "a", kind: "refunded", currency: "SAR", state: "pending", amountMinor: 1000 },
-				{ id: "b", kind: "refunded", currency: "SAR", state: "pending", amountMinor: 2000 },
+				refundOp("a", 1000, { state: "pending" }),
+				refundOp("b", 2000, { state: "pending" }),
 			);
 		gateway.voidPayment(id);
 		async function readTwice() {

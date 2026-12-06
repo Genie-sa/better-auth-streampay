@@ -42,6 +42,7 @@ import {
 	refundView,
 	writeLedger,
 } from "../../src/payments/plugins/ledger";
+import { type OrderFact, type OrderRecord, reduceFacts } from "../../src/payments/plugins/order";
 import { orders } from "../../src/payments/plugins/orders";
 import { type WebhooksSubpluginOptions, webhooks } from "../../src/payments/plugins/webhooks";
 
@@ -69,7 +70,6 @@ export interface FakeOrder {
 	refundable?: boolean;
 	partialRefundable?: boolean;
 	input: PaymentCheckoutInput;
-	/** The request key each refund was created with, by refund ID. */
 	refundKeys: Map<string, string>;
 }
 
@@ -85,7 +85,6 @@ export class FakeGateway {
 	readonly calls: Array<{ method: string; args: unknown[] }> = [];
 	readonly handshakes: Array<Record<string, unknown> | undefined> = [];
 	refundMode: RefundMode = "succeeded";
-	/** Snapshots report the attempt's request key, as the real adapters do. */
 	reportRequestKeys = true;
 	reportCheckoutUrls = true;
 	/** A create with a request key the gateway has seen returns that checkout (Tap semantics). */
@@ -98,7 +97,7 @@ export class FakeGateway {
 	createFailure: "reject" | "lost" | null = null;
 	/** Runs after the provider object exists and before the create response returns. */
 	onCreated?: (order: FakeOrder) => Promise<void> | void;
-	/** Replaces the next `fetchOrder` answers, oldest first (stale or tampered snapshots). */
+	/** Replaces the next `fetchOrder` answers, oldest first. */
 	readonly snapshotOverrides: Array<(state: PaymentOrderState) => PaymentOrderState> = [];
 	fetchFailure: Error | null = null;
 	private sequence = 0;
@@ -129,7 +128,6 @@ export class FakeGateway {
 		return this.calls.filter((call) => call.method === method);
 	}
 
-	/** A captured payment (auto-capture card flow). */
 	pay(providerOrderId: string, amountMinor?: number): FakeOrder {
 		const order = this.order(providerOrderId);
 		const paymentId = `pay_${providerOrderId}`;
@@ -146,7 +144,6 @@ export class FakeGateway {
 		return order;
 	}
 
-	/** A failed attempt; the hosted checkout stays payable. */
 	failAttempt(providerOrderId: string, reason = "insufficient funds"): FakeOrder {
 		const order = this.order(providerOrderId);
 		order.attempts.push({ id: this.next("att"), status: "failed", failureReason: reason });
@@ -246,7 +243,6 @@ export const FULL_CAPABILITIES: ProviderCapabilities = {
 
 export interface FakeProviderOptions {
 	capabilities?: Partial<ProviderCapabilities>;
-	/** Drops optional methods to model a thinner adapter. */
 	without?: Array<
 		"fetchRefund" | "findCheckoutsByReference" | "voidPayment" | "cancelCheckout" | "findRefund"
 	>;
@@ -507,7 +503,7 @@ export interface InstanceOptions {
 	/** The gateway behind custom `providers`, so helpers drive the same one. */
 	gateway?: FakeGateway;
 	providers?: Record<string, PaymentProvider>;
-	/** Options for the default fake provider; ignored when `providers` is given. */
+	/** Ignored when `providers` is given. */
 	fake?: FakeProviderOptions;
 	checkout?: Partial<CheckoutSubpluginOptions>;
 	webhooks?: Partial<WebhooksSubpluginOptions>;
@@ -650,7 +646,6 @@ export async function makeInstance(options: InstanceOptions = {}) {
 		return http("POST", "/gcc-payments/checkout", { body: { provider: "fake", ...body }, headers });
 	}
 
-	/** The return URL the engine gave the provider for its most recent checkout. */
 	function returnUrl(order: FakeOrder = gateway.last()): string {
 		return order.input.urls.return;
 	}
@@ -679,12 +674,10 @@ export async function makeInstance(options: InstanceOptions = {}) {
 		return callbacks.filter((callback) => callback.type === type);
 	}
 
-	/** The scheduled pass, through the bound server action. */
 	function sweep(body: { limit?: number; staleAfterMinutes?: number; maxAgeDays?: number } = {}) {
 		return auth.api.gccPaymentsReconcilePending({ body: { staleAfterMinutes: 0, ...body } });
 	}
 
-	/** An endpoint-shaped context for calling engine internals directly. */
 	async function context(): Promise<GenericEndpointContext> {
 		return { context: await auth.$context } as unknown as GenericEndpointContext;
 	}
@@ -742,12 +735,20 @@ export async function makeInstance(options: InstanceOptions = {}) {
 		return readLedger(orderRow(orderReferenceId).appliedOperations as string | null | undefined);
 	}
 
+	function record(orderReferenceId?: string): OrderRecord {
+		return orderRow(orderReferenceId) as unknown as OrderRecord;
+	}
+
+	function refresh(providerOrderId: string, headers: Headers = user) {
+		return http("GET", `/gcc-payments/orders/${providerOrderId}?refresh=true`, { headers });
+	}
+
 	return {
 		auth,
 		db,
 		gateway,
 		providers,
-		/** The default fake provider, the object the plugin calls; throws when the instance has none. */
+		/** The default fake provider, the object the plugin calls. */
 		get fake(): PaymentProvider<"fake"> {
 			const provider = providers.fake;
 			if (!provider) throw new Error("instance has no fake provider");
@@ -756,6 +757,8 @@ export async function makeInstance(options: InstanceOptions = {}) {
 		admin: adminRequest,
 		commands,
 		ledger,
+		record,
+		refresh,
 		callbacks,
 		callbacksOf,
 		http,
@@ -785,7 +788,6 @@ export async function paidCheckout(instance: Instance, body: Record<string, unkn
 	return { providerOrderId, orderReferenceId: String(res.body.orderReferenceId), response: res };
 }
 
-/** A promise the test resolves by hand, for holding one side of a race at a chosen point. */
 export function deferred(): { promise: Promise<void>; resolve: () => void } {
 	let resolve!: () => void;
 	const promise = new Promise<void>((done) => {
@@ -807,7 +809,6 @@ export function ledgerOf(row: { appliedOperations?: unknown }): Record<string, L
 	return readLedger((row.appliedOperations as string | null | undefined) ?? null).entries;
 }
 
-/** The order's refund entries, each with its derived state, amount and identity. */
 export function refundEntries(row: {
 	appliedOperations?: unknown;
 }): Array<RefundEntry & RefundView> {
@@ -833,12 +834,74 @@ export function sar(amount: number | string): { currency: "SAR"; amount: string 
 	};
 }
 
+/** A succeeded SAR refund operation. */
+export function refundOp(
+	id: string,
+	amountMinor: number,
+	extra: Partial<PaymentMoneyOperation> = {},
+): PaymentMoneyOperation {
+	return { id, kind: "refunded", currency: "SAR", state: "succeeded", amountMinor, ...extra };
+}
+
+/** Reduces facts onto a stored row the way the store does, owing every callback. */
+export function writeFacts(row: OrderRecord, ...facts: OrderFact[]): OrderRecord {
+	const { patch } = reduceFacts(row, { id: "fake" }, facts, {
+		owes: () => true,
+		logger: silentLogger,
+	});
+	return patch ? { ...row, ...patch, version: (row.version ?? 0) + 1 } : row;
+}
+
+/** A refund command on a stored row: pending, or with `named` a completed hold awaiting that refund. */
+export function refundClaim(id: string, amountMinor = 3000, named?: string, reference = id) {
+	const target = {
+		operation: "refund",
+		providerOrderId: "payment",
+		amountMinor,
+		currency: "SAR",
+		reference,
+		requestKey: id,
+		reservedAt: 1,
+	};
+	const common = { id, key: JSON.stringify(["refund", id]), hash: `hash-${id}` };
+	return named
+		? { ...common, state: "completed", result: {}, awaiting: { ...target, refundId: named } }
+		: { ...common, state: "pending", ...target };
+}
+
+/** A stored 100.00 order "payment", captured in full under `captureId`, holding these commands. */
+export function capturedRow(
+	captureId: string,
+	...claims: ReturnType<typeof refundClaim>[]
+): OrderRecord {
+	const fresh: OrderRecord = {
+		id: "local",
+		provider: "fake",
+		providerOrderId: "payment",
+		orderReferenceId: "order",
+		status: "new",
+		currency: "SAR",
+		amountMinor: 10000,
+		capturedAmountMinor: 0,
+		refundedAmountMinor: 0,
+		createdAt: new Date(0),
+		updatedAt: new Date(0),
+	};
+	const captured = writeFacts(fresh, {
+		kind: "captured",
+		currency: "SAR",
+		id: captureId,
+		amountMinor: 10000,
+	});
+	return { ...captured, moneyCommands: JSON.stringify(claims) };
+}
+
 type InstanceExtras = Omit<InstanceOptions, "gateway" | "providers" | "fake">;
 
 export interface PaidOrderOptions extends FakeProviderOptions {
-	/** The order reference; default "review". */
+	/** Default "review". */
 	ref?: string;
-	/** The captured amount; default the order amount. */
+	/** Default the order amount. */
 	paidMinor?: number;
 	instance?: InstanceExtras;
 }
@@ -849,7 +912,6 @@ export interface PaidOrder {
 	fake: PaymentProvider<"fake">;
 	id: string;
 	ref: string;
-	/** The fake gateway's capture ID. */
 	capture: string;
 	admin(action?: AdminAction, body?: Record<string, unknown>): Promise<HttpResult>;
 }
@@ -875,7 +937,6 @@ export interface LostRefundOptions extends PaidOrderOptions {
 	refundMinor?: number;
 	/** Default "lost". */
 	merchantRefundId?: string;
-	/** Sets `gateway.refundLookup` once the command is pending. */
 	lookup?: "inconclusive";
 	/** Ages the command past the in-flight grace; default true. */
 	age?: boolean;
@@ -883,7 +944,6 @@ export interface LostRefundOptions extends PaidOrderOptions {
 
 export interface LostRefund extends PaidOrder {
 	commandId: string;
-	/** The request key the refund was sent with. */
 	key: string;
 	resolve(outcome: "applied" | "not_applied", extra?: Record<string, unknown>): Promise<HttpResult>;
 	assign(refundIds: string[], commandId?: string | null, reason?: string): Promise<HttpResult>;

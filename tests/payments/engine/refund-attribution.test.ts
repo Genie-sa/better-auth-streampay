@@ -7,14 +7,14 @@ import { readLedger, writeLedger } from "../../../src/payments/plugins/ledger";
 import {
 	type OrderFact,
 	type OrderRecord,
-	reduceFacts,
 	refundableMinor,
 } from "../../../src/payments/plugins/order";
-import { snapshotFacts } from "../../../src/payments/plugins/reconcile";
 import { needsReconcile } from "../../../src/payments/plugins/schedule";
+import { snapshotFacts } from "../../../src/payments/plugins/snapshot";
 import { TAP_CAPABILITIES } from "../../../src/payments/providers/tap";
 import type { TapRefund } from "../../../src/payments/providers/tap/types";
 import {
+	capturedRow,
 	deferred,
 	type Instance,
 	ledgerOf,
@@ -22,8 +22,11 @@ import {
 	type PaidOrder,
 	type PaidOrderOptions,
 	paidOrder,
+	refundClaim,
 	refundEntries,
+	refundOp,
 	sar,
+	writeFacts,
 } from "../_harness";
 import { moyasarOrder } from "../_moyasar-api";
 import { type TapApi, tapOrder } from "../_tap-api";
@@ -43,33 +46,10 @@ function refund(
 const updated = (order: Pick<PaidOrder, "t" | "id">) =>
 	order.t.webhook({ type: "updated", orderId: order.id });
 
-const refresh = (t: Instance, id: string) =>
-	t.http("GET", `/gcc-payments/orders/${id}?refresh=true`, { headers: t.user });
-
-const stored = (t: Instance) => t.orderRow() as unknown as OrderRecord;
+const land = (o: Pick<PaidOrder, "gateway" | "id">, ...operations: PaymentMoneyOperation[]) =>
+	o.gateway.order(o.id).operations.push(...operations);
 
 const pendingKey = (t: Instance) => String((t.commands()[0] as PendingCommand).requestKey);
-
-const refundOp = (
-	id: string,
-	extra: Partial<PaymentMoneyOperation> = {},
-): PaymentMoneyOperation => ({
-	id,
-	kind: "refunded",
-	state: "succeeded",
-	amountMinor: 3000,
-	currency: "SAR",
-	...extra,
-});
-
-/** Reduces facts onto a stored row the way the store does. */
-function write(row: OrderRecord, ...facts: OrderFact[]): OrderRecord {
-	const { patch } = reduceFacts(row, { id: "fake" }, facts, {
-		owes: () => true,
-		logger: { warn() {} },
-	});
-	return patch ? { ...row, ...patch, version: (row.version ?? 0) + 1 } : row;
-}
 
 function factRefund(
 	state: "succeeded" | "unknown" | "pending" | "failed",
@@ -80,48 +60,6 @@ function factRefund(
 	return { kind: "refund", currency: "SAR", state, id, amountMinor, ...identity };
 }
 
-/** A refund command on the stored row: pending, or with `named` an operator hold naming that refund. */
-function claim(id: string, amountMinor = 3000, named?: string, reference = id) {
-	const target = {
-		operation: "refund",
-		providerOrderId: "payment",
-		amountMinor,
-		currency: "SAR",
-		reference,
-		requestKey: id,
-		reservedAt: 1,
-	};
-	const common = { id, key: JSON.stringify(["refund", id]), hash: `hash-${id}` };
-	return named
-		? { ...common, state: "completed", result: {}, awaiting: { ...target, refundId: named } }
-		: { ...common, state: "pending", ...target };
-}
-
-/** A row with one 10000 capture and these commands. */
-function paid(...claims: ReturnType<typeof claim>[]): OrderRecord {
-	const fresh: OrderRecord = {
-		id: "local",
-		provider: "fake",
-		providerOrderId: "payment",
-		orderReferenceId: "order",
-		status: "new",
-		currency: "SAR",
-		amountMinor: 10000,
-		capturedAmountMinor: 0,
-		refundedAmountMinor: 0,
-		createdAt: new Date(0),
-		updatedAt: new Date(0),
-	};
-	const captured = write(fresh, {
-		kind: "captured",
-		currency: "SAR",
-		id: "pay",
-		amountMinor: 10000,
-	});
-	return { ...captured, moneyCommands: JSON.stringify(claims) };
-}
-
-/** A complete provider read of the row's order: the capture and these refunds. */
 function read(row: OrderRecord, operations: PaymentMoneyOperation[], refundedAmountMinor = 0) {
 	const remote: PaymentOrderState = {
 		raw: {},
@@ -135,7 +73,7 @@ function read(row: OrderRecord, operations: PaymentMoneyOperation[], refundedAmo
 			...operations,
 		],
 	};
-	return write(row, ...snapshotFacts(row, remote));
+	return writeFacts(row, ...snapshotFacts(row, remote));
 }
 
 describe("a refund after a failed one under Moyasar's naming", () => {
@@ -266,7 +204,7 @@ describe("a snapshot or lookup completes a command only by identity; money is al
 		});
 		expect(lost.body.code).toBe("REFUND_OUTCOME_UNKNOWN");
 		api.refundOnProvider(200);
-		await refresh(t, id);
+		await t.refresh(id);
 		expect(t.orderRow().refundedAmountMinor).toBe(200);
 		expect(refundEntries(t.orderRow())).toEqual([
 			expect.not.objectContaining({ request: expect.anything() }),
@@ -294,7 +232,7 @@ describe("a snapshot or lookup completes a command only by identity; money is al
 		expect(reply.body.code).toBe("REFUND_OUTCOME_UNKNOWN");
 		// The same merchant reference and amount, but another request's key.
 		api.refundOnProvider(2, { merchant: "r3", idempotent: "another-command" });
-		await refresh(t, id);
+		await t.refresh(id);
 		expect(t.commands()).toEqual([expect.objectContaining({ state: "pending" })]);
 		expect(t.orderRow().refundedAmountMinor).toBe(200);
 	});
@@ -308,7 +246,7 @@ describe("a snapshot or lookup completes a command only by identity; money is al
 		expect((await t.admin(id, "refund", body)).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
 		const exact = api.refundOnProvider(2, { merchant: "return-42", idempotent: pendingKey(t) });
 		api.refundOnProvider(2, { merchant: "return-42" });
-		await refresh(t, id);
+		await t.refresh(id);
 		expect(t.orderRow().refundedAmountMinor).toBe(400);
 		t.ageCommands();
 		const retry = await t.admin(id, "refund", body);
@@ -318,19 +256,13 @@ describe("a snapshot or lookup completes a command only by identity; money is al
 
 	it("snapshot attribution prefers the exact key over a reference-only operation", async () => {
 		const o = await lostRefundCommand({ refundMinor: 2000, merchantRefundId: "r-1", age: false });
-		// A dashboard refund under the same reference, and the engine's own under its key.
 		const common = {
 			kind: "refunded",
 			amountMinor: 2000,
 			currency: "SAR",
 			reference: "r-1",
 		} as const;
-		o.gateway
-			.order(o.id)
-			.operations.push(
-				{ ...common, id: "re_dashboard" },
-				{ ...common, id: "re_exact", requestKey: o.key },
-			);
+		land(o, { ...common, id: "re_dashboard" }, { ...common, id: "re_exact", requestKey: o.key });
 		await updated(o);
 		expect(o.t.orderRow().refundedAmountMinor).toBe(4000);
 		expect(o.t.commands()[0]).toMatchObject({
@@ -366,7 +298,7 @@ describe("a snapshot or lookup completes a command only by identity; money is al
 		});
 		vi.spyOn(o.fake, "findRefund").mockResolvedValue({
 			status: "found",
-			operation: refundOp("keyless"),
+			operation: refundOp("keyless", 3000),
 		});
 		const retry = await refund(o, "30.00", "r");
 		expect([retry.status, o.t.commands()[0]?.state]).toEqual([409, "pending"]);
@@ -376,9 +308,9 @@ describe("a snapshot or lookup completes a command only by identity; money is al
 		const o = await paidOrder({ capabilities: { refundsCarryRequestKey: true }, paidMinor: 800 });
 		o.gateway.refundLookup = "inconclusive";
 		const sent = vi.spyOn(o.fake, "refund").mockImplementationOnce(async (_, request) => {
-			o.gateway.order(o.id).operations.push(
-				refundOp("attached", {
-					amountMinor: 200,
+			land(
+				o,
+				refundOp("attached", 200, {
 					requestKey: request.idempotencyKey,
 					requestKeyAttribution: "observed",
 				}),
@@ -426,7 +358,7 @@ describe("a snapshot or lookup completes a command only by identity; money is al
 });
 
 describe("a reference-only match", () => {
-	/** A refund command whose request never reached the provider, and a dashboard refund under its reference. */
+	/** A lost refund command and a dashboard refund under its reference, matched provisionally. */
 	async function provisional(capabilities: Partial<ProviderCapabilities> = {}) {
 		const x = await lostRefundCommand({
 			capabilities,
@@ -434,35 +366,33 @@ describe("a reference-only match", () => {
 			merchantRefundId: "same",
 			age: false,
 		});
-		x.gateway.order(x.id).operations.push(refundOp("dashboard", { reference: "same" }));
+		land(x, refundOp("dashboard", 3000, { reference: "same" }));
 		expect((await x.admin("reconcile")).status).toBe(200);
-		// The provisional completion keeps the dispatch's lease and in-flight grace; age them so later
-		// operator decisions come after it.
+		// The provisional completion keeps the in-flight grace; age it so later decisions come after it.
 		x.t.ageCommands();
 		return x;
 	}
 
 	it("gives the same reservation for a reference match followed by evidence of ambiguity as for one batch", () => {
-		const start = paid(claim("ours"));
+		const start = capturedRow("pay", refundClaim("ours"));
 		const success = factRefund("succeeded", 3000, "one", { reference: "ours" });
 		const failure = factRefund("failed", 0, "two", { reference: "ours" });
-		const batch = write(start, success, failure);
-		const split = write(write(start, success), failure);
+		const batch = writeFacts(start, success, failure);
+		const split = writeFacts(writeFacts(start, success), failure);
 		expect(refundableMinor(batch)).toBe(4000);
 		expect(refundableMinor(split)).toBe(refundableMinor(batch));
 	});
 
-	it("P5 requires one reference-only candidate even when one of two candidates failed", () => {
-		const operation = refundOp("", { reference: "current" });
+	it("requires one reference-only candidate even when one of two candidates failed", () => {
+		const operation = refundOp("", 3000, { reference: "current" });
 		const reconciled = read(
-			paid(claim("current")),
+			capturedRow("pay", refundClaim("current")),
 			[
 				{ ...operation, id: "one", state: "failed" },
 				{ ...operation, id: "two", state: "succeeded" },
 			],
 			3000,
 		);
-		// Two operations carry the reference: neither proves this command, which stays reserved.
 		expect(readCommands(reconciled.moneyCommands ?? null)).toEqual([
 			expect.objectContaining({ id: "current", state: "pending" }),
 		]);
@@ -471,11 +401,12 @@ describe("a reference-only match", () => {
 	});
 
 	it("keeps reference-only attribution ambiguous across overlapping partial reads", () => {
-		const earlier = write(paid(), factRefund("failed", 3000, "old", { reference: "current" }));
-		const row = { ...earlier, moneyCommands: JSON.stringify([claim("current")]) };
-		const after = read(row, [
-			refundOp("new", { amountMinor: 3000, state: "pending", reference: "current" }),
-		]);
+		const earlier = writeFacts(
+			capturedRow("pay"),
+			factRefund("failed", 3000, "old", { reference: "current" }),
+		);
+		const row = { ...earlier, moneyCommands: JSON.stringify([refundClaim("current")]) };
+		const after = read(row, [refundOp("new", 3000, { state: "pending", reference: "current" })]);
 		expect(after.pendingRefundAmountMinor).toBe(3000);
 		expect(readCommands(after.moneyCommands)[0]?.state).toBe("pending");
 		expect(refundableMinor(after)).toBe(4000);
@@ -484,7 +415,7 @@ describe("a reference-only match", () => {
 	it("two reference-only operations are ambiguous and complete nothing", async () => {
 		const o = await lostRefundCommand({ refundMinor: 2000, merchantRefundId: "r-1", age: false });
 		for (const id of ["re_a", "re_b"])
-			o.gateway.order(o.id).operations.push({
+			land(o, {
 				id,
 				kind: "refunded",
 				amountMinor: 2000,
@@ -506,22 +437,18 @@ describe("a reference-only match", () => {
 		const commandId = String(lost.body.commandId);
 		await updated(o);
 		expect(o.t.commands()[0]).toMatchObject({ state: "completed", binding: { reference: "ours" } });
-		expect(refundableMinor(stored(o.t))).toBe(7000);
+		expect(refundableMinor(o.t.record())).toBe(7000);
 		const [refundId] = o.gateway
 			.order(o.id)
 			.operations.filter((operation) => operation.kind === "refunded")
 			.map((operation) => operation.id);
-		// Another operation under the same merchant reference: the attribution is no longer unique.
-		o.gateway
-			.order(o.id)
-			.operations.push(refundOp("other", { state: "failed", amountMinor: 0, reference: "ours" }));
+		land(o, refundOp("other", 0, { state: "failed", reference: "ours" }));
 		await updated(o);
 		expect(o.t.commands()[0]).toMatchObject({ unproven: true });
-		expect([refundableMinor(stored(o.t)), needsReconcile(stored(o.t))]).toEqual([4000, true]);
+		expect([refundableMinor(o.t.record()), needsReconcile(o.t.record())]).toEqual([4000, true]);
 		expect((await o.admin()).body.commands).toEqual([
 			expect.objectContaining({ id: commandId, state: "awaiting_reconciliation" }),
 		]);
-		// The provisional completion kept the dispatch's in-flight grace; the operator acts after it.
 		o.t.ageCommands();
 		const confirmed = await o.admin("resolve-command", {
 			commandId,
@@ -529,7 +456,7 @@ describe("a reference-only match", () => {
 			refundId,
 		});
 		expect(confirmed.body).toMatchObject({ command: "updated" });
-		const after = stored(o.t);
+		const after = o.t.record();
 		expect([refundableMinor(after), needsReconcile(after)]).toEqual([7000, false]);
 		expect(readCommands(after.moneyCommands)[0]).not.toHaveProperty("binding");
 	});
@@ -545,9 +472,9 @@ describe("a reference-only match", () => {
 				merchantRefundId: "hold",
 			});
 			expect((await x.resolve("applied")).status).toBe(200);
-			x.gateway.order(x.id).operations.push(refundOp("dashboard", { reference: "hold" }));
+			land(x, refundOp("dashboard", 3000, { reference: "hold" }));
 			await x.admin("reconcile");
-			expect(refundableMinor(stored(x.t))).toBe(single && !keyed ? 7000 : 4000);
+			expect(refundableMinor(x.t.record())).toBe(single && !keyed ? 7000 : 4000);
 		}
 	});
 
@@ -562,17 +489,15 @@ describe("a reference-only match", () => {
 				merchantRefundId: "retry",
 				age: false,
 			});
-			x.gateway
-				.order(x.id)
-				.operations.push(refundOp("dashboard", { amountMinor: 2000, reference: "retry" }));
+			land(x, refundOp("dashboard", 2000, { reference: "retry" }));
 			expect((await x.admin("reconcile")).status).toBe(200);
-			expect(refundableMinor(stored(x.t))).toBe(
+			expect(refundableMinor(x.t.record())).toBe(
 				multipleRefunds || refundsCarryRequestKey ? 6000 : 8000,
 			);
 			expect(x.t.commands()[0]?.state).toBe(refundsCarryRequestKey ? "pending" : "completed");
 			x.t.ageCommands();
 			expect((await x.resolve("applied", { refundId: "dashboard" })).status).toBe(200);
-			expect(refundableMinor(stored(x.t))).toBe(refundsCarryRequestKey ? 6000 : 8000);
+			expect(refundableMinor(x.t.record())).toBe(refundsCarryRequestKey ? 6000 : 8000);
 		}
 	});
 
@@ -588,7 +513,7 @@ describe("a reference-only match", () => {
 		api.onRefund = null;
 		expect((await t.admin(id, "refund", body)).status).toBe(200);
 		expect(api.refunds.size).toBe(2);
-		const row = stored(t);
+		const row = t.record();
 		expect(row.refundedAmountMinor === 500 || !!row.nextReconcileAt).toBe(true);
 	});
 
@@ -603,8 +528,7 @@ describe("a reference-only match", () => {
 		const op = x.receipt("f", 0, { state: "failed", key: null });
 		op.reference = "split";
 		await x.admin("reconcile");
-		// Settled failed by its merchant reference beside the payment-wide terminal fact, provisional on a
-		// provider that takes several refunds: 400 stays reserved until evidence proves the match.
+		// On a multi-refund provider a reference-only failure stays provisional until the key proves it.
 		expect(x.t.commands()[0]).toMatchObject({ result: { state: "failed" }, unproven: true });
 		expect(x.t.commands()[0]).toHaveProperty("failedTarget");
 		op.requestKey = x.key;
@@ -613,8 +537,7 @@ describe("a reference-only match", () => {
 	});
 
 	it("never binds a Tap refund to a dashboard refund under its reference while the dispatch runs", async () => {
-		// Tap promises the request key on its refunds, so a keyless refund reusing the reference is not
-		// the command's: no provisional match is made and the command's own reply answers it.
+		// Tap promises the request key, so a keyless refund reusing the reference is not the command's.
 		expect(TAP_CAPABILITIES.refundsCarryRequestKey).toBe(true);
 		const { api, t, id } = await tapOrder();
 		const entered = deferred();
@@ -641,7 +564,7 @@ describe("a reference-only match", () => {
 		const reply = await answer;
 		expect(reply.status).toBe(200);
 		expect(reply.body.refundId).toEqual(actual);
-		const row = stored(t);
+		const row = t.record();
 		expect([row.refundedAmountMinor, refundableMinor(row)]).toEqual([400, 650]);
 		expect(readCommands(row.moneyCommands)[0]).toMatchObject({
 			state: "completed",
@@ -652,23 +575,19 @@ describe("a reference-only match", () => {
 
 	it("is superseded by a refund carrying the command's key, in the write that records it", async () => {
 		const x = await provisional();
-		// The fake takes several refunds: a reference-only match keeps the command's 3000 reserved beside
-		// the dashboard refund until its key proves it.
 		expect(x.t.commands()[0]).toMatchObject({
 			state: "completed",
 			binding: { reference: "same" },
 			unproven: true,
 		});
-		expect(refundableMinor(stored(x.t))).toBe(4000);
-		x.gateway
-			.order(x.id)
-			.operations.push(refundOp("actual", { reference: "same", requestKey: x.key }));
+		expect(refundableMinor(x.t.record())).toBe(4000);
+		land(x, refundOp("actual", 3000, { reference: "same", requestKey: x.key }));
 		expect((await x.admin("reconcile")).status).toBe(200);
 		const [command] = x.t.commands();
 		expect(command).toMatchObject({ state: "completed", result: { refundId: "actual" } });
 		expect(command).not.toHaveProperty("binding");
 		expect(command).not.toHaveProperty("unproven");
-		const row = stored(x.t);
+		const row = x.t.record();
 		expect([row.refundedAmountMinor, refundableMinor(row), needsReconcile(row)]).toEqual([
 			6000,
 			4000,
@@ -686,7 +605,7 @@ describe("a reference-only match", () => {
 		vi.spyOn(o.fake, "refund").mockImplementationOnce(async (providerOrderId, args) => {
 			entered.resolve();
 			await finish.promise;
-			ops.push(refundOp("actual", { reference: String(args.merchantRefundId) }));
+			ops.push(refundOp("actual", 3000, { reference: String(args.merchantRefundId) }));
 			return {
 				refundId: "actual",
 				providerOrderId,
@@ -697,12 +616,11 @@ describe("a reference-only match", () => {
 		});
 		const answer = refund(o, "30.00", "same");
 		await entered.promise;
-		ops.push(refundOp("dashboard", { reference: "same" }));
+		ops.push(refundOp("dashboard", 3000, { reference: "same" }));
 		try {
 			expect((await o.admin("reconcile")).status).toBe(200);
 			expect(o.t.commands()[0]).toMatchObject({ result: { refundId: "dashboard" }, binding: {} });
-			// The in-flight request stays reserved beside the dashboard refund.
-			expect(refundableMinor(stored(o.t))).toBe(4000);
+			expect(refundableMinor(o.t.record())).toBe(4000);
 		} finally {
 			finish.resolve();
 		}
@@ -710,12 +628,12 @@ describe("a reference-only match", () => {
 		expect([reply.status, reply.body.refundId]).toEqual([200, "actual"]);
 		expect(o.t.commands()[0]).toMatchObject({ result: { refundId: "actual" } });
 		expect(o.t.commands()[0]).not.toHaveProperty("binding");
-		expect([stored(o.t).refundedAmountMinor, refundableMinor(stored(o.t))]).toEqual([6000, 4000]);
+		expect([o.t.record().refundedAmountMinor, refundableMinor(o.t.record())]).toEqual([6000, 4000]);
 	});
 
 	it("is counted apart by the sweeper while unproven", async () => {
 		const x = await provisional();
-		x.gateway.order(x.id).operations.push(refundOp("other", { reference: "same" }));
+		land(x, refundOp("other", 3000, { reference: "same" }));
 		expect((await x.admin("reconcile")).status).toBe(200);
 		expect(x.t.commands()[0]).toMatchObject({ unproven: true });
 		x.t.orderRow().nextReconcileAt = new Date(Date.now() - 1000);
@@ -728,22 +646,19 @@ describe("a reference-only match", () => {
 		it("never matches the command by its merchant reference alone", async () => {
 			const x = await provisional({ refundsCarryRequestKey: true });
 			expect(x.t.commands()[0]).toMatchObject({ state: "pending" });
-			expect(refundableMinor(stored(x.t))).toBe(4000);
-			x.gateway
-				.order(x.id)
-				.operations.push(refundOp("actual", { reference: "same", requestKey: x.key }));
+			expect(refundableMinor(x.t.record())).toBe(4000);
+			land(x, refundOp("actual", 3000, { reference: "same", requestKey: x.key }));
 			expect((await x.admin("reconcile")).status).toBe(200);
 			expect(x.t.commands()[0]).toMatchObject({
 				state: "completed",
 				result: { refundId: "actual" },
 			});
-			expect(refundableMinor(stored(x.t))).toBe(4000);
+			expect(refundableMinor(x.t.record())).toBe(4000);
 		});
 	});
 });
 
 describe("a lookup by merchant reference proves no more than the reference", () => {
-	/** A refund whose reply was lost, on a provider whose lookup cannot answer yet. */
 	async function lostReply(capabilities?: Partial<ProviderCapabilities>) {
 		const o = await paidOrder(capabilities ? { capabilities } : {});
 		o.gateway.refundMode = "lost";
@@ -752,8 +667,8 @@ describe("a lookup by merchant reference proves no more than the reference", () 
 		o.gateway.refundMode = "succeeded";
 		return o;
 	}
-	const other = refundOp("other", { state: "failed", amountMinor: 0, reference: "ours" });
-	const hidden = refundOp("hidden", { reference: "ours" });
+	const other = refundOp("other", 0, { state: "failed", reference: "ours" });
+	const hidden = refundOp("hidden", 3000, { reference: "ours" });
 	/** The provider's order read does not show the refund yet; only the lookup finds it. */
 	function hideRefunds(o: PaidOrder) {
 		const order = o.gateway.order(o.id);
@@ -770,23 +685,22 @@ describe("a lookup by merchant reference proves no more than the reference", () 
 		op.state = "pending";
 		await updated(o);
 		expect(o.t.commands()[0]).toMatchObject({ state: "completed", binding: { reference: "ours" } });
-		// The lookup finds the refund by the command's identity, but the record carries only the
-		// merchant reference: the attribution stays derived.
+		// The lookup's record carries only the merchant reference, so the attribution stays derived.
 		o.gateway.refundLookup = "complete";
 		await updated(o);
 		const entry = Object.values(o.t.ledger().entries).find((e) => e.kind === "refunded");
 		expect(entry).toMatchObject({ request: { key: expect.any(String), inferred: true } });
-		o.gateway.order(o.id).operations.push(other);
+		land(o, other);
 		await updated(o);
 		expect(o.t.commands()[0]).toMatchObject({ unproven: true });
-		expect(refundableMinor(stored(o.t))).toBe(4000);
+		expect(refundableMinor(o.t.record())).toBe(4000);
 	});
 
 	it("completes a recovered command from a reference-only lookup only as the ledger derives it", async () => {
 		for (const ambiguous of [false, true]) {
 			const o = await lostReply();
 			hideRefunds(o);
-			if (ambiguous) o.gateway.order(o.id).operations.push(other);
+			if (ambiguous) land(o, other);
 			await updated(o);
 			const retried = await refund(o, "30.00", "ours");
 			const [command] = o.t.commands();
@@ -794,8 +708,6 @@ describe("a lookup by merchant reference proves no more than the reference", () 
 				expect([retried.status, command?.state]).toEqual([409, "pending"]);
 				expect(o.t.orderRow().refundedAmountMinor).toBe(3000);
 			} else {
-				// Completed as the ledger derives it, but the fake takes several refunds: the reference
-				// cannot prove the match, so the command stays reserved beside it.
 				expect([retried.status, retried.body.refundId]).toEqual([200, "hidden"]);
 				expect(command).toMatchObject({
 					state: "completed",
@@ -803,11 +715,11 @@ describe("a lookup by merchant reference proves no more than the reference", () 
 					unproven: true,
 				});
 			}
-			expect(refundableMinor(stored(o.t))).toBe(4000);
+			expect(refundableMinor(o.t.record())).toBe(4000);
 		}
 	});
 
-	// On a single-refund provider the payment's one refund under the reference is the request's outcome.
+	// On a single-refund provider the one refund under the reference is the request's outcome.
 	it("clears an operator hold from a reference-only lookup with a binding it checks again", async () => {
 		const o = await lostReply({ multipleRefunds: false });
 		hideRefunds(o);
@@ -820,10 +732,10 @@ describe("a lookup by merchant reference proves no more than the reference", () 
 		const [held] = o.t.commands();
 		expect(held).toMatchObject({ state: "completed", binding: { reference: "ours" } });
 		expect(held).not.toHaveProperty("awaiting");
-		o.gateway.order(o.id).operations.push(other);
+		land(o, other);
 		await updated(o);
 		expect(o.t.commands()[0]).toMatchObject({ unproven: true });
-		expect(refundableMinor(stored(o.t))).toBe(4000);
+		expect(refundableMinor(o.t.record())).toBe(4000);
 	});
 
 	it("keeps an operator hold that names no refund when only a reference-only lookup answers it on a multi-refund provider", async () => {
@@ -832,13 +744,11 @@ describe("a lookup by merchant reference proves no more than the reference", () 
 		o.t.ageCommands();
 		const commandId = o.t.commands()[0]?.id;
 		expect((await o.admin("resolve-command", { commandId, outcome: "applied" })).status).toBe(200);
-		// The reference may carry an unrelated refund: the hold stays, beside the booked refund.
 		expect(o.t.commands()[0]).toMatchObject({
 			state: "completed",
 			awaiting: { amountMinor: 3000 },
 		});
-		expect(refundableMinor(stored(o.t))).toBe(4000);
-		// Naming the refund the operator verified releases it.
+		expect(refundableMinor(o.t.record())).toBe(4000);
 		const named = await o.admin("resolve-command", {
 			commandId,
 			outcome: "applied",
@@ -846,7 +756,7 @@ describe("a lookup by merchant reference proves no more than the reference", () 
 		});
 		expect(named.status).toBe(200);
 		expect(o.t.commands()[0]).not.toHaveProperty("awaiting");
-		expect(refundableMinor(stored(o.t))).toBe(7000);
+		expect(refundableMinor(o.t.record())).toBe(7000);
 	});
 });
 
@@ -854,13 +764,12 @@ describe("one owner per native ID", () => {
 	it("refuses an operator ID a failed refund of another command owns, then binds the new refund's ID", async () => {
 		const o = await paidOrder();
 		o.gateway.refundIds = "moyasar";
-		// An earlier refund under the payment's refund ID fails.
 		o.gateway.refundMode = "pending";
 		const nativeId = String((await refund(o, "10.00", "earlier")).body.refundId);
 		o.gateway.settleRefund(o.id, nativeId, "failed");
 		await updated(o);
 		expect(o.t.orderRow().pendingRefundAmountMinor).toBe(0);
-		// The next refund's response is lost. The failed refund's ID belongs to the earlier command.
+		// The failed refund's ID belongs to the earlier command.
 		o.gateway.refundMode = "dropped";
 		o.gateway.refundLookup = "inconclusive";
 		const lost = await refund(o, "30.00", "current");
@@ -874,7 +783,6 @@ describe("one owner per native ID", () => {
 		expect(refused.status).toBe(409);
 		expect(refused.body).toMatchObject({ code: "MONEY_COMMAND_CONFLICT", commandId });
 		expect(command()?.state).toBe("pending");
-		// The operator names the ID the provider gave the new refund; the hold waits for its record.
 		const newId = `${nativeId}:2`;
 		const resolved = await name(newId);
 		expect(resolved.status, JSON.stringify(resolved.body)).toBe(200);
@@ -882,17 +790,17 @@ describe("one owner per native ID", () => {
 			refundedAmountMinor: 0,
 			commands: [expect.objectContaining({ id: commandId, state: "awaiting_reconciliation" })],
 		});
-		o.gateway.order(o.id).operations.push(refundOp(newId));
+		land(o, refundOp(newId, 3000));
 		await updated(o);
 		expect(o.t.orderRow()).toMatchObject({ refundedAmountMinor: 3000 });
 		expect(command()).not.toHaveProperty("awaiting");
 		expect(command()).toMatchObject({ result: { refundId: newId } });
-		expect(refundableMinor(stored(o.t))).toBe(7000);
+		expect(refundableMinor(o.t.record())).toBe(7000);
 	});
 
 	it("a pending refund freezes on a failure report carrying another amount, in any order", () => {
 		const opened: OrderFact = factRefund("pending", 3000);
-		const open = write(paid(), opened);
+		const open = writeFacts(capturedRow("pay"), opened);
 		expect(open.pendingRefundAmountMinor).toBe(3000);
 		const stale = factRefund("failed", 1000);
 		const larger = factRefund("failed", 5000);
@@ -900,18 +808,16 @@ describe("one owner per native ID", () => {
 			const entry = readLedger(row.appliedOperations).entries["fake:refunded:native"];
 			return entry?.kind === "refunded" && entry.money?.disputed === true;
 		};
-		// A failure that accounts for neither the whole claim nor the whole-failure sentinel (0)
-		// contradicts the refund, so it is frozen as a dispute: only an operator's decision releases it.
-		const frozen = write(open, stale, larger);
+		// A failure amount neither the claim nor 0 contradicts the refund and freezes it as a dispute.
+		const frozen = writeFacts(open, stale, larger);
 		expect(frozen).toMatchObject({ pendingRefundAmountMinor: 3000, refundedAmountMinor: 0 });
 		expect(refundEntries(frozen)[0]).toMatchObject({ state: "pending", amountMinor: 3000 });
 		expect(refundableMinor(frozen)).toBe(7000);
 		expect(disputed(frozen)).toBe(true);
 		const failure = factRefund("failed", 0);
-		expect(write(open, failure).pendingRefundAmountMinor).toBe(0);
-		expect(write(frozen, failure).pendingRefundAmountMinor).toBe(3000);
-		// The same facts reported before the open refund, in one write, freeze it the same way.
-		const reversed = write(paid(), failure, larger, stale, opened);
+		expect(writeFacts(open, failure).pendingRefundAmountMinor).toBe(0);
+		expect(writeFacts(frozen, failure).pendingRefundAmountMinor).toBe(3000);
+		const reversed = writeFacts(capturedRow("pay"), failure, larger, stale, opened);
 		expect(reversed.pendingRefundAmountMinor).toBe(3000);
 		expect(refundableMinor(reversed)).toBe(7000);
 		expect(disputed(reversed)).toBe(true);
@@ -941,15 +847,14 @@ describe("one owner per native ID", () => {
 		expect((await confirm("first")).status).toBe(200);
 		const other = await confirm("second");
 		expect([other.status, other.body.code]).toEqual([409, "MONEY_COMMAND_CONFLICT"]);
-		o.gateway.order(o.id).operations.push(refundOp("native"));
+		land(o, refundOp("native", 3000));
 		await updated(o);
-		// The planted failure of 1000 does not account for a refund that settled 3000, so the success
-		// freezes the refund as a dispute; the refused command still reserves its 3000.
+		// The planted 1000 failure contradicts the 3000 success, so the refund freezes as a dispute.
 		expect(o.t.orderRow()).toMatchObject({
 			refundedAmountMinor: 0,
 			pendingRefundAmountMinor: 3000,
 		});
-		expect(refundableMinor(stored(o.t))).toBe(4000);
+		expect(refundableMinor(o.t.record())).toBe(4000);
 		const open = (
 			(await o.admin()).body.openRefunds as Array<{ refundId: string; generation?: string }>
 		).find((entry) => entry.refundId === "native");
@@ -960,21 +865,17 @@ describe("one owner per native ID", () => {
 		});
 		expect(decided.status).toBe(200);
 		expect(o.t.orderRow().refundedAmountMinor).toBe(3000);
-		expect(refundableMinor(stored(o.t))).toBe(4000);
+		expect(refundableMinor(o.t.record())).toBe(4000);
 	});
 
 	it("identity lookup refuses a 1000-unit failure for a pending 3000-unit dispatch", async () => {
 		const o = await lostRefundCommand({ refundMinor: 3000, merchantRefundId: "ref", age: false });
 		vi.spyOn(o.fake, "findRefund").mockImplementation(async (_id, args) => ({
 			status: "found",
-			operation: refundOp("native", {
-				state: "failed",
-				amountMinor: 1000,
-				requestKey: args.idempotencyKey,
-			}),
+			operation: refundOp("native", 1000, { state: "failed", requestKey: args.idempotencyKey }),
 		}));
 		expect((await refund(o, "30.00", "ref")).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		expect(refundableMinor(stored(o.t))).toBe(7000);
+		expect(refundableMinor(o.t.record())).toBe(7000);
 	});
 
 	it("enforces native ownership when the second command receives a direct result", async () => {
@@ -989,7 +890,7 @@ describe("one owner per native ID", () => {
 			raw: {},
 		});
 		const second = await refund(o, "30.00", "second");
-		expect([second.status, refundableMinor(stored(o.t))]).toEqual([409, 4000]);
+		expect([second.status, refundableMinor(o.t.record())]).toEqual([409, 4000]);
 		expect(second.body).toMatchObject({ code: "MONEY_COMMAND_CONFLICT" });
 	});
 
@@ -1001,12 +902,12 @@ describe("one owner per native ID", () => {
 		expect(lost.body.code).toBe("REFUND_OUTCOME_UNKNOWN");
 		vi.spyOn(o.fake, "findRefund").mockImplementation(async (_order, request) => ({
 			status: "found",
-			operation: refundOp(firstId, { requestKey: request.idempotencyKey }),
+			operation: refundOp(firstId, 3000, { requestKey: request.idempotencyKey }),
 		}));
 		const retry = await refund(o, "30.00", "second");
 		expect(retry.status).toBe(409);
 		expect(String(retry.body.message)).toContain("another command");
-		expect(refundableMinor(stored(o.t))).toBe(4000);
+		expect(refundableMinor(o.t.record())).toBe(4000);
 		expect(o.t.commands()).toContainEqual(
 			expect.objectContaining({ id: lost.body.commandId, state: "pending" }),
 		);
@@ -1025,16 +926,15 @@ describe("one owner per native ID", () => {
 			amountMinor: 0,
 			raw: {},
 			operations: [
-				refundOp(refundId, {
+				refundOp(refundId, 0, {
 					state: "failed",
-					amountMinor: 0,
 					reference: "second",
 					requestKey: String(args.idempotencyKey),
 				}),
 			],
 		}));
 		expect((await refund(o, "30.00", "second")).body.code).toBe("MONEY_COMMAND_CONFLICT");
-		const row = stored(o.t);
+		const row = o.t.record();
 		expect([row.pendingRefundAmountMinor, refundableMinor(row)]).toEqual([3000, 4000]);
 	});
 
@@ -1048,7 +948,7 @@ describe("one owner per native ID", () => {
 			[a, z],
 			[z, a],
 		]) {
-			const after = write(paid(), ...facts);
+			const after = writeFacts(capturedRow("pay"), ...facts);
 			const entry = readLedger(after.appliedOperations).entries["fake:refunded:native"];
 			expect(entry?.kind === "refunded" && entry.request?.key).toBeUndefined();
 			expect(after.refundedAmountMinor).toBe(3000);
@@ -1058,14 +958,12 @@ describe("one owner per native ID", () => {
 	it("never uses a disputed attribution as release proof for a command", () => {
 		const failure = { ...factRefund("failed", 0), request: { key: "a" } } as OrderFact;
 		const other = { ...failure, request: { key: "z" } } as OrderFact;
-		// Attributed to command "a" alone, the failure releases it.
-		expect(refundableMinor(write(paid(claim("a")), failure))).toBe(10000);
-		// Reported for two commands, it is disputed: neither command is released.
+		expect(refundableMinor(writeFacts(capturedRow("pay", refundClaim("a")), failure))).toBe(10000);
 		for (const facts of [
 			[failure, other],
 			[other, failure],
 		]) {
-			const after = write(paid(claim("a")), ...facts);
+			const after = writeFacts(capturedRow("pay", refundClaim("a")), ...facts);
 			expect(readCommands(after.moneyCommands)[0]).toMatchObject({ state: "pending" });
 			expect(refundableMinor(after)).toBe(7000);
 		}
@@ -1074,7 +972,7 @@ describe("one owner per native ID", () => {
 	it("keeps a disputed operation from answering a pending command on a live report", () => {
 		const op = factRefund("pending", 3000, "r1", { requestKey: "k", reference: "r" });
 		const facts = ["k", "other"].map((key) => ({ ...op, request: { key } }) as OrderFact);
-		const row = write(paid(claim("k", 3000, undefined, "r")), ...facts);
+		const row = writeFacts(capturedRow("pay", refundClaim("k", 3000, undefined, "r")), ...facts);
 		expect(readLedger(row.appliedOperations).entries["fake:refunded:r1"]).toMatchObject({
 			request: null,
 		});
@@ -1169,7 +1067,6 @@ describe("Tap copies of a lost command's refund", () => {
 
 	it("keeps the admin command unresolved when the filtered list gives its key to another charge too", async () => {
 		const { result } = await lostTapRefund((api, reference) => {
-			// A separate refund landed. The requested refund did not.
 			api.refundOnProvider(1, { idempotent: "independent-command" });
 			listAs(api, (rows) => {
 				const own = withReference(reference)(rows);
@@ -1189,22 +1086,23 @@ describe("Tap copies of a lost command's refund", () => {
 		expect(result.body).not.toMatchObject({ state: "succeeded" });
 	});
 
-	for (const matching of [false, true]) {
-		it(`Tap refresh with list key and matching owner detail = ${matching}`, async () => {
-			const { api, t, id, reference, states } = await pendingTapCommand("1.00");
-			api.refundOnProvider(1, matching ? { ...reference } : { idempotent: "dashboard" });
-			listAs(api, withReference(reference));
-			const lookup = await api.provider.findRefund(
-				id,
-				{ idempotencyKey: String(reference.idempotent), currency: "SAR", amountMinor: 100 },
-				ctx,
-			);
-			expect(lookup.status).toBe(matching ? "found" : "inconclusive");
-			expect((await refresh(t, id)).status).toBe(200);
-			expect(t.orderRow().refundedAmountMinor).toBe(100);
-			expect(states()).toEqual([matching ? "completed" : "pending"]);
-		});
-	}
+	it.each([
+		false,
+		true,
+	])("Tap refresh with list key and matching owner detail = %s", async (matching) => {
+		const { api, t, id, reference, states } = await pendingTapCommand("1.00");
+		api.refundOnProvider(1, matching ? { ...reference } : { idempotent: "dashboard" });
+		listAs(api, withReference(reference));
+		const lookup = await api.provider.findRefund(
+			id,
+			{ idempotencyKey: String(reference.idempotent), currency: "SAR", amountMinor: 100 },
+			ctx,
+		);
+		expect(lookup.status).toBe(matching ? "found" : "inconclusive");
+		expect((await t.refresh(id)).status).toBe(200);
+		expect(t.orderRow().refundedAmountMinor).toBe(100);
+		expect(states()).toEqual([matching ? "completed" : "pending"]);
+	});
 
 	it.each([
 		"routing",
@@ -1219,7 +1117,6 @@ describe("Tap copies of a lost command's refund", () => {
 			return [local, { ...local, id: "re_foreign", charge_id: "chg_foreign" }];
 		});
 		detailAs(api, (row) => ({ ...row, reference: reference as TapRefund["reference"] }));
-		// Isolate which read supplies the disputed attribution.
 		if (source === "routing") {
 			const fetch = api.provider.fetchRefund.bind(api.provider);
 			vi.spyOn(api.provider, "fetchRefund").mockImplementation(async (...args) => {
@@ -1284,12 +1181,12 @@ describe("Tap positive identity for a lost refund", () => {
 				ctx,
 			)
 			.catch(() => undefined);
-		// The individual endpoint already knows the newly accepted refund. Both collections still lag.
+		// The refund's own endpoint knows the new refund; both collections still lag.
 		expect((await provider.fetchRefund(lagging.id, keyed.id, ctx)).requestKey).toBe("request-42");
 		expect(result?.refundId).not.toBe(dashboard.id);
 	});
 
-	/** A small seeded generator (mulberry32), so every failing scenario can be replayed by its seed. */
+	/** A seeded generator (mulberry32), so a failing scenario replays from its seed. */
 	function seeded(seed: number) {
 		let state = seed >>> 0;
 		const next = () => {
@@ -1300,7 +1197,6 @@ describe("Tap positive identity for a lost refund", () => {
 			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 		};
 		const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)] as T;
-		/** `clean` with probability `p`, otherwise one of `others`. */
 		const mostly = <T>(clean: T, p: number, others: readonly T[]): T =>
 			next() < p ? clean : pick(others);
 		return { next, pick, mostly };
@@ -1316,19 +1212,15 @@ describe("Tap positive identity for a lost refund", () => {
 		key: string | undefined;
 		amount: number;
 		list: ListVariant;
-		/** The key a `"swap-key"` list row states instead of the refund's own. */
 		listKey: string | undefined;
 		entry: EntryVariant;
-		/** The key a `"keyed"` entry states. */
 		entryKey: string;
 		detail: DetailVariant;
-		/** The key an `"other-key"` detail states. */
 		detailKey: string;
-		/** The status each source shows, so copies of one refund can disagree on the final state. */
 		states: { list: TapStatus; entry: TapStatus; detail: TapStatus };
 	}
 
-	/** The state the oracle reads each status as (its own table, not the adapter's). */
+	/** The oracle's own status table, not the adapter's. */
 	const ORACLE_STATE: Record<TapStatus, "succeeded" | "failed" | "pending"> = {
 		REFUNDED: "succeeded",
 		FAILED: "failed",
@@ -1338,31 +1230,22 @@ describe("Tap positive identity for a lost refund", () => {
 	interface Scenario {
 		seed: number;
 		refunds: RefundSpec[];
-		/** A row of another charge, under another refund ID, stating a key. */
 		foreign?: { id: string; key: string };
-		/** The charge as its first read in a pass shows it, when that differs from every later read. */
 		firstCharge?: {
 			status: "INITIATED" | "CAPTURED";
 			claimant: { id: string; key: string };
 			claimantStatus: TapStatus;
-			/** The first read's amount for the claimant, when it differs from every other source's. */
 			claimantAmount?: number;
 		};
-		/** Refunds whose first detail read fails and whose later reads succeed. */
 		flaky: string[];
-		/** A refund only the charge shows, doubtful on its own read, in opposite states across charge reads. */
 		entryOnly?: string;
-		/** Unlisted entries ahead of the claimant on the first charge read, spending the read budget. */
 		crowd?: number;
-		/** A refund the first (uncaptured) charge read shows succeeded at a larger amount than any other source. */
 		largerFirst?: string;
 	}
 
 	const KEYS = [KEY, "other-a", "other-b", undefined] as const;
-	/** The Tap provider's refund read budget per pass. */
 	const MAX_REFUND_READS = 25;
-	// Seeds from ENTRY_ONLY_FROM and LARGER_FIRST_FROM are reshaped into two rare families; earlier
-	// seeds keep the scenarios they always drew.
+	// Seeds from these two marks draw two rare families; earlier seeds keep their scenarios.
 	const ENTRY_ONLY_FROM = 401;
 	const LARGER_FIRST_FROM = 521;
 
@@ -1396,7 +1279,6 @@ describe("Tap positive identity for a lost refund", () => {
 		const flaky = refunds
 			.filter((spec) => spec.detail === "clean" && r.next() < 0.25)
 			.map((spec) => spec.id);
-		// In about two scenarios of five every source's status is drawn on its own.
 		const varied = r.next() < 0.4;
 		const status = (): TapStatus =>
 			varied ? r.mostly<TapStatus>("REFUNDED", 0.5, ["FAILED", "PENDING"]) : "REFUNDED";
@@ -1413,11 +1295,7 @@ describe("Tap positive identity for a lost refund", () => {
 		return seed >= ENTRY_ONLY_FROM ? entryOnlyAcrossReads(s, r) : s;
 	}
 
-	/**
-	 * The first (uncaptured) charge read shows one refund succeeded at SAR 3.00, while every other copy
-	 * shows its own amount, mostly in opposite final states; a listed sibling makes the lookup read the
-	 * charge again. A booking must be reserved at the largest success any copy claimed.
-	 */
+	/** The first (uncaptured) charge read claims SAR 3.00 for a refund other copies show smaller. */
 	function largerFirstRead(s: Scenario, r: ReturnType<typeof seeded>): Scenario {
 		const target = r.pick(s.refunds);
 		const [list, entry] = r.mostly<readonly [TapStatus, TapStatus]>(["REFUNDED", "FAILED"], 0.4, [
@@ -1455,12 +1333,7 @@ describe("Tap positive identity for a lost refund", () => {
 		};
 	}
 
-	/**
-	 * One refund only the charge shows has an own read that cannot vouch for it (it fails, answers for
-	 * another charge or currency, or the read budget denies it). The first charge read is uncaptured and
-	 * shows that refund in one final state; a listed sibling makes the lookup read the charge again,
-	 * and that read shows the opposite state.
-	 */
+	/** A charge-only refund its own read cannot vouch for, in opposite states across charge reads. */
 	function entryOnlyAcrossReads(s: Scenario, r: ReturnType<typeof seeded>): Scenario {
 		const target = r.pick(s.refunds);
 		const doubt = r.pick(["fails", "foreign", "kwd", "denied"] as const);
@@ -1569,24 +1442,20 @@ describe("Tap positive identity for a lost refund", () => {
 		}
 	}
 
-	/** One copy the oracle sees: which refund, the key it states, and whether it is clean. */
 	interface SeenCopy {
 		id: string;
 		key: string | undefined;
 		clean: boolean;
 		minor?: number;
 		detail?: "ok" | "failed";
-		/** The state a credible copy (in SAR, naming this charge) shows. */
 		state?: "succeeded" | "failed" | "pending";
 	}
 
-	/** Whether the credible copies of `id` a call was served show opposite final states. */
 	function oppositeFinal(copies: readonly SeenCopy[], id: string): boolean {
 		const states = new Set(copies.filter((copy) => copy.id === id).map((copy) => copy.state));
 		return states.has("succeeded") && states.has("failed");
 	}
 
-	/** The largest success the credible copies of `id` a call was served claimed, or 0. */
 	function largestServed(copies: readonly SeenCopy[], id: string): number {
 		return Math.max(
 			0,
@@ -1596,13 +1465,11 @@ describe("Tap positive identity for a lost refund", () => {
 		);
 	}
 
-	/** What a call read: each detail attempt's outcome by refund, and which charge copies it was served. */
 	interface Reads {
 		details: ReadonlyMap<string, ReadonlyArray<"ok" | "failed">>;
 		charges: ReadonlyArray<"first" | "later">;
 	}
 
-	/** Every copy a call could have seen: the list, every charge read it was served, its detail reads. */
 	function seenCopies(s: Scenario, reads: Reads): SeenCopy[] {
 		const copies: SeenCopy[] = [];
 		const read = new Set(reads.details.keys());
@@ -1658,11 +1525,7 @@ describe("Tap positive identity for a lost refund", () => {
 		return copies;
 	}
 
-	/**
-	 * The refund that may carry `key` on a booking, by the oracle's own reading of the copies a call saw:
-	 * exactly one refund states it, every copy of that refund is clean and states no other key, a detail
-	 * it read states the key, and its copies agree on the amount.
-	 */
+	/** The only refund that may carry `key`: clean, agreeing on key and amount, detail not against it. */
 	function mayCarry(copies: readonly SeenCopy[], key: string): string | undefined {
 		const ids = new Set(copies.filter((copy) => copy.key === key).map((copy) => copy.id));
 		if (ids.size !== 1) return undefined;
@@ -1687,10 +1550,7 @@ describe("Tap positive identity for a lost refund", () => {
 		return id;
 	}
 
-	/**
-	 * The refund a confirmed key may sit on: `mayCarry`, its own detail read succeeded and states the key,
-	 * and no required detail read failed (the call could not vouch for every refund it saw).
-	 */
+	/** Where a confirmed key may sit: `mayCarry`, its detail states the key, no detail read failed. */
 	function confirmable(copies: readonly SeenCopy[], key: string): string | undefined {
 		const id = mayCarry(copies, key);
 		if (id === undefined) return undefined;
@@ -1759,7 +1619,6 @@ describe("Tap positive identity for a lost refund", () => {
 		disputed?: boolean;
 	};
 
-	/** The money invariants on one order, and the key invariant against the oracle for every key. */
 	function checkOrder(
 		s: Scenario,
 		order: { totalAmount: { currency: string }; operations?: Booked[] } | undefined,
@@ -1789,8 +1648,7 @@ describe("Tap positive identity for a lost refund", () => {
 					? [Math.round(s.firstCharge.claimantAmount * 100)]
 					: [];
 			expect([50, 100, ...claimant], label).toContain(op.amountMinor);
-			// Opposite final states among the credible copies served are booked pending and disputed, at no
-			// less than the largest success any of them claimed.
+			// Opposite final states book pending and disputed, at no less than the largest success served.
 			if (oppositeFinal(copies, op.id)) {
 				expect(
 					{ state: op.state, disputed: op.disputed },
@@ -1802,13 +1660,10 @@ describe("Tap positive identity for a lost refund", () => {
 				).toBeGreaterThanOrEqual(largestServed(copies, op.id));
 			}
 		}
-		// A key travels on a booking only where the oracle allows it; the request's key only under
-		// positive identity, on the refund that has it.
 		for (const op of refunds) {
 			if (op.requestKey === undefined) continue;
 			if (requestOwner !== null && op.requestKey === KEY) {
-				// A disputed booking that positive identity names keeps the key observed while the answer stays
-				// inconclusive; otherwise the key sits only on the refund the answer completed.
+				// A disputed booking that positive identity names keeps the key observed.
 				if (requestOwner === undefined && op.disputed === true)
 					expect(
 						{ owner: positive(copies), attribution: op.requestKeyAttribution },
@@ -1816,8 +1671,6 @@ describe("Tap positive identity for a lost refund", () => {
 					).toEqual({ owner: op.id, attribution: "observed" });
 				else expect(op.id, `${label}: request key on ${op.id}`).toBe(requestOwner);
 			} else expect(mayCarry(copies, op.requestKey), `${label}: key on ${op.id}`).toBe(op.id);
-			// A key the adapter does not mark observed is confirmed, only positive identity confirms it, and
-			// a disputed booking never carries a confirmed key.
 			if (op.requestKeyAttribution !== "observed") {
 				expect(
 					confirmable(copies, op.requestKey),
@@ -1828,8 +1681,6 @@ describe("Tap positive identity for a lost refund", () => {
 		}
 	}
 
-	// The engine side of the same rule (a pending command completes only from a confirmed key) is the
-	// model in models/refund-commands.test.ts.
 	it("completes a Tap command only under positive identity, and books each refund once in the charge's currency, on every path", async () => {
 		let found = 0;
 		let carried = 0;
@@ -1842,7 +1693,6 @@ describe("Tap positive identity for a lost refund", () => {
 		for (let seed = 1; seed < LARGER_FIRST_FROM + 120; seed++) {
 			const s = scenario(seed);
 			const label = `seed ${seed}`;
-			// Ordinary refresh: keys follow the decision; no command is answered.
 			{
 				const { provider, read } = propertyTap(s);
 				try {
@@ -1853,7 +1703,6 @@ describe("Tap positive identity for a lost refund", () => {
 					if (order.operations?.some((op) => op.requestKeyAttribution === "observed"))
 						observed += 1;
 				} catch (error) {
-					// Only a typed discrepancy may stop a read; its evidence obeys the same key rule.
 					expect(
 						(error as { discrepancy?: boolean }).discrepancy,
 						`${label}: ${String(error)}`,
@@ -1867,7 +1716,6 @@ describe("Tap positive identity for a lost refund", () => {
 					checkOrder(s, (error as { order?: never }).order, copies, null as never, "refresh error");
 				}
 			}
-			// Lookup: `found` only under positive identity; its order never carries the key otherwise.
 			{
 				const { provider, read } = propertyTap(s);
 				const result = await provider
@@ -1882,7 +1730,6 @@ describe("Tap positive identity for a lost refund", () => {
 				if (result?.status === "found") {
 					found += 1;
 					expect(owner, `${label}: lookup found ${result.operation.id}`).toBe(result.operation.id);
-					// A refund whose served copies show opposite final states is never an outcome.
 					expect(oppositeFinal(copies, result.operation.id), `${label}: found opposed`).toBe(false);
 				}
 				if (s.refunds.some((spec) => oppositeFinal(copies, spec.id))) opposedSeen += 1;
@@ -1908,7 +1755,6 @@ describe("Tap positive identity for a lost refund", () => {
 					"lookup",
 				);
 			}
-			// A lost create's recovery, and the order its error carries.
 			{
 				const { provider, read } = propertyTap(s);
 				const outcome = await provider
@@ -1937,8 +1783,7 @@ describe("Tap positive identity for a lost refund", () => {
 					);
 				}
 			}
-			// A refund read on its own, or while routing a webhook, sees none of the charge's other copies,
-			// so any key it carries is observed.
+			// A refund read alone sees none of the charge's other copies, so any key it carries is observed.
 			{
 				const { provider } = propertyTap(s);
 				for (const spec of s.refunds) {

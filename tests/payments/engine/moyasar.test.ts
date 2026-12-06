@@ -7,7 +7,7 @@ import {
 } from "../../../src/payments/plugins/order";
 import { snapshotFacts } from "../../../src/payments/plugins/reconcile";
 import { moyasar } from "../../../src/payments/providers/moyasar";
-import { adapterInstance, type Instance, ledgerJson, ledgerOf, sar } from "../_harness";
+import { adapterInstance, type Instance, ledgerOf, sar } from "../_harness";
 import { moyasarApi, moyasarOrder } from "../_moyasar-api";
 import {
 	apiBody,
@@ -21,10 +21,7 @@ const logger = { warn: () => undefined };
 const ctx = { logger: { ...logger, info: () => undefined, error: () => undefined } };
 const EXPIRED_ID = "20f04bce-0000-4000-8000-000000000000";
 
-function orderFor(
-	invoice: Record<string, unknown>,
-	overrides: Partial<OrderRecord> = {},
-): OrderRecord {
+function orderFor(invoice: Record<string, unknown>): OrderRecord {
 	return {
 		id: "o1",
 		provider: "moyasar",
@@ -41,17 +38,7 @@ function orderFor(
 		version: 0,
 		createdAt: new Date(),
 		updatedAt: new Date(),
-		...overrides,
 	};
-}
-
-/** The real adapter reading one recorded invoice. */
-async function readInvoice(fixture: string) {
-	const invoice = apiBody(fixture);
-	const { provider } = moyasarAdapter([
-		{ method: "GET", path: `/v1/invoices/${String(invoice.id)}`, body: invoice },
-	]);
-	return { invoice, provider, remote: await provider.fetchOrder(String(invoice.id), ctx) };
 }
 
 function deliver(t: Instance, delivery: { raw: string; headers: Record<string, string> }) {
@@ -62,6 +49,10 @@ type MoyasarOrder = Awaited<ReturnType<typeof moyasarOrder>>;
 
 function refund(order: MoyasarOrder, amount: string, merchantRefundId: string) {
 	return order.admin("refund", { totalAmount: sar(amount), merchantRefundId });
+}
+
+function refundCalls(order: MoyasarOrder) {
+	return order.api.requests.filter((r) => r.path.endsWith("/refund")).length;
 }
 
 describe("Moyasar snapshots through the engine", () => {
@@ -81,7 +72,11 @@ describe("Moyasar snapshots through the engine", () => {
 		["invoice-captured", "partially_captured", 600],
 		["invoice-on-hold", "new", 0],
 	])("%s reduces to %s and is idempotent", async (fixture, status, refundable) => {
-		const { invoice, provider, remote } = await readInvoice(fixture);
+		const invoice = apiBody(fixture);
+		const { provider } = moyasarAdapter([
+			{ method: "GET", path: `/v1/invoices/${String(invoice.id)}`, body: invoice },
+		]);
+		const remote = await provider.fetchOrder(String(invoice.id), ctx);
 		const order = orderFor(invoice);
 		const first = reduceFacts(order, provider, snapshotFacts(order, remote), {
 			owes: () => true,
@@ -94,28 +89,6 @@ describe("Moyasar snapshots through the engine", () => {
 			reduceFacts(applied, provider, snapshotFacts(applied, remote), { owes: () => true, logger })
 				.patch,
 		).toBeNull();
-	});
-
-	it("records a void of a paid invoice the engine already knew as captured", async () => {
-		const { invoice, provider, remote } = await readInvoice("invoice-voided");
-		const paid = orderFor(invoice, {
-			status: "fully_captured",
-			capturedAmountMinor: 1500,
-			appliedOperations: ledgerJson("moyasar", [
-				{
-					kind: "captured",
-					id: remote.providerPaymentId ?? "",
-					amountMinor: 1500,
-					announced: 1500,
-				},
-			]),
-		});
-		const { patch } = reduceFacts(paid, provider, snapshotFacts(paid, remote), {
-			owes: () => true,
-			logger,
-		});
-		expect(patch).toMatchObject({ status: "voided", voidedAmountMinor: 1500 });
-		expect(patch).not.toHaveProperty("capturedAmountMinor");
 	});
 
 	it("runs checkout, order refresh and admin reconcile end to end", async () => {
@@ -183,17 +156,7 @@ describe("Moyasar webhooks through the engine", () => {
 		expect(t.callbacksOf("onDeclined")).toHaveLength(0);
 	});
 
-	it("records payment_refunded", async () => {
-		const { api, t } = await moyasarOrder({ show: null });
-		api.show("invoice-paid");
-		await deliver(t, api.webhook("payment-paid"));
-		api.show("invoice-refunded-partial");
-		expect((await deliver(t, api.webhook("payment-refunded"))).status).toBe(200);
-		expect(t.orderRow()).toMatchObject({ status: "partially_refunded", refundedAmountMinor: 300 });
-		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
-	it("labels each inbox row by its most significant event and the provider's event name", async () => {
+	it("records payment_refunded, labelling each inbox row by its most significant event and the provider's event name", async () => {
 		const deliveryIds: string[] = [];
 		const { api, t } = await moyasarOrder({
 			show: null,
@@ -204,7 +167,9 @@ describe("Moyasar webhooks through the engine", () => {
 		await deliver(t, paid);
 		api.show("invoice-refunded-partial");
 		const refunded = api.webhook("payment-refunded");
-		await deliver(t, refunded);
+		expect((await deliver(t, refunded)).status).toBe(200);
+		expect(t.orderRow()).toMatchObject({ status: "partially_refunded", refundedAmountMinor: 300 });
+		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
 		// payment_refunded maps to captured + refunded; the row is about the refund.
 		expect(t.rows("gccPaymentWebhookEvent").map((row) => [row.eventKind, row.eventType])).toEqual([
 			["captured", "payment_paid"],
@@ -247,18 +212,21 @@ describe("Moyasar webhooks through the engine", () => {
 		expect(voided?.ctx.event).toMatchObject({ amountMinor: 1000 });
 	});
 
-	it("records invoice_expired and invoice_canceled", async () => {
-		const expired = await moyasarOrder({ amountMinor: 700, firstId: EXPIRED_ID, show: null });
-		expired.api.show("invoice-expired");
-		expect((await deliver(expired.t, expired.api.webhook("invoice-expired"))).status).toBe(200);
-		expect(expired.t.orderRow().status).toBe("expired");
-		expect(expired.t.callbacksOf("onExpired")).toHaveLength(1);
-
-		const canceled = await moyasarOrder({ amountMinor: 800, show: null });
-		canceled.api.show("invoice-canceled");
-		expect((await deliver(canceled.t, canceled.api.webhook("invoice-canceled"))).status).toBe(200);
-		expect(canceled.t.orderRow().status).toBe("canceled");
-		expect(canceled.t.callbacksOf("onCanceled")).toHaveLength(1);
+	it.each([
+		[
+			"invoice_expired",
+			"invoice-expired",
+			"expired",
+			"onExpired",
+			{ amountMinor: 700, firstId: EXPIRED_ID },
+		],
+		["invoice_canceled", "invoice-canceled", "canceled", "onCanceled", { amountMinor: 800 }],
+	] as const)("records %s", async (_, fixture, status, callback, options) => {
+		const { api, t } = await moyasarOrder({ ...options, show: null });
+		api.show(fixture);
+		expect((await deliver(t, api.webhook(fixture))).status).toBe(200);
+		expect(t.orderRow().status).toBe(status);
+		expect(t.callbacksOf(callback)).toHaveLength(1);
 	});
 
 	it("acknowledges account noise for invoices it never created", async () => {
@@ -308,16 +276,13 @@ describe("Moyasar returns, refunds, voids and recovery through the engine", () =
 
 	it("allows one partial refund, then answers REFUND_LIMIT_REACHED without a provider call", async () => {
 		const order = await moyasarOrder();
-		const { api, t } = order;
 		const first = await refund(order, "3.00", "r-1");
 		expect(first.status, JSON.stringify(first.body)).toBe(200);
 		expect(first.body).toMatchObject({ amountMinor: 300, state: "succeeded" });
-		const refundCalls = () => api.requests.filter((r) => r.path.endsWith("/refund")).length;
-		expect(refundCalls()).toBe(1);
 		const second = await refund(order, "2.00", "r-2");
 		expect(second.body.code).toBe("REFUND_LIMIT_REACHED");
-		expect(refundCalls()).toBe(1);
-		expect(t.orderRow()).toMatchObject({ refundedAmountMinor: 300 });
+		expect(refundCalls(order)).toBe(1);
+		expect(order.t.orderRow()).toMatchObject({ refundedAmountMinor: 300 });
 	});
 
 	/** A paid order whose refund request timed out, with the recovery read failing too. */
@@ -339,18 +304,17 @@ describe("Moyasar returns, refunds, voids and recovery through the engine", () =
 		expect(unknown.status, JSON.stringify(unknown.body)).toBe(409);
 		expect(unknown.body.code).toBe("REFUND_OUTCOME_UNKNOWN");
 		expect(t.commands()).toEqual([expect.objectContaining({ state: "pending", amountMinor: 500 })]);
-		const refundCalls = () => api.requests.filter((r) => r.path.endsWith("/refund")).length;
-		return { ...order, restore, refundCalls };
+		return { ...order, restore };
 	}
 
 	it("keeps a timed-out refund pending, then re-sends it once: Moyasar takes one refund per payment", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const order = await timedOutRefund();
-		const { t, restore, refundCalls } = order;
+		const { t, restore } = order;
 		restore();
 		// Right after the timeout the request may still land: a retry neither re-sends nor settles.
 		expect((await refund(order, "5.00", "r-1")).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		expect(refundCalls()).toBe(1);
+		expect(refundCalls(order)).toBe(1);
 		// Absence is never a failure: time passing alone neither releases it nor fires onRefundFailed.
 		vi.setSystemTime(Date.now() + IN_FLIGHT_GRACE_MS + 1_000);
 		expect(t.commands()).toEqual([expect.objectContaining({ state: "pending" })]);
@@ -360,7 +324,7 @@ describe("Moyasar returns, refunds, voids and recovery through the engine", () =
 		const retry = await refund(order, "5.00", "r-1");
 		expect(retry.status, JSON.stringify(retry.body)).toBe(200);
 		expect(retry.body).toMatchObject({ state: "succeeded", amountMinor: 500 });
-		expect(refundCalls()).toBe(2);
+		expect(refundCalls(order)).toBe(2);
 		expect(t.orderRow()).toMatchObject({
 			pendingRefundAmountMinor: 0,
 			refundedAmountMinor: 500,
@@ -373,14 +337,14 @@ describe("Moyasar returns, refunds, voids and recovery through the engine", () =
 	it("settles a timed-out refund that landed from the sweeper, without a second request", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const order = await timedOutRefund();
-		const { api, t, restore, refundCalls } = order;
+		const { api, t, restore } = order;
 		restore();
 		api.refundOnProvider(500);
 		vi.setSystemTime(Date.now() + IN_FLIGHT_GRACE_MS + 1_000);
 		t.orderRow().nextReconcileAt = new Date(Date.now() - 1000);
 		const swept = await t.sweep();
 		expect(swept.commands).toMatchObject({ settled: 1, unresolved: 0 });
-		expect(refundCalls()).toBe(1);
+		expect(refundCalls(order)).toBe(1);
 		expect(t.orderRow()).toMatchObject({
 			pendingRefundAmountMinor: 0,
 			refundedAmountMinor: 500,
@@ -423,12 +387,11 @@ describe("Moyasar returns, refunds, voids and recovery through the engine", () =
 		// Nothing was reserved for it, so no money and no callback.
 		expect(t.callbacksOf("onRefundFailed")).toHaveLength(0);
 		expect(t.callbacksOf("onRefunded")).toHaveLength(0);
-		const refundCalls = () => api.requests.filter((r) => r.path.endsWith("/refund")).length;
-		expect(refundCalls()).toBe(1);
+		expect(refundCalls(order)).toBe(1);
 		api.onRefund = null;
 		const replay = await refund(order, "5.00", "r-1");
 		expect(replay.body).toEqual(res.body);
-		expect(refundCalls()).toBe(1);
+		expect(refundCalls(order)).toBe(1);
 		t.orderRow().nextReconcileAt = new Date(Date.now() - 1000);
 		expect((await t.sweep()).commands).toEqual({ settled: 0, unresolved: 0 });
 	});
@@ -444,7 +407,7 @@ describe("Moyasar returns, refunds, voids and recovery through the engine", () =
 		expect((await order.admin("reconcile")).status).toBe(200);
 		const res = await refund(order, "10.00", "r-1");
 		expect(res.body.code).toBe("REFUND_NOT_SUPPORTED_FOR_METHOD");
-		expect(api.requests.some((r) => r.path.endsWith("/refund"))).toBe(false);
+		expect(refundCalls(order)).toBe(0);
 	});
 
 	it("voids a paid payment with its amount, and cancels an unpaid invoice", async () => {

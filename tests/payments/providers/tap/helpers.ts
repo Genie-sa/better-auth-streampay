@@ -31,10 +31,7 @@ export function refundFixture(name: string): TapRefund {
 	return fixture<TapRefund>(name);
 }
 
-/**
- * `row` with a request key of its own. Refunds copied from one recording share its key, and two
- * refunds stating one key contest it, so the read withholds the key from both.
- */
+/** `row` with a request key of its own: copies of one recording share its key, which contests it. */
 export function withOwnKey<T extends { id: string; reference?: TapRefund["reference"] }>(
 	row: T,
 ): T {
@@ -87,6 +84,8 @@ export interface FakeRoute {
 	path: string | RegExp;
 	status?: number;
 	body?: unknown;
+	/** Builds the body from the request instead of `body`; an `Error` it returns, fetch throws. */
+	reply?: (call: RecordedCall) => unknown;
 	/** Thrown by fetch instead of answering, e.g. a network failure. */
 	error?: Error;
 	/** Answer only this many times; later calls fall through to the next matching route. */
@@ -112,13 +111,14 @@ export function fakeFetch(routes: FakeRoute[]): {
 		const url = new URL(typeof input === "string" ? input : input.toString());
 		const method = (init?.method ?? "GET").toUpperCase();
 		const rawBody = typeof init?.body === "string" ? init.body : undefined;
-		calls.push({
+		const call: RecordedCall = {
 			method,
 			path: url.pathname,
 			url: url.toString(),
 			headers: new Headers(init?.headers),
 			body: rawBody === undefined ? undefined : JSON.parse(rawBody),
-		});
+		};
+		calls.push(call);
 		const route = routes.find((candidate) => {
 			if (candidate.method !== method) return false;
 			const matches =
@@ -131,9 +131,10 @@ export function fakeFetch(routes: FakeRoute[]): {
 		if (!route) throw new Error(`unexpected ${method} ${url.pathname}`);
 		used.set(route, (used.get(route) ?? 0) + 1);
 		if (route.error) throw route.error;
-		const status = route.status ?? 200;
-		return new Response(route.body === undefined ? "" : JSON.stringify(route.body), {
-			status,
+		const body = route.reply ? route.reply(call) : route.body;
+		if (body instanceof Error) throw body;
+		return new Response(body === undefined ? "" : JSON.stringify(body), {
+			status: route.status ?? 200,
 			headers: { "content-type": "application/json" },
 		});
 	}) as typeof globalThis.fetch;
@@ -145,6 +146,16 @@ export function tapError(
 	description: string,
 ): { errors: Array<{ code: string; description: string }> } {
 	return { errors: [{ code, description }] };
+}
+
+/** What `promise` rejected with; it fails when the promise resolves. */
+export async function rejection(promise: Promise<unknown>): Promise<unknown> {
+	try {
+		await promise;
+	} catch (error) {
+		return error;
+	}
+	throw new Error("expected a rejection");
 }
 
 export interface CapturedLogs {
@@ -251,4 +262,113 @@ export function tapReads(options: TapReadsOptions = {}) {
 			return row;
 		});
 	return { provider, get, list, detail };
+}
+
+/** A body, an `Error` that fetch throws, `withStatus(...)`, or a function of the request. */
+export type TapReply = unknown;
+
+const statusReplies = new WeakSet<object>();
+
+/** A reply with an HTTP status other than 200, such as a Tap error envelope. */
+export function withStatus(status: number, body?: unknown): TapReply {
+	const reply = { status, body };
+	statusReplies.add(reply);
+	return reply;
+}
+
+function isStatusReply(answer: unknown): answer is { status: number; body: unknown } {
+	return typeof answer === "object" && answer !== null && statusReplies.has(answer);
+}
+
+/** The HTTP helper tries a failing GET three times. */
+function attempts(method: string, answer: TapReply): number {
+	if (method !== "GET") return 1;
+	if (answer instanceof Error) return 3;
+	return isStatusReply(answer) && [429, 500, 502, 503, 504].includes(answer.status) ? 3 : 1;
+}
+
+/** Routes answering one client call per answer, in turn; the last answer repeats. */
+export function replies(
+	method: string,
+	path: string | RegExp,
+	answers: TapReply | readonly TapReply[],
+): FakeRoute[] {
+	const list: readonly TapReply[] = Array.isArray(answers) ? answers : [answers];
+	return list.map((answer, index) => {
+		const route: FakeRoute =
+			answer instanceof Error
+				? { method, path, error: answer }
+				: isStatusReply(answer)
+					? { method, path, status: answer.status, body: answer.body }
+					: typeof answer === "function"
+						? { method, path, reply: answer as (call: RecordedCall) => unknown }
+						: { method, path, body: answer };
+		if (index < list.length - 1) route.times = attempts(method, answer);
+		return route;
+	});
+}
+
+export const CHARGE_GET = /^\/v2\/charges\/(?!list$)[^/]+$/;
+export const REFUND_GET = /^\/v2\/refunds\/(?!list$)[^/]+$/;
+export const REFUND_LIST = "/v2/refunds/list";
+
+export interface TapRoutes {
+	/** What a charge GET answers, in turn when a list; default the captured SAR charge. */
+	charge?: TapReply | readonly TapReply[];
+	/** Replaces the embedded refunds of every charge answer that is a body. */
+	entries?: TapEmbeddedRefund[];
+	/** One refund list page; each row also answers its own GET. */
+	rows?: TapRefund[];
+	/** What the refund list answers, in turn when a list; replaces the `rows` page. */
+	list?: TapReply | readonly TapReply[];
+	/** Refund GET answers by ID, ahead of the rows. */
+	details?: Record<string, TapReply | readonly TapReply[]>;
+	/** Answers every refund GET that `details` does not name, instead of the rows. */
+	detail?: TapReply | readonly TapReply[];
+	/** Extra routes, ahead of all the others. */
+	routes?: FakeRoute[];
+}
+
+/** A route table for Tap's charge, refund list and refund reads, over `fakeFetch`. */
+export function tapRoutes(spec: TapRoutes = {}): FakeRoute[] {
+	const { entries, rows = [] } = spec;
+	const charges: TapReply[] = [spec.charge ?? chargeFixture("charge-captured-sar")].flat();
+	const answered = entries
+		? charges.map((charge) =>
+				charge instanceof Error || isStatusReply(charge) || typeof charge === "function"
+					? charge
+					: { ...(charge as TapCharge), refunds: { refund: entries } },
+			)
+		: charges;
+	return [
+		...(spec.routes ?? []),
+		...replies("GET", CHARGE_GET, answered),
+		...replies("POST", REFUND_LIST, spec.list ?? { refunds: rows, has_more: false }),
+		...Object.entries(spec.details ?? {}).flatMap(([id, answers]) =>
+			replies("GET", `/v2/refunds/${id}`, answers),
+		),
+		...(spec.detail === undefined
+			? rows.map((row) => ({ method: "GET", path: `/v2/refunds/${row.id}`, body: row }))
+			: replies("GET", REFUND_GET, spec.detail)),
+	];
+}
+
+export function requestedId(call: RecordedCall): string {
+	return decodeURIComponent(call.path.split("/").at(-1) ?? "");
+}
+
+/** A Tap provider over `tapRoutes(spec)`, with the requests it sent. */
+export function routedTap(
+	spec: TapRoutes = {},
+	options: Partial<TapOptions> = {},
+	seams: Parameters<typeof createTapProvider>[1] = {},
+) {
+	const { provider, http } = tapAdapter(tapRoutes(spec), options, seams);
+	const calls = http.calls;
+	const to = (path: string | RegExp) =>
+		calls.filter((call) => (typeof path === "string" ? call.path === path : path.test(call.path)));
+	/** A failing GET counts once per attempt. */
+	const hits = (path: string | RegExp) => to(path).length;
+	const ids = (path: string | RegExp) => to(path).map(requestedId);
+	return { provider, calls, hits, ids };
 }
