@@ -1,0 +1,230 @@
+{
+	"id": "chg_TS03A4120261937Bm420212603",
+	"object": "charge",
+	"live_mode": false,
+	"customer_initiated": true,
+	"api_version": "V2",
+	"method": "GET",
+	"status": "CAPTURED",
+	"amount": 10.5,
+	"currency": "SAR",
+	"threeDSecure": true,
+	"card_threeDSecure": true,
+	"save_card": false,
+	"product": "GOSELL",
+	"description": "gcc-payments tap fixture 1",
+	"metadata": {
+		"orderReferenceId": "gccpay-fx-1"
+	},
+	"order": {
+		"id": "ord_hGDT3261939jxK72pL12A755"
+	},
+	"transaction": {
+		"authorization_id": "249598",
+		"timezone": "UTC+03:00",
+		"created": "1796240261603",
+		"expiry": {
+			"period": 30,
+			"type": "MINUTE"
+		},
+		"asynchronous": false,
+		"amount": 10.5,
+		"currency": "SAR",
+		"date": {
+			"created": 1796240261603,
+			"completed": 1796240425902,
+			"transaction": 1796240261603
+		}
+	},
+	"reference": {
+		"track": "tck_TS03A4120261937Pa240212666",
+		"payment": "41022619371266644667",
+		"order": "gccpay-fx-1",
+		"idempotent": "gccpay-fx-1-idem-a",
+		"acquirer": "633619249598",
+		"gateway": "123456789"
+	},
+	"response": {
+		"code": "000",
+		"message": "Captured"
+	},
+	"card_security": {
+		"code": "M",
+		"message": "MATCH"
+	},
+	"security": {
+		"threeDSecure": {
+			"id": "auth_payer_sp2yf532619392MPt2dH11Y921",
+			"status": "Y"
+		}
+	},
+	"acquirer": {
+		"response": {
+			"code": "00",
+			"message": "Approved"
+		}
+	},
+	"gateway": {
+		"response": {
+			"code": "0",
+			"message": "APPROVED"
+		}
+	},
+	"card": {
+		"object": "card",
+		"first_six": "512345",
+		"first_eight": "51234500",
+		"scheme": "MASTERCARD",
+		"brand": "MASTERCARD",
+		"last_four": "0008",
+		"name": "TEST USER",
+		"expiry": {
+			"month": "01",
+			"year": "39"
+		}
+	},
+	"receipt": {
+		"id": "204202261937126622",
+		"email": true,
+		"sms": true
+	},
+	"customer": {
+		"id": "cus_TS01A2320261940Ya240212956",
+		"first_name": "Test",
+		"last_name": "User",
+		"email": "test@example.com",
+		"phone": {
+			"country_code": "966",
+			"number": "500000001"
+		}
+	},
+	"merchant": {
+		"country": "SA",
+		"currency": "KWD",
+		"id": "599424"
+	},
+	"source": {
+		"object": "token",
+		"type": "CARD_NOT_PRESENT",
+		"payment_type": "DEBIT",
+		"channel": "INTERNET",
+		"id": "tok_TS57A53261939f44G2DD114337",
+		"on_file": false,
+		"payment_method": "MASTERCARD"
+	},
+	"redirect": {
+		"status": "SUCCESS",
+		"url": "https://example.com/return/tap?ref=gccpay-fx-1"
+	},
+	"post": {
+		"status": "PENDING",
+		"url": "https://merchant.example/hook/charge-1"
+	},
+	"refunds": {
+		"refund": [
+			{
+				"id": "re_TS05A1620261941Fi990212576",
+				"amount": 2,
+				"currency": "SAR",
+				"created": "1796240476670",
+				"date": "1796240477469",
+				"status": "REFUNDED"
+			},
+			{
+				"id": "re_TS01A1820261941n2BP0212243",
+				"amount": 2,
+				"currency": "SAR",
+				"created": "1796240478354",
+				"date": "1796240479438",
+				"status": "REFUNDED"
+			},
+			{
+				"id": "re_TS02A3320261941Pc9b0212644",
+				"amount": 2,
+				"currency": "SAR",
+				"created": "1796240493738",
+				"date": "1796240494583",
+				"status": "REFUNDED"
+			},
+			{
+				"id": "re_TS03A3520261941Mi990212353",
+				"amount": 1.5,
+				"currency": "SAR",
+				"created": "1796240495491",
+				"date": "1796240496384",
+				"status": "REFUNDED"
+			},
+			{
+				"id": "re_TS06A1920261942Rw9e0212239",
+				"amount": 3,
+				"currency": "SAR",
+				"created": "1796240539333",
+				"date": "1796240540321",
+				"status": "REFUNDED"
+			}
+		]
+	},
+	"authentication": {
+		"version": "3DS2",
+		"acsEci": "02",
+		"authentication_token": "REDACTED",
+		"transaction_id": "REDACTED",
+		"paRes_status": "Y",
+		"protocol_version": "2.2.0",
+		"transaction_status": "Y",
+		"ds_transaction_id": "REDACTED",
+		"threeds_server_transaction_id": "e0aad26d-b78d-47e7-a726-4f6134e37870",
+		"threeDSecure": {
+			"acs_eci": "02",
+			"authentication_token": "REDACTED",
+			"transaction_id": "REDACTED",
+			"version": "3DS2",
+			"acs_trans_id": "eb49ceae-354b-46a4-b9ae-c12e402a6e85",
+			"message_version": "2.2.0",
+			"trans_status": "Y",
+			"mode": "C",
+			"status": "AUTHENTICATED"
+		},
+		"mode": "C",
+		"acs_transaction_id": "REDACTED",
+		"provider": "MPGS",
+		"ds_reference_id": "MC_DS_SANDBOX",
+		"acs_reference_id": "MPGS_ACS_SANDBOX",
+		"authentication_scheme": "MASTERCARD",
+		"id": "auth_payer_sp2yf532619392MPt2dH11Y921",
+		"status": "AUTHENTICATED"
+	},
+	"activities": [
+		{
+			"id": "activity_TS07A2520261940Ks4u0212118",
+			"object": "activity",
+			"created": 1796240261603,
+			"status": "INITIATED",
+			"currency": "SAR",
+			"amount": 10.5,
+			"remarks": "charge - created",
+			"txn_id": "chg_TS03A4120261937Bm420212603"
+		},
+		{
+			"id": "activity_TS07A2520261940Qj130212902",
+			"object": "activity",
+			"created": 1796240425902,
+			"status": "CAPTURED",
+			"currency": "SAR",
+			"amount": 10.5,
+			"remarks": "charge - captured",
+			"txn_id": "chg_TS03A4120261937Bm420212603"
+		}
+	],
+	"auto_reversed": false,
+	"device": {},
+	"intent": {
+		"id": "intent_TSJw6h42261937OLfB2Q211A31"
+	},
+	"protect": {
+		"id": "protect_TS052520261940s4K40212113",
+		"is_in_exclusion_list": true,
+		"status": "SCREENED"
+	},
+	"initiator": "CUSTOMER"
+}

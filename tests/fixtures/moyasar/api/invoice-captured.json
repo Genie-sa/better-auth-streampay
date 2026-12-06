@@ -1,0 +1,68 @@
+{
+	"status": 200,
+	"body": {
+		"id": "4559bbf5-ed3e-4ac6-ab2d-a752d67fe148",
+		"status": "initiated",
+		"amount": 1100,
+		"currency": "SAR",
+		"description": "GCC fixture manual",
+		"logo_url": "https://api.moyasar.com/images/default-logo.png",
+		"amount_format": "11.00 SAR",
+		"url": "https://checkout.moyasar.com/invoices/4559bbf5-ed3e-4ac6-ab2d-a752d67fe148?lang=en",
+		"callback_url": null,
+		"expired_at": null,
+		"created_at": "2026-12-02T19:42:25.348Z",
+		"updated_at": "2026-12-02T19:42:29.073Z",
+		"back_url": null,
+		"success_url": null,
+		"metadata": {
+			"gcc_order_reference": "ord_fixture_manual"
+		},
+		"payments": [
+			{
+				"id": "bb88b50b-25f8-4a2a-93a1-a418518e2098",
+				"status": "captured",
+				"amount": 1100,
+				"fee": 0,
+				"currency": "SAR",
+				"refunded": 0,
+				"refunded_at": null,
+				"captured": 600,
+				"captured_at": "2026-12-02T19:42:40.381Z",
+				"voided_at": null,
+				"description": "manual",
+				"amount_format": "11.00 SAR",
+				"fee_format": "0.00 SAR",
+				"refunded_format": "0.00 SAR",
+				"captured_format": "6.00 SAR",
+				"invoice_id": "4559bbf5-ed3e-4ac6-ab2d-a752d67fe148",
+				"ip": "203.0.113.10",
+				"callback_url": "https://example.com/r",
+				"created_at": "2026-12-02T19:42:26.463Z",
+				"updated_at": "2026-12-02T19:42:40.382Z",
+				"metadata": null,
+				"source": {
+					"type": "creditcard",
+					"company": "visa",
+					"parent_scheme": "visa",
+					"name": "Test User",
+					"number": "4111-11XX-XXXX-1111",
+					"gateway_id": "moyasar_cc_k7k9gWFQsN7XjphT8gxdmZk",
+					"reference_number": "992633613597",
+					"refund_reference": null,
+					"void_reference": null,
+					"capture_reference": "992633644054",
+					"token": null,
+					"message": "APPROVED",
+					"transaction_url": null,
+					"response_code": "00",
+					"authorization_code": "009537",
+					"issuer_name": "MOYASAR PAY SANDBOX",
+					"issuer_country": "SA",
+					"issuer_card_type": "credit",
+					"issuer_card_category": "PREPAID"
+				}
+			}
+		]
+	}
+}

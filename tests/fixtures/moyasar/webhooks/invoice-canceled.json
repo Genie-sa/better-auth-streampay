@@ -1,0 +1,11 @@
+{
+	"headers": {
+		"user-agent": "Moyasar Payment Gateway",
+		"content-type": "application/json; charset=utf-8",
+		"x-event-attempt-number": "1",
+		"x-event-id": "cc674280-1738-4839-9214-e55cabefe913",
+		"x-event-secret": "whsec_fixture_moyasar_0001",
+		"x-event-type": "invoice_canceled"
+	},
+	"rawBody": "{\"id\":\"cc674280-1738-4839-9214-e55cabefe913\",\"type\":\"invoice_canceled\",\"created_at\":\"2026-12-02T19:42:04+00:00\",\"secret_token\":\"whsec_fixture_moyasar_0001\",\"account_name\":null,\"live\":false,\"data\":{\"id\":\"7df16824-2cb7-4c89-86bf-118be453f8f9\",\"status\":\"canceled\",\"amount\":900,\"currency\":\"SAR\",\"description\":\"GCC fixture hook cancel\",\"logo_url\":\"https://api.moyasar.com/images/default-logo.png\",\"amount_format\":\"9.00 SAR\",\"url\":\"https://checkout.moyasar.com/invoices/7df16824-2cb7-4c89-86bf-118be453f8f9?lang=en\",\"callback_url\":null,\"expired_at\":null,\"created_at\":\"2026-12-02T19:42:04.003Z\",\"updated_at\":\"2026-12-02T19:42:04.547Z\",\"back_url\":null,\"success_url\":null,\"metadata\":{\"gcc_order_reference\":\"ord_fixture_hook_cancel\"},\"payments\":[]}}"
+}

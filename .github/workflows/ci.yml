@@ -46,8 +46,21 @@ jobs:
         run: pnpm lint && pnpm typecheck && pnpm vitest run --exclude tests/live/**/*.test.ts --exclude tests/integration/**/*.test.ts && pnpm build && node -e 'import("./dist/index.js")' && node -e 'require("./dist/index.cjs")'
 
   minimum-peer-compatibility:
-    name: Better Auth 1.6.0 / Zod 3.24 compatibility
+    name: Better Auth ${{ matrix.better-auth }} / Zod 3.24 compatibility
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # StreamPay's minimum. The payments engine needs Better Auth 1.6.23 (guarded
+          # `incrementOne`) and refuses older adapters at startup, so only StreamPay's tests run here.
+          - better-auth: 1.6.0
+            verify: >-
+              pnpm vitest run --exclude 'tests/live/**/*.test.ts' --exclude 'tests/payments/**'
+              --exclude 'tests/compat/coexistence.test.ts'
+          # The payments engine's minimum, on Zod 3.
+          - better-auth: 1.6.23
+            verify: pnpm typecheck && pnpm test && pnpm build
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -67,10 +80,10 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Install minimum supported peers
-        run: pnpm add --save-dev better-auth@1.6.0 zod@3.24.0 --lockfile=false
+        run: pnpm add --save-dev better-auth@${{ matrix.better-auth }} zod@3.24.0 --lockfile=false
 
       - name: Verify compatibility
-        run: pnpm typecheck && pnpm test && pnpm build
+        run: ${{ matrix.verify }}
 
   postgres:
     name: PostgreSQL migrations and webhook claims

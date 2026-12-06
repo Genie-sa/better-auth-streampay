@@ -1,0 +1,11 @@
+{
+	"headers": {
+		"user-agent": "Moyasar Payment Gateway",
+		"content-type": "application/json; charset=utf-8",
+		"x-event-attempt-number": "1",
+		"x-event-id": "38b97785-d147-4f95-a87c-09aba21496ab",
+		"x-event-secret": "whsec_fixture_moyasar_0001",
+		"x-event-type": "invoice_expired"
+	},
+	"rawBody": "{\"id\":\"38b97785-d147-4f95-a87c-09aba21496ab\",\"type\":\"invoice_expired\",\"created_at\":\"2026-12-02T19:48:41+00:00\",\"secret_token\":\"whsec_fixture_moyasar_0001\",\"account_name\":null,\"live\":false,\"data\":{\"id\":\"20f04bce-d46d-484e-8b1e-d3688a7bd957\",\"status\":\"expired\",\"amount\":700,\"currency\":\"SAR\",\"description\":\"GCC fixture expiry\",\"logo_url\":\"https://api.moyasar.com/images/default-logo.png\",\"amount_format\":\"7.00 SAR\",\"url\":\"https://checkout.moyasar.com/invoices/20f04bce-d46d-484e-8b1e-d3688a7bd957?lang=en\",\"callback_url\":null,\"expired_at\":\"2026-12-02T19:43:49.778Z\",\"created_at\":\"2026-12-02T19:41:20.231Z\",\"updated_at\":\"2026-12-02T19:48:41.067Z\",\"back_url\":null,\"success_url\":null,\"metadata\":{\"gcc_order_reference\":\"ord_fixture_expiry\"},\"payments\":[]}}"
+}

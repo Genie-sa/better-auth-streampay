@@ -1,0 +1,17 @@
+{
+	"headers": {
+		"user-agent": "Tap-Webhooks/1.0",
+		"accept": "*/*",
+		"accept-encoding": "gzip",
+		"connection": "keep-alive",
+		"content-type": "application/json",
+		"hashstring": "2837947c03b16a9b9f9b97d3ed2160ef233e4ed5bc6f22cab368e584545996c1",
+		"idempotency-key": "chg_TS06A4520261942Mq9e0212809",
+		"x-event-id": "chg_TS06A4520261942Mq9e0212809",
+		"x-event-version": "1.0",
+		"x-processor-name": "MERCHANT-NOTIFIER",
+		"x-schema-version": "1",
+		"x-trace-id": "chg_TS06A4520261942Mq9e0212809"
+	},
+	"rawBody": "{\"id\":\"chg_TS06A4520261942Mq9e0212809\",\"object\":\"charge\",\"method\":\"POST\",\"status\":\"CANCELLED\",\"amount\":1,\"currency\":\"SAR\",\"product\":\"\",\"description\":\"gcc-payments tap fixture fx-src-mada\",\"metadata\":{\"orderReferenceId\":\"gccpay-fx-src-mada\"},\"order\":{},\"transaction\":{\"timezone\":\"UTC+03:00\",\"created\":\"1796240565809\",\"expiry\":{\"period\":30,\"type\":\"MINUTE\"},\"asynchronous\":false,\"amount\":1,\"currency\":\"SAR\",\"date\":{\"created\":1796240565809,\"completed\":1796241215209,\"transaction\":1796240565809}},\"reference\":{\"order\":\"gccpay-fx-src-mada\",\"idempotent\":\"gccpay-fx-src-mada-idem\",\"track\":\"tck_TS02A4520261942y2HK0212856\",\"payment\":\"45022619421285680454\"},\"response\":{\"code\":\"302\",\"message\":\"Cancelled\"},\"receipt\":{\"email\":true,\"sms\":true,\"id\":\"204602261942124309\"},\"customer\":{\"email\":\"test@example.com\",\"first_name\":\"Test\",\"last_name\":\"User\"},\"merchant\":{\"id\":\"599424\",\"country\":\"SA\",\"currency\":\"KWD\"},\"source\":{\"id\":\"src_sa.mada\",\"object\":\"source\",\"type\":\"\",\"channel\":\"\",\"payment_type\":\"\",\"on_file\":false,\"payment_method\":\"\"},\"redirect\":{\"url\":\"https://example.com/return/tap?token=opaque-fx-src-mada\",\"status\":\"PENDING\"},\"post\":{\"url\":\"https://merchant.example/hook/fx-src-mada\",\"status\":\"PENDING\"},\"activities\":[{\"id\":\"activity_TS01A4620261942r9ZH0212200\",\"object\":\"activity\",\"created\":1796240565809,\"status\":\"INITIATED\",\"currency\":\"SAR\",\"amount\":1,\"remarks\":\"charge - created\",\"txn_id\":\"chg_TS06A4520261942Mq9e0212809\"},{\"id\":\"activity_TS07A3520261953Kp2h0212209\",\"object\":\"activity\",\"created\":1796241215209,\"status\":\"CANCELLED\",\"currency\":\"SAR\",\"amount\":1,\"remarks\":\"charge - cancelled\",\"txn_id\":\"chg_TS06A4520261942Mq9e0212809\"}],\"intent\":{\"id\":\"intent_TSt7fW45261942hhfk2tt11I946\"},\"initiator\":\"CUSTOMER\",\"live_mode\":false,\"customer_initiated\":true,\"api_version\":\"V2\",\"threeDSecure\":true,\"card_threeDSecure\":true,\"save_card\":false,\"auto_reversed\":false}"
+}

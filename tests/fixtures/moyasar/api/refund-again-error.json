@@ -1,0 +1,8 @@
+{
+	"status": 400,
+	"body": {
+		"type": "invalid_request",
+		"message": "Payment is already refunded.",
+		"errors": null
+	}
+}

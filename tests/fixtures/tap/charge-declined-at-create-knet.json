@@ -1,0 +1,111 @@
+{
+	"id": "chg_TS06A1020261955h2OM0212894",
+	"object": "charge",
+	"live_mode": false,
+	"customer_initiated": true,
+	"api_version": "V2",
+	"method": "CREATE",
+	"status": "DECLINED",
+	"amount": 1,
+	"currency": "KWD",
+	"threeDSecure": true,
+	"card_threeDSecure": true,
+	"save_card": false,
+	"product": "GOSELL",
+	"transaction": {
+		"timezone": "UTC+03:00",
+		"created": "1796241310894",
+		"url": "https://acceptance.sandbox.tap.company/gosell/v2/payment/response.aspx?chg_code=REDACTED&chg_tap=REDACTED&sess=REDACTED&token=REDACTED_HOSTED_PAGE_TOKEN",
+		"expiry": {
+			"period": 30,
+			"type": "MINUTE"
+		},
+		"asynchronous": false,
+		"amount": 1,
+		"currency": "KWD",
+		"date": {
+			"created": 1796241310894,
+			"completed": 1796241313848,
+			"transaction": 1796241310894
+		}
+	},
+	"reference": {
+		"track": "tck_TS05A1120261955b9KB0212175",
+		"payment": "11022619551217532675",
+		"order": "gccpay-src-src_kw.knet"
+	},
+	"response": {
+		"code": "515",
+		"message": "Declined, Tap"
+	},
+	"receipt": {
+		"id": "201102261955120021",
+		"email": true,
+		"sms": true
+	},
+	"customer": {
+		"first_name": "Test",
+		"email": "test@example.com"
+	},
+	"merchant": {
+		"country": "SA",
+		"currency": "KWD",
+		"id": "599424"
+	},
+	"source": {
+		"object": "source",
+		"type": "CARD_NOT_PRESENT",
+		"payment_type": "DEBIT",
+		"channel": "INTERNET",
+		"id": "src_kw.knet",
+		"on_file": false,
+		"payment_method": "KNET"
+	},
+	"redirect": {
+		"status": "PENDING",
+		"url": "https://example.com/r"
+	},
+	"activities": [
+		{
+			"id": "activity_TS03A1320261955Ny5x0212754",
+			"object": "activity",
+			"created": 1796241310894,
+			"status": "INITIATED",
+			"currency": "KWD",
+			"amount": 1,
+			"remarks": "charge - created",
+			"txn_id": "chg_TS06A1020261955h2OM0212894"
+		},
+		{
+			"id": "activity_TS03A1320261955Ou4b0212848",
+			"object": "activity",
+			"created": 1796241313848,
+			"status": "DECLINED",
+			"currency": "KWD",
+			"amount": 1,
+			"remarks": "charge - declined",
+			"txn_id": "chg_TS06A1020261955h2OM0212894"
+		}
+	],
+	"auto_reversed": false,
+	"intent": {
+		"id": "intent_TS8O4O11261955Aj552gH11u534"
+	},
+	"protect": {
+		"id": "protect_TS021320261955Jj950212651",
+		"is_in_exclusion_list": false,
+		"status": "RESTRICTED",
+		"rules": [
+			{
+				"id": "6a71f4dd464900a4e09b47ab",
+				"name": "Blacklist non KW countries for KNET",
+				"type": "GLOBAL_RULE",
+				"rule_group": "BLOCKING",
+				"risk": "LOW",
+				"decision": "BLACK_LISTED",
+				"status": "RESTRICTED"
+			}
+		]
+	},
+	"initiator": "CUSTOMER"
+}

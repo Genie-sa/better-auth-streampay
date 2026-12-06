@@ -1,0 +1,9 @@
+{
+	"errors": [
+		{
+			"code": "1250",
+			"description": "Authorizes not found"
+		}
+	],
+	"http_code": "404"
+}
