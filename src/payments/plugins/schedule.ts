@@ -1,7 +1,6 @@
 import { readCallbacks, readCommands } from "./journals";
 import { hasOpenMoney, readLedger, refundView } from "./ledger";
 
-/** Statuses whose checkout can still change on the provider without any action from us. */
 export const OPEN_STATUSES: ReadonlySet<string> = new Set([
 	"new",
 	"approved",
@@ -20,7 +19,6 @@ interface SchedulableRow {
 	callbacksDueAt?: Date | string | null;
 }
 
-/** Money work a provider read settles, by identity, so a write can tell when new work appears. */
 export function moneyWork(
 	row: Pick<SchedulableRow, "appliedOperations" | "moneyCommands">,
 ): Set<string> {
@@ -50,10 +48,6 @@ function addsMoneyWork(previous: SchedulableRow, next: SchedulableRow): boolean 
 	return [...moneyWork(next)].some((item) => !before.has(item));
 }
 
-function owesCallbacks(row: SchedulableRow): boolean {
-	return readCallbacks(row.callbacks).owed.length > 0;
-}
-
 const SCHEDULE_INPUTS = [
 	"status",
 	"providerOrderId",
@@ -63,7 +57,6 @@ const SCHEDULE_INPUTS = [
 	"callbacks",
 ] as const;
 
-/** Only transitions are written, so unrelated writes never push work back. New money work is due now. */
 export function scheduleFields(
 	previous: SchedulableRow,
 	update: Record<string, unknown>,
@@ -82,7 +75,7 @@ export function scheduleFields(
 		if (!needs && previous.nextReconcileAt != null) fields.nextReconcileAt = null;
 	}
 	if (!("callbacksDueAt" in update)) {
-		const owed = owesCallbacks(next);
+		const owed = readCallbacks(next.callbacks).owed.length > 0;
 		if (owed && previous.callbacksDueAt == null) fields.callbacksDueAt = now;
 		if (!owed && previous.callbacksDueAt != null) fields.callbacksDueAt = null;
 	}

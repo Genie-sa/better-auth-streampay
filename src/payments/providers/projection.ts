@@ -2,12 +2,10 @@ import { isRecord } from "../core/guards";
 
 export type FieldRule = ((value: unknown) => boolean) & { readonly marker?: Marker };
 
-export type Marker = string | ((value: unknown) => string);
+type Marker = string | ((value: unknown) => string);
 
-/** Kept in place of a malformed ID, so the mapping can refuse it without storing its contents. */
 export const INVALID_ID_MARKER = "[invalid id]";
 
-/** A marker function must answer fixed text, never the value's own contents. */
 export function marked(rule: FieldRule, marker: Marker): FieldRule {
 	return Object.assign((value: unknown) => rule(value), { marker });
 }
@@ -64,7 +62,6 @@ export function oneOf(values: readonly unknown[]): FieldRule {
 	return (value) => values.includes(value);
 }
 
-/** The fields of `value` that pass their rules; undefined when nothing is kept, never `{}`. */
 export function projectFields(
 	value: unknown,
 	rules: Readonly<Record<string, FieldRule>>,
@@ -80,7 +77,6 @@ export function projectFields(
 	return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** Like `projectFields`, but an empty entry becomes the invalid-ID marker, so it still counts. */
 export function projectEntry(
 	entry: unknown,
 	project: (entry: unknown) => Record<string, unknown> | undefined,

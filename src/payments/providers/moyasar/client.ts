@@ -46,14 +46,12 @@ export interface MoyasarClientConfig {
 	baseUrl?: string;
 	fetch?: ProviderFetch;
 	timeoutMs?: number;
-	/** Test hook for the GET retry backoff. */
 	sleep?: SleepFn;
 }
 
 export interface MoyasarListInvoicesQuery {
 	page?: number;
 	status?: string;
-	/** Exact-match filters on invoice metadata, sent as `metadata[key]=value`. */
 	metadata?: Record<string, string>;
 	createdAfter?: string;
 	createdBefore?: string;
@@ -65,7 +63,7 @@ export interface MoyasarListPaymentsQuery {
 	metadata?: Record<string, string>;
 }
 
-/** Typed Moyasar API client. Mutations are never retried (no idempotency); GETs retry. */
+/** Mutations are never retried (Moyasar has no idempotency keys); GETs retry. */
 export class MoyasarClient {
 	readonly baseUrl: string;
 	private readonly authorization: string;
@@ -120,7 +118,6 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `POST /v1/invoices`. Not idempotent: a retried create can produce a second invoice. */
 	async createInvoice(body: MoyasarCreateInvoiceRequest): Promise<MoyasarInvoice> {
 		return this.request({
 			method: "POST",
@@ -132,7 +129,6 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `GET /v1/invoices/:id`, with every payment attempt in `payments[]` (newest first). */
 	async getInvoice(invoiceId: string): Promise<MoyasarInvoice> {
 		return this.request({
 			method: "GET",
@@ -142,7 +138,6 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `GET /v1/invoices`. Pages hold 40 items, newest first. List items carry no `payments[]`. */
 	async listInvoices(query: MoyasarListInvoicesQuery = {}): Promise<MoyasarInvoiceList> {
 		const params = new URLSearchParams();
 		if (query.page !== undefined) params.set("page", String(query.page));
@@ -160,7 +155,7 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `PUT /v1/invoices/:id/cancel` (note: PUT). Refused once the invoice is paid or `on_hold`. */
+	/** Refused once the invoice is paid or `on_hold`. */
 	async cancelInvoice(invoiceId: string): Promise<MoyasarInvoice> {
 		return this.request({
 			method: "PUT",
@@ -194,7 +189,6 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `POST /v1/payments/:id/refund`. One refund per payment; a second returns 400. */
 	async refundPayment(paymentId: string, body: MoyasarAmountRequest = {}): Promise<MoyasarPayment> {
 		return this.request({
 			method: "POST",
@@ -206,7 +200,6 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `POST /v1/payments/:id/void`: `authorized`, or `paid`/`captured` before settlement. */
 	async voidPayment(paymentId: string): Promise<MoyasarPayment> {
 		return this.request({
 			method: "POST",
@@ -216,7 +209,6 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `POST /v1/payments/:id/capture` on an `authorized` payment. One capture per payment. */
 	async capturePayment(
 		paymentId: string,
 		body: MoyasarAmountRequest = {},
@@ -231,7 +223,7 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `POST /v1/webhooks`. The response never echoes `shared_secret`; it starts unverified. */
+	/** The response never echoes `shared_secret`, and the webhook starts unverified. */
 	async createWebhook(body: MoyasarCreateWebhookRequest): Promise<MoyasarWebhook> {
 		return this.request({
 			method: "POST",
@@ -277,7 +269,6 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `POST /v1/webhooks/:id/verify`. A correct code may be posted twice. */
 	async verifyWebhookEndpoint(webhookId: string, code: string): Promise<MoyasarWebhook> {
 		return this.request({
 			method: "POST",
@@ -290,7 +281,6 @@ export class MoyasarClient {
 		});
 	}
 
-	/** `POST /v1/webhooks/:id/resend_verification`, at most once a minute. */
 	async resendWebhookVerification(webhookId: string): Promise<void> {
 		await this.request({
 			method: "POST",
@@ -311,7 +301,6 @@ export class MoyasarClient {
 	}
 }
 
-/** Refuses empty or dot-segment IDs, which would change the route. */
 function resourceId(id: string): string {
 	if (typeof id !== "string" || id.trim().length === 0 || id === "." || id === "..") {
 		throw errors.rejected(
@@ -327,7 +316,6 @@ function withQuery(path: string, params: URLSearchParams): string {
 	return query ? `${path}?${query}` : path;
 }
 
-/** The page after `page`, or why the listing cannot be read to its end. */
 export function moyasarNextPage(
 	page: number,
 	meta: MoyasarPaginationMeta | undefined,

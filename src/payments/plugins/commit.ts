@@ -1,12 +1,21 @@
-// The one guarded commit for provider evidence. Only this module runs the reducer or raises a
-// discrepancy block, and a source test enforces that.
 import { randomUUID } from "node:crypto";
 import type { GenericEndpointContext } from "better-auth";
-import { captureConflictRange, discrepancyObservation, errorMessage } from "../core/errors";
+import {
+	type CaptureConflict,
+	captureConflictRange,
+	discrepancyObservation,
+	errorMessage,
+} from "../core/errors";
 import { ledgerKey } from "../core/ledger";
+import type { PaymentOrderState } from "../core/types";
 import type { PaymentEngine } from "../plugin-types";
 import { owesCallback } from "./callbacks";
-import { blockPatch, type DiscrepancyEvidence } from "./discrepancy";
+import {
+	blockPatch,
+	type DiscrepancyEvidence,
+	observationEvidence,
+	snapshotEvidence,
+} from "./discrepancy";
 import { readCommands } from "./journals";
 import {
 	bookedCaptureMinor,
@@ -15,6 +24,7 @@ import {
 	type Ledger,
 	readLedger,
 } from "./ledger";
+import { checkedObservation, type Discovery, discoveryDue, joinDiscovery } from "./observation";
 import {
 	type OrderFact,
 	type OrderRecord,
@@ -23,13 +33,13 @@ import {
 	type ReducerProvider,
 	reduceFacts,
 } from "./order";
-import { mutateOrder, type OrderWhere } from "./order-store";
+import { mutatedRow, mutateOrder, ORDER_MODEL, type OrderWhere } from "./order-store";
+import { snapshotFacts } from "./snapshot";
 import { isDiscrepancy } from "./validate";
 
 declare const PLANNED: unique symbol;
 
-// Capture revisions read before the provider I/O. Only `evidencePlan` and `ledgerPlan` make one, so a
-// write cannot invent a plan after its read.
+// Capture revisions read before the provider I/O. Only `evidencePlan` and `ledgerPlan` make one.
 export interface EvidencePlan {
 	readonly captures: ReadonlyMap<string, number>;
 	readonly [PLANNED]: true;
@@ -40,17 +50,13 @@ export function evidencePlan(order: Pick<OrderRecord, "appliedOperations">): Evi
 }
 
 export function ledgerPlan(ledger: Ledger): EvidencePlan {
-	return { captures: captureRevisions(ledger) } as unknown as EvidencePlan;
-}
-
-export function captureRevisions(ledger: Ledger): Map<string, number> {
-	const revisions = new Map<string, number>();
+	const captures = new Map<string, number>();
 	for (const entry of Object.values(ledger.entries))
-		if (entry.kind === "captured") revisions.set(entry.id, captureRevision(entry));
-	return revisions;
+		if (entry.kind === "captured") captures.set(entry.id, captureRevision(entry));
+	return { captures } as unknown as EvidencePlan;
 }
 
-export type CommitOptions = Pick<
+type CommitOptions = Pick<
 	ReduceOptions,
 	| "clearsDiscrepancy"
 	| "resolution"
@@ -67,16 +73,15 @@ export interface EvidenceBlock {
 	bookProven?: boolean | undefined;
 }
 
-export interface EvidenceInput {
+interface EvidenceInput {
 	facts: readonly OrderFact[];
 	options?: CommitOptions | undefined;
 	block?: EvidenceBlock | undefined;
 	plan: EvidencePlan;
-	// Only whole evidence may confirm or lower a disputed capture.
 	whole?: boolean | undefined;
 }
 
-export interface CommittedEvidence {
+interface CommittedEvidence {
 	row: OrderRecord;
 	reduced: ReduceResult;
 	facts: readonly OrderFact[];
@@ -99,22 +104,16 @@ function bookedMinorOf(ledger: Ledger, provider: ReducerProvider, id: string): n
 	return entry?.kind === "captured" ? bookedCaptureMinor(entry) : 0;
 }
 
-// A proof larger than the order can capture beside its other captures is isolated and never takes
-// another proof down. Feasible proofs that compete for the same capacity book none: the operator decides.
-export function provenCaptureFacts(
+function provenCaptureFacts(
 	row: OrderRecord,
 	provider: ReducerProvider,
-	block: Pick<EvidenceBlock, "error" | "evidence">,
-	plan: EvidencePlan,
+	ledger: Ledger,
+	conflicts: readonly CaptureConflict[],
+	fresh: (id: string) => boolean,
 ): OrderFact[] {
-	const ledger = readLedger(row.appliedOperations);
 	const proven = new Map<string, number>();
-	for (const conflict of [
-		...discrepancyObservation(block.error).captures,
-		...(block.evidence.captures ?? []),
-	]) {
-		if (conflict.currency !== row.currency) continue;
-		if (!atPlannedRevision(ledger, provider, plan, conflict.id)) continue;
+	for (const conflict of conflicts) {
+		if (conflict.currency !== row.currency || !fresh(conflict.id)) continue;
 		const { provenMinor } = captureConflictRange(conflict);
 		proven.set(conflict.id, Math.min(proven.get(conflict.id) ?? provenMinor, provenMinor));
 	}
@@ -139,8 +138,6 @@ export function provenCaptureFacts(
 	}));
 }
 
-// A decided capture books its decision whatever the report says, so it adds 0. A disputed one books at
-// most the larger of its held proven amount and its booking.
 function effectiveAddition(
 	ledger: Ledger,
 	provider: ReducerProvider,
@@ -169,7 +166,6 @@ export function commitEvidence(
 	const ledger = readLedger(stored.appliedOperations);
 	const fresh = (id: string) => atPlannedRevision(ledger, provider, plan, id);
 	const lost = new Set<string>();
-	// Capture evidence read under an older revision than the committing row's is dropped.
 	const facts: OrderFact[] = input.facts.filter((fact) => {
 		if (fact.kind !== "captured" || fresh(fact.id)) return true;
 		if (fact.amountMinor !== bookedMinorOf(ledger, provider, fact.id)) lost.add(fact.id);
@@ -178,16 +174,18 @@ export function commitEvidence(
 		);
 		return false;
 	});
-	if (input.block)
-		for (const conflict of [
-			...discrepancyObservation(input.block.error).captures,
-			...(input.block.evidence.captures ?? []),
-		])
-			if (conflict.currency === stored.currency && !fresh(conflict.id)) {
-				const { provenMinor, claimedMinor } = captureConflictRange(conflict);
-				const booked = bookedMinorOf(ledger, provider, conflict.id);
-				if (provenMinor !== booked || claimedMinor !== booked) lost.add(conflict.id);
-			}
+	const conflicts = input.block
+		? [
+				...discrepancyObservation(input.block.error).captures,
+				...(input.block.evidence.captures ?? []),
+			]
+		: [];
+	for (const conflict of conflicts)
+		if (conflict.currency === stored.currency && !fresh(conflict.id)) {
+			const { provenMinor, claimedMinor } = captureConflictRange(conflict);
+			const booked = bookedMinorOf(ledger, provider, conflict.id);
+			if (provenMinor !== booked || claimedMinor !== booked) lost.add(conflict.id);
+		}
 	const block = input.block
 		? {
 				...input.block,
@@ -195,10 +193,8 @@ export function commitEvidence(
 			}
 		: undefined;
 	if (block && block.bookProven !== false)
-		facts.push(...provenCaptureFacts(stored, provider, block, plan));
-	// Capture proof needs whole evidence, and only for captures still at their planned revision.
+		facts.push(...provenCaptureFacts(stored, provider, ledger, conflicts, fresh));
 	const options: CommitOptions = { ...input.options };
-	// Dropped evidence keeps a read due: the marker stands until complete reads clear it.
 	if (lost.size > 0) {
 		const already = options.incompleteRead !== undefined;
 		if (!already) options.incompleteRead = { generation: randomUUID() };
@@ -217,7 +213,6 @@ export function commitEvidence(
 		if (lowered.size > 0) options.loweredCaptures = lowered;
 		else delete options.loweredCaptures;
 	}
-	// A rejection whose every capture conflict is consumed raises nothing and leaves the row as stored.
 	let row: OrderRecord = stored;
 	let generation: string | undefined;
 	if (block) {
@@ -239,16 +234,6 @@ function hooksOf(ctx: GenericEndpointContext, engine: PaymentEngine): CommitHook
 	};
 }
 
-export function evidencePatch(
-	ctx: GenericEndpointContext,
-	engine: PaymentEngine,
-	provider: ReducerProvider,
-	stored: OrderRecord,
-	input: EvidenceInput,
-): Record<string, unknown> | null {
-	return committedPatch(commitEvidence(stored, provider, input, hooksOf(ctx, engine)));
-}
-
 export function committedPatch(committed: CommittedEvidence): Record<string, unknown> | null {
 	if (!committed.blocked && committed.reduced.patch === null) return null;
 	return {
@@ -268,101 +253,238 @@ export function rederivePatch(
 	return reduced.patch === null ? undefined : { updatedAt: new Date(), ...reduced.patch };
 }
 
-export function projectFacts(
-	row: OrderRecord,
-	provider: ReducerProvider,
-	facts: readonly OrderFact[],
-): ReduceResult {
-	return reduceFacts(row, provider, facts, { owes: () => false, logger: { warn() {} } });
-}
-
-export interface BlockExtras {
+interface BlockExtras {
 	facts?: readonly OrderFact[] | undefined;
 	options?: CommitOptions | undefined;
 }
 
-// When the write is refused as a discrepancy, the block and its proof commit without `extras.facts`,
-// so an attached order that repeats the refused refund cannot take the proof down. Never throws.
-export async function commitBlock(
+interface ObservedPatch {
+	patch?: Record<string, unknown> | undefined;
+	rejected?: EvidenceBlock | undefined;
+}
+
+export type ObservationOutcome = "applied" | "blocked" | "failed";
+
+export interface ApplyFactsResult {
+	order: OrderRecord;
+	previous: OrderRecord;
+	changed: boolean;
+	status: string;
+}
+
+export interface EvidenceWriter {
+	readonly plan: EvidencePlan;
+	facts(
+		row: OrderRecord,
+		facts: readonly OrderFact[],
+		discovery?: Discovery,
+		block?: EvidenceBlock,
+	): Record<string, unknown> | undefined;
+	observed(
+		row: OrderRecord,
+		observed: PaymentOrderState | undefined,
+		facts?: readonly OrderFact[],
+	): ObservedPatch;
+	apply(
+		observed: PaymentOrderState | undefined,
+		options?: { searched?: boolean },
+	): Promise<ObservationOutcome>;
+	commit(
+		input: (row: OrderRecord) => Omit<EvidenceInput, "plan">,
+		extra?: (row: OrderRecord, reduced: ReduceResult) => Record<string, unknown>,
+	): Promise<ApplyFactsResult>;
+	block(
+		error: Error,
+		evidence?: DiscrepancyEvidence,
+		extras?: BlockExtras,
+	): Promise<string | undefined>;
+	guard<T>(run: () => Promise<T>, evidence?: DiscrepancyEvidence): Promise<T>;
+	reload(): Promise<EvidenceWriter>;
+}
+
+// Open it before the provider I/O: the commit drops capture money read under an older revision.
+export function openEvidence(
 	ctx: GenericEndpointContext,
 	deps: { engine: PaymentEngine; provider: ReducerProvider },
 	where: OrderWhere,
-	error: Error,
-	evidence: DiscrepancyEvidence,
-	plan: EvidencePlan,
-	extras: BlockExtras = {},
-): Promise<string | undefined> {
-	let generation: string | undefined;
-	const write = (block: EvidenceBlock, facts: readonly OrderFact[]) =>
-		mutateOrder<OrderRecord>(ctx, where, (row) => {
-			const committed = commitEvidence(
-				row,
-				deps.provider,
-				{ facts, block, plan, ...(extras.options ? { options: extras.options } : {}) },
-				hooksOf(ctx, deps.engine),
+	from: EvidencePlan | Pick<OrderRecord, "appliedOperations">,
+): EvidenceWriter {
+	const { provider } = deps;
+	const plan = "captures" in from ? from : evidencePlan(from);
+	const commit = (row: OrderRecord, input: Omit<EvidenceInput, "plan">) =>
+		commitEvidence(row, provider, { ...input, plan }, hooksOf(ctx, deps.engine));
+	const facts: EvidenceWriter["facts"] = (row, list, discovery = {}, block) =>
+		committedPatch(
+			commit(row, {
+				facts: list,
+				block,
+				...(discovery.incompleteRead
+					? { options: { incompleteRead: discovery.incompleteRead } }
+					: {}),
+			}),
+		) ?? undefined;
+	const observedPatch = (
+		row: OrderRecord,
+		observed: PaymentOrderState | undefined,
+		list: readonly OrderFact[],
+		searched?: boolean,
+	): ObservedPatch => {
+		const checked = checkedObservation(
+			ctx,
+			provider,
+			{ providerOrderId: row.providerOrderId ?? observed?.providerOrderId },
+			row,
+			row.currency,
+			observed,
+			searched,
+		);
+		const blocked = (discovery: Discovery, rejection: EvidenceBlock | undefined) => {
+			if (rejection)
+				ctx.context.logger.warn(
+					`gcc-payments: refunds and voids are blocked until a consistent provider read: ${rejection.error.message}`,
+				);
+			return { patch: facts(row, list, discovery, rejection), rejected: rejection };
+		};
+		const { discovery } = checked;
+		if (!checked.snapshot)
+			return blocked(
+				discovery,
+				checked.discrepancy
+					? { error: checked.discrepancy, evidence: checked.evidence ?? {} }
+					: undefined,
 			);
-			generation = committed.generation;
-			return committedPatch(committed);
-		});
-	const refusal = async (attempt: () => Promise<unknown>): Promise<Error | undefined> => {
 		try {
-			await attempt();
-			return undefined;
-		} catch (refused) {
-			if (!isDiscrepancy(refused)) throw refused;
-			generation = undefined;
-			return refused;
+			return { patch: facts(row, [...snapshotFacts(row, checked.snapshot), ...list], discovery) };
+		} catch (error) {
+			if (!isDiscrepancy(error)) throw error;
+			// The observation fits alone but not beside this write's facts: the facts land and it holds the block.
+			return blocked(joinDiscovery(discovery, discoveryDue()), {
+				error,
+				evidence: snapshotEvidence(row, checked.snapshot, discoveryDue().incompleteRead),
+			});
 		}
 	};
-	try {
-		const extra = extras.facts ?? [];
-		let refused = await refusal(() => write({ error, evidence }, extra));
-		if (refused !== undefined && extra.length > 0)
-			refused = await refusal(() =>
-				write(
+	const block: EvidenceWriter["block"] = async (error, evidence = {}, extras = {}) => {
+		let generation: string | undefined;
+		const write = (raised: EvidenceBlock, list: readonly OrderFact[]) =>
+			mutateOrder<OrderRecord>(ctx, where, (row) => {
+				const committed = commit(row, { facts: list, block: raised, options: extras.options });
+				generation = committed.generation;
+				return committedPatch(committed);
+			});
+		const refusal = async (attempt: () => Promise<unknown>): Promise<Error | undefined> => {
+			try {
+				await attempt();
+				return undefined;
+			} catch (refused) {
+				if (!isDiscrepancy(refused)) throw refused;
+				generation = undefined;
+				return refused;
+			}
+		};
+		try {
+			const extra = extras.facts ?? [];
+			let refused = await refusal(() => write({ error, evidence }, extra));
+			if (refused !== undefined && extra.length > 0)
+				refused = await refusal(() =>
+					write(
+						{
+							error,
+							evidence,
+							reason: `${error.message}; the orders the reads returned could not be booked beside its proof (${refused?.message}): they stay on the block as evidence`,
+						},
+						[],
+					),
+				);
+			if (refused !== undefined)
+				await write(
 					{
 						error,
 						evidence,
-						reason: `${error.message}; the orders the reads returned could not be booked beside its proof (${refused?.message}): they stay on the block as evidence`,
+						bookProven: false,
+						reason: `${error.message}; what it proves could not be booked beside the order's money (${refused.message}): decide the disputed capture, or lift the block (rejecting evidence that cannot fit the order)`,
 					},
 					[],
-				),
+				);
+		} catch (failure) {
+			ctx.context.logger.error(
+				`gcc-payments: could not record a provider discrepancy (refunds and voids stay as last accepted; the next read that sees it records it again): ${errorMessage(failure)}`,
 			);
-		if (refused !== undefined)
-			await write(
-				{
-					error,
-					evidence,
-					bookProven: false,
-					reason: `${error.message}; what it proves could not be booked beside the order's money (${refused.message}): decide the disputed capture, or lift the block (rejecting evidence that cannot fit the order)`,
-				},
-				[],
+			return undefined;
+		}
+		if (generation !== undefined)
+			ctx.context.logger.warn(
+				`gcc-payments: refunds and voids are blocked until a consistent provider read: ${error.message}`,
 			);
-	} catch (failure) {
-		ctx.context.logger.error(
-			`gcc-payments: could not record a provider discrepancy (refunds and voids stay as last accepted; the next read that sees it records it again): ${errorMessage(failure)}`,
-		);
-		return undefined;
-	}
-	if (generation !== undefined)
-		ctx.context.logger.warn(
-			`gcc-payments: refunds and voids are blocked until a consistent provider read: ${error.message}`,
-		);
-	return generation;
-}
-
-export async function blockingDiscrepancies<T>(
-	ctx: GenericEndpointContext,
-	deps: { engine: PaymentEngine; provider: ReducerProvider },
-	where: OrderWhere,
-	plan: EvidencePlan,
-	run: () => Promise<T>,
-	evidence: DiscrepancyEvidence = {},
-): Promise<T> {
-	try {
-		return await run();
-	} catch (error) {
-		if (isDiscrepancy(error)) await commitBlock(ctx, deps, where, error, evidence, plan);
-		throw error;
-	}
+		return generation;
+	};
+	const writer: EvidenceWriter = {
+		plan,
+		facts,
+		observed: (row, observed, list = []) => observedPatch(row, observed, list),
+		async apply(observed, { searched = false } = {}) {
+			if (!observed && !searched) return "applied";
+			let rejected: EvidenceBlock | undefined;
+			try {
+				await mutateOrder<OrderRecord>(ctx, where, (row) => {
+					const written = observedPatch(row, observed, [], searched);
+					rejected = written.rejected;
+					return written.patch ?? null;
+				});
+			} catch (error) {
+				if (isDiscrepancy(error)) {
+					await block(
+						error,
+						observed ? { ...observationEvidence(observed), ...discoveryDue() } : discoveryDue(),
+					);
+					return "blocked";
+				}
+				ctx.context.logger.warn(
+					`gcc-payments: could not apply the order ${provider.id} observed: ${errorMessage(error)}`,
+				);
+				return "failed";
+			}
+			return rejected ? "blocked" : "applied";
+		},
+		async commit(input, extra) {
+			let changed = false;
+			let status = "";
+			const result = await mutateOrder<OrderRecord>(ctx, where, (stored) => {
+				const { row, reduced, blocked } = commit(stored, input(stored));
+				status = reduced.status;
+				const additional = extra?.(row, reduced) ?? {};
+				changed = reduced.patch !== null || Object.keys(additional).length > 0 || blocked;
+				if (!changed) return null;
+				return {
+					updatedAt: new Date(),
+					...(blocked ? { appliedOperations: row.appliedOperations } : {}),
+					...reduced.patch,
+					...additional,
+				};
+			});
+			return {
+				order: mutatedRow(result),
+				previous: result.previous,
+				changed,
+				status: status || result.previous.status,
+			};
+		},
+		block,
+		async guard(run, evidence = {}) {
+			try {
+				return await run();
+			} catch (error) {
+				if (isDiscrepancy(error)) await block(error, evidence);
+				throw error;
+			}
+		},
+		async reload() {
+			const row = await ctx.context.adapter.findOne<OrderRecord>({
+				model: ORDER_MODEL,
+				where: where(),
+			});
+			return row ? openEvidence(ctx, deps, where, row) : writer;
+		},
+	};
+	return writer;
 }

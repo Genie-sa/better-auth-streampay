@@ -1,5 +1,3 @@
-// Which engine command a provider refund answers (money rule P5). Pure over the whole ledger, so an
-// ambiguity seen once never disappears when a later list omits a candidate.
 import type { ProviderCapabilities } from "../core/provider";
 import type { PaymentMoneyOperation, PaymentRefundState } from "../core/types";
 import type { CommandTarget, JournalEntry, OperatorHold } from "./journals";
@@ -17,25 +15,21 @@ import {
 	reportedKeys,
 } from "./ledger";
 
-// At least what a bundled adapter books on one order in one read (Tap reads at most 20 list pages of
-// 50 refunds; Moyasar takes one refund per payment), so one call can name every part of a split.
+// At least one read's worth for a bundled adapter (Tap: 20 list pages of 50; Moyasar: one refund per payment).
 export const MAX_NAMED_REFUNDS = 1000;
 
 export const NO_OWNER = "\u0000no-owner";
 
-// Observed keys are left out: they prove no owner.
 export function confirmedKeysOf(identity: Identity, entry: RefundEntry): Set<string> {
 	const keys = new Set(
 		reportedKeys(identity)
 			.filter((reported) => reported.observed !== true)
 			.map((reported) => reported.key),
 	);
-	const request = entry.request && !entry.request.inferred ? entry.request : undefined;
-	if (request) keys.add(request.key);
+	if (entry.request && !entry.request.inferred) keys.add(entry.request.key);
 	return keys;
 }
 
-// A later command with the same deterministic key never takes them automatically: only an operator decides.
 export function disownedFor(
 	journal: readonly JournalEntry[],
 	key: string | undefined,
@@ -61,7 +55,7 @@ export function commandRefundRequest(claim: RefundClaim): RefundRequest | undefi
 	};
 }
 
-export function refundStateOf(operations: readonly PaymentMoneyOperation[]): PaymentRefundState {
+function refundStateOf(operations: readonly PaymentMoneyOperation[]): PaymentRefundState {
 	const states = operations.map((operation) => operation.state ?? "succeeded");
 	if (states.every((state) => state === "succeeded")) return "succeeded";
 	if (states.every((state) => state === "failed")) return "failed";
@@ -73,8 +67,7 @@ export function splitRefundResponse(
 	amountMinor: number,
 	operations: readonly PaymentMoneyOperation[],
 ) {
-	const failed = operations.filter((operation) => operation.state === "failed");
-	if (operations.length < 2 || failed.length === 0)
+	if (operations.length < 2 || !operations.some((operation) => operation.state === "failed"))
 		return refundResponse(providerOrderId, amountMinor, operations);
 	const live = operations.filter((operation) => operation.state !== "failed");
 	const response = refundResponse(
@@ -127,7 +120,6 @@ function evidenceRequest(entry: RefundEntry): RefundRequest | undefined {
 	return entry.request && !entry.request.inferred ? entry.request : undefined;
 }
 
-// A native ID has at most one owner. A disputed attribution names none.
 export function ownersOf(journal: readonly JournalEntry[], ledger: Ledger): Map<string, string> {
 	const owners = new Map<string, string>();
 	const claim = (refundId: string, commandId: string) => {
@@ -160,12 +152,9 @@ export function ownersOf(journal: readonly JournalEntry[], ledger: Ledger): Map<
 }
 
 function foreign(identity: Identity, entry: RefundEntry, claim: RefundClaim): boolean {
-	if (entry.owner)
-		return entry.owner.commandId === null || entry.owner.requestKey !== claim.requestKey;
+	if (entry.owner) return !decidedFor(entry, claim);
 	if (entry.request === null) return true;
 	if (entry.request && entry.request.key !== claim.requestKey) return true;
-	// Disagreeing keys: the unique confirmed owner is the provider's word. Without one, an operator may
-	// name any claimant the reports named.
 	if (identity.requestKey === null && identity.requestKeys) {
 		const owner = confirmedOwnerKey(identity);
 		if (owner !== undefined) return owner !== claim.requestKey;
@@ -176,11 +165,9 @@ function foreign(identity: Identity, entry: RefundEntry, claim: RefundClaim): bo
 	return false;
 }
 
-// A key the reads only observed (a list row, a summary) is no proof, nor is a reference-inferred attribution.
 export function carriesKey(identity: Identity, entry: RefundEntry, claim: RefundClaim): boolean {
 	if (claim.requestKey === undefined) return false;
-	if (entry.owner)
-		return entry.owner.commandId !== null && entry.owner.requestKey === claim.requestKey;
+	if (entry.owner) return decidedFor(entry, claim);
 	return (
 		evidenceRequest(entry)?.key === claim.requestKey ||
 		(identity.requestKey === claim.requestKey && identity.keyObserved !== true) ||
@@ -188,40 +175,31 @@ export function carriesKey(identity: Identity, entry: RefundEntry, claim: Refund
 	);
 }
 
-// Not proof (`carriesKey`), but enough to refuse releasing the request as never applied.
 export function observesKey(identity: Identity, entry: RefundEntry, claim: RefundClaim): boolean {
 	if (claim.requestKey === undefined) return false;
-	if (entry.owner)
-		return entry.owner.commandId !== null && entry.owner.requestKey === claim.requestKey;
+	if (entry.owner) return decidedFor(entry, claim);
 	return (
 		evidenceRequest(entry)?.key === claim.requestKey ||
 		keyStrength(identity, claim.requestKey) !== undefined
 	);
 }
 
-// A confirmed receipt survives every disagreement.
-export function keyTie(
+function keyTie(
 	identity: Identity,
 	entry: RefundEntry,
 	claim: RefundClaim,
 ): "confirmed" | "observed" | undefined {
 	if (claim.requestKey === undefined) return undefined;
-	// After an ownership decision only the winner's key ties the refund, so the loser can be released.
-	if (entry.owner)
-		return entry.owner.commandId !== null && entry.owner.requestKey === claim.requestKey
-			? "confirmed"
-			: undefined;
+	if (entry.owner) return decidedFor(entry, claim) ? "confirmed" : undefined;
 	if (evidenceRequest(entry)?.key === claim.requestKey) return "confirmed";
 	return keyStrength(identity, claim.requestKey);
 }
 
-export interface KeyCarrier {
+interface KeyCarrier {
 	refundId: string;
 	confirmed: boolean;
 }
 
-// Each carrier refuses an operator's `not_applied`. An observed-only carrier can be disowned, a
-// confirmed one never. A failure carrying the key is no carrier.
 export function keyCarriers(ledger: Ledger, claim: RefundClaim): KeyCarrier[] {
 	if (claim.requestKey === undefined) return [];
 	const carriers: KeyCarrier[] = [];
@@ -235,10 +213,8 @@ export function keyCarriers(ledger: Ledger, claim: RefundClaim): KeyCarrier[] {
 	return carriers;
 }
 
-// Claimed refund money no operator can release today. A capture decision treats it like settled refunds.
 export function fixedClaimedRefundMinor(journal: readonly JournalEntry[], ledger: Ledger): number {
 	let fixed = 0;
-	// A claim the endpoint cannot release in one call (more carriers than `MAX_NAMED_REFUNDS`) is fixed too.
 	const confirmed = (claim: RefundClaim) => {
 		const carriers = keyCarriers(ledger, claim);
 		return carriers.some((carrier) => carrier.confirmed) || carriers.length > MAX_NAMED_REFUNDS;
@@ -257,8 +233,7 @@ export function fixedClaimedRefundMinor(journal: readonly JournalEntry[], ledger
 	return fixed;
 }
 
-// Each named refund moved no money: recorded as failed, or its own read showed it absent, foreign or
-// empty (a typo, or Moyasar's `<paymentId>:refund` for a request that failed).
+// `unshown` ids read as absent, foreign or empty, such as Moyasar's `<paymentId>:refund` for a failed request.
 export function releasableHold(
 	hold: OperatorHold,
 	ledger: Ledger,
@@ -273,8 +248,6 @@ export function releasableHold(
 	});
 }
 
-// A failure without proof of its request may release a command only beside this fact. Callers pass
-// the order with the details the same write commits, never a stale row.
 export function refundImpossible(
 	order: { refundable?: boolean | null },
 	money: Pick<Money, "captured" | "refunded" | "pendingRefund" | "voidRequested">,
@@ -285,9 +258,8 @@ export function refundImpossible(
 	);
 }
 
-// `key` and `named` rest on evidence and hold whatever the order sees later. `reference` rests on a
-// merchant reference staying unique, so it is checked again on every write.
-export type MatchBasis = "key" | "reference" | "named";
+// `reference` rests on a merchant reference staying unique, so it is checked again on every write.
+type MatchBasis = "key" | "reference" | "named";
 
 export interface ClaimMatch {
 	entries: RefundEntry[];
@@ -297,8 +269,6 @@ export interface ClaimMatch {
 
 export interface AttributionRules {
 	keyOnly?: boolean;
-	// A reference-only match may release the claim only on a single-refund provider. Elsewhere the same
-	// reference can carry an independent refund, so the amount stays reserved (`unproven`).
 	singleRefund?: boolean;
 }
 
@@ -322,16 +292,8 @@ function decidedFor(entry: RefundEntry, claim: RefundClaim): boolean {
 }
 
 // Amount and identity always come from the same report.
-export function failureProves(
-	entry: RefundEntry,
-	claim: RefundClaim,
-	impossible: boolean,
-): boolean {
-	if (
-		entry.owner &&
-		(entry.owner.commandId === null || entry.owner.requestKey !== claim.requestKey)
-	)
-		return false;
+function failureProves(entry: RefundEntry, claim: RefundClaim, impossible: boolean): boolean {
+	if (entry.owner && !decidedFor(entry, claim)) return false;
 	if (entry.request === null) return false;
 	if (entry.request && entry.request.key !== claim.requestKey) return false;
 	const attributed = evidenceRequest(entry)?.key === claim.requestKey || decidedFor(entry, claim);
@@ -339,25 +301,25 @@ export function failureProves(
 		if (report.amountMinor !== 0 && report.amountMinor !== claim.amountMinor) return false;
 		if (report.requestKey !== undefined) {
 			if (report.requestKey !== claim.requestKey) return false;
-			// A confirmed key proves the report is about this request. An observed one only rules out others.
 			if (report.keyObserved !== true) return true;
 		}
-		if (report.reference !== undefined && claim.reference !== undefined)
-			if (report.reference !== claim.reference) return false;
+		if (
+			report.reference !== undefined &&
+			claim.reference !== undefined &&
+			report.reference !== claim.reference
+		)
+			return false;
 		return attributed || impossible;
 	});
 }
 
-// The claim's request key wins: when any operation carries it confirmed, those alone answer. Only
-// then may a merchant reference decide, through exactly one operation recording no key and owned by no
-// other command. Live operations must add up to the claim.
 export function matchClaim(
 	claim: RefundClaim,
 	ledger: Ledger,
 	owners: ReadonlyMap<string, string>,
 	self: string,
 	impossible: boolean,
-	rules: AttributionRules = {},
+	rules: AttributionRules,
 	byReference = true,
 ): ClaimMatch | null {
 	if (claim.amountMinor === undefined) return null;
@@ -367,7 +329,6 @@ export function matchClaim(
 	);
 	const viewed = free.map((entry) => ({ entry, view: refundView(entry) }));
 	const exact = viewed.filter(({ entry, view }) => carriesKey(view.identity, entry, claim));
-	// A disputed operation is nobody's proof: it never answers a live claim, even with the key.
 	let set = exact.filter(({ entry }) => entry.request !== null);
 	let basis: MatchBasis = "key";
 	if (exact.length > 0 && set.length === 0) return null;
@@ -385,8 +346,6 @@ export function matchClaim(
 		if (set.length !== 1) return null;
 	}
 	const live = set.filter(({ view }) => isLiveRefund(view));
-	// An operator assigned every refund carrying the claim to its command: that names every part of a
-	// split, so the command settles at its live parts.
 	if (
 		basis === "key" &&
 		live.length < set.length &&
@@ -411,21 +370,19 @@ export function matchClaim(
 	return { entries: set.map(({ entry }) => entry), views: set.map(({ view }) => view), basis };
 }
 
-function refundEntry(ledger: Ledger, refundId: string): RefundEntry | undefined {
+export function refundEntry(ledger: Ledger, refundId: string): RefundEntry | undefined {
 	return Object.values(ledger.entries).find(
 		(entry): entry is RefundEntry => entry.kind === "refunded" && entry.id === refundId,
 	);
 }
 
-// A merchant reference never replaces an operator's named correction. A hold naming no refund binds by
-// reference only on a single-refund provider: elsewhere it can carry an unrelated dashboard refund.
 export function bindHold(
 	hold: OperatorHold,
 	ledger: Ledger,
 	owners: ReadonlyMap<string, string>,
 	self: string,
 	impossible: boolean,
-	rules: AttributionRules = {},
+	rules: AttributionRules,
 ): ClaimMatch | null {
 	const ids = heldRefundIds(hold);
 	const named = ids.map((id) => refundEntry(ledger, id));
@@ -435,7 +392,6 @@ export function bindHold(
 			entry !== undefined &&
 			(owners.get(entry.id) ?? self) === self &&
 			!foreign(refundView(entry).identity, entry, hold) &&
-			// The operator named it, so a copy stating the hold's key is enough, confirmed or only observed.
 			(!keyed || observesKey(refundView(entry).identity, entry, hold)),
 	);
 	if (ids.length > 0 && usable) {
@@ -448,30 +404,21 @@ export function bindHold(
 			entries.length === 1 &&
 			entries[0] &&
 			failureProves(entries[0], hold, impossible) &&
-			// A live refund carrying the hold's confirmed key means part of the request moved money.
 			!liveCarrier(hold, ledger, owners, self)
 		)
 			return { entries, views, basis: "named" };
-		else if (entries.length > 1 && hold.amountMinor !== undefined) {
-			// Every named part of a split, failed parts included, must carry the hold.
-			if (
-				splitCarries(views, hold.amountMinor, carriersNamed(hold, ids, ledger, owners, self)) &&
-				(views.some(isLiveRefund) || !liveCarrier(hold, ledger, owners, self))
-			)
-				return { entries, views, basis: "named" };
-		}
+		else if (
+			entries.length > 1 &&
+			hold.amountMinor !== undefined &&
+			splitCarries(views, hold.amountMinor, carriersNamed(hold, ids, ledger, owners, self)) &&
+			(views.some(isLiveRefund) || !liveCarrier(hold, ledger, owners, self))
+		)
+			return { entries, views, basis: "named" };
 	}
+	const pool = new Map(owners);
+	for (const id of hold.rejectedRefundIds ?? []) pool.set(id, REJECTED);
 	const byReference = ids.length === 0 && rules.singleRefund === true;
-	const rejected = hold.rejectedRefundIds ?? [];
-	let pool: ReadonlyMap<string, string> = owners;
-	if (rejected.length > 0) {
-		const excluding = new Map(owners);
-		for (const id of rejected) excluding.set(id, REJECTED);
-		pool = excluding;
-	}
 	const match = matchClaim(hold, ledger, pool, self, impossible, rules, byReference);
-	// The operator's statement wins: while a named refund is unrecorded or live, a failure the key proves
-	// never settles the hold as failed.
 	if (match && ids.length > 0 && !match.views.some(isLiveRefund)) {
 		const matched = new Set(match.entries.map((entry) => entry.id));
 		const outstanding = named.some(
@@ -483,10 +430,9 @@ export function bindHold(
 	return match;
 }
 
-export const SINGLE_FAILURE_NAMED =
+const SINGLE_FAILURE_NAMED =
 	"the order records it as failed, and naming one failed refund settles nothing. If that failure is this command's, record it with resolve-refund-owner (a command that also waits on other named refunds then settles once you name this refund again); if the command's request moved no money, release a pending command with not_applied; if the provider dashboard shows the refund succeeded, read it first with verify-refunds; if the provider split the request, name every part";
 
-// Proof that part of the request moved or may move money, so no failure settles the whole request.
 export function liveCarrier(
 	claim: RefundClaim,
 	ledger: Ledger,
@@ -502,9 +448,8 @@ export function liveCarrier(
 	});
 }
 
-// A failed part that reported 0 and was never seen at an amount has an unknown share. The parts then
-// carry the claim when one is live, the sum stays below the claim and every key carrier is named.
-export function splitCarries(
+// A failed part that reported 0 and was never seen at an amount has an unknown share.
+function splitCarries(
 	views: readonly RefundView[],
 	amountMinor: number,
 	covered: boolean,
@@ -557,8 +502,6 @@ export function matchOperations(match: ClaimMatch, currency: string): PaymentMon
 	});
 }
 
-// A failure of another amount is not refused: the operator may have seen the refund succeed on the
-// dashboard while the list lagged.
 function failureTrap(entry: RefundEntry, claim: RefundClaim): boolean {
 	if (failureProves(entry, claim, false)) return false;
 	return (entry.failed ?? []).some(
@@ -568,12 +511,11 @@ function failureTrap(entry: RefundEntry, claim: RefundClaim): boolean {
 
 export function namingConflict(
 	claim: RefundClaim,
-	refundIds: string | readonly string[],
+	ids: readonly string[],
 	ledger: Ledger,
 	owners: ReadonlyMap<string, string>,
 	self: string,
 ): string | undefined {
-	const ids = typeof refundIds === "string" ? [refundIds] : [...refundIds];
 	const it = (refundId: string) => (ids.length === 1 ? "it" : `refund ${refundId}`);
 	let recorded = 0;
 	let total = 0;
@@ -594,7 +536,6 @@ export function namingConflict(
 			return `the provider recorded ${it(refundId)} for another request`;
 		recorded++;
 		views.push(view);
-		// What each part asked to move never exceeds the total, so the live parts never exceed the claim.
 		total += view.requestedMinor;
 	}
 	if (claim.amountMinor === undefined) return undefined;
@@ -608,12 +549,11 @@ export function namingConflict(
 	return undefined;
 }
 
-// Two confirmed keys on one receipt are two owners by the provider's word: only an operator decides.
 export function competingConfirmedKey(
 	ledger: Ledger,
 	claim: RefundClaim,
 	operations: readonly PaymentMoneyOperation[],
-	incoming: readonly PaymentMoneyOperation[] = operations,
+	incoming: readonly PaymentMoneyOperation[],
 ): { refundId: string; key: string } | undefined {
 	if (claim.requestKey === undefined) return undefined;
 	for (const operation of operations) {
@@ -634,7 +574,6 @@ export function competingConfirmedKey(
 	return undefined;
 }
 
-// Checked against the freshly loaded row on every settlement path.
 export function attributionConflict(
 	journal: readonly JournalEntry[],
 	ledger: Ledger,
@@ -650,8 +589,6 @@ export function attributionConflict(
 			return `an operator decided that refund ${refundId} belongs to no command`;
 		if (owner !== undefined && owner !== self)
 			return `another command already answers with refund ${refundId}`;
-		// A refund disowned for an earlier command with this key predates this dispatch: only an operator
-		// can assign it.
 		if (disowned.has(refundId))
 			return `an operator disowned refund ${refundId} for an earlier command with this request key, so only an operator can assign it: record it for this command with resolve-refund-owner, or, if it is not this command's, decide with resolve-refund-owner that it belongs to no command (commandId null) and then release this command with resolve-command not_applied`;
 		const request = refundEntry(ledger, refundId)?.request;

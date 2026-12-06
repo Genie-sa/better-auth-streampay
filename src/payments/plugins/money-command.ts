@@ -7,7 +7,6 @@ import {
 	observedOrderOf,
 	PAYMENT_ERROR_CODES,
 	type PaymentErrorCode,
-	PaymentProviderError,
 } from "../core/errors";
 import type { PaymentOrderState } from "../core/types";
 import {
@@ -17,10 +16,12 @@ import {
 	namingConflict,
 	ownersOf,
 	type RefundClaim,
+	refundEntry,
 	releasableHold,
 	resultRefundIds,
 } from "./attribution";
 import { commandInputHash } from "./command-input";
+import type { EvidenceWriter } from "./commit";
 import {
 	isDiscrepancyBlock,
 	orderBlock,
@@ -37,6 +38,7 @@ import {
 	type JournalOperation,
 	type OperatorHold,
 	type PendingCommand,
+	type RefundBinding,
 	type ReleasedCommand,
 	readCommands,
 	releasedKey,
@@ -50,13 +52,11 @@ import {
 	refundView,
 	writeLedger,
 } from "./ledger";
-import type { ObservedPatch } from "./observation";
 import { type OrderRecord, sameIds } from "./order";
 import { mutateOrder, ORDER_MODEL, type OrderWhere } from "./order-store";
 import { isDiscrepancy } from "./validate";
 
-// Releasing a command's claim on refund money may book the rest of a reversal and owe its callback.
-export type Rederive = (order: OrderRecord) => Record<string, unknown> | undefined;
+type Rederive = (order: OrderRecord) => Record<string, unknown> | undefined;
 
 function journalWrite(
 	order: OrderRecord,
@@ -75,7 +75,6 @@ function journalWrite(
 	};
 }
 
-/** A dispatch lease lasts this long without renewal; a running send renews it every third of it. */
 export const DISPATCH_LEASE_MS = 60_000;
 const LEASE_RENEW_MS = DISPATCH_LEASE_MS / 3;
 
@@ -85,12 +84,10 @@ export interface MoneyCommandSpec<Checked> {
 	reference: string;
 	/** The canonical input. It must include the target provider order: it is part of the identity. */
 	input: unknown;
-	/** Persisted in the reserving write, before dispatch, so a retry or the sweeper can recover a lost response. */
 	target: Omit<CommandTarget, "operation" | "reference" | "reservedAt">;
-	check?: (order: OrderRecord) => Checked;
-	rederive?: Rederive;
-	observe?: (order: OrderRecord, observed: PaymentOrderState) => ObservedPatch;
-	block: (error: Error) => Promise<void>;
+	check: (order: OrderRecord) => Checked;
+	rederive: Rederive;
+	writer: EvidenceWriter;
 	unknownCode?: OutcomeUnknownCode;
 }
 
@@ -101,30 +98,22 @@ export type OutcomeUnknownCode = Extract<
 
 export interface Settlement<Response> {
 	response: Response;
-	/** Runs on every path, also when another worker completed the command first: a verified reply is a fact. */
-	record?: Rederive;
-	/** The outcome is not this command's to take: facts are recorded unattributed and the command stays pending. */
+	record: Rederive;
 	conflict?: string;
-	/** Evidence of money but not of attribution: the reducer decides from the whole ledger whether it completes. */
 	derive?: string;
 	refresh?: (saved: Record<string, unknown>, order: OrderRecord) => Record<string, unknown>;
-	/** The provider's direct answer to this request supersedes a provisional reference-only completion. */
 	supersede?: true;
 }
 
-export interface SendOptions {
-	/** A refusal that means the target state may already hold; it never frees the reference. */
+interface SendOptions {
 	recoverable?: (error: unknown) => boolean;
-	/** Re-sending is safe whatever the earlier dispatch did (void, cancel). */
 	idempotent?: boolean;
 }
 
 export interface MoneyCommand<Checked> {
-	/** `pending` means an earlier dispatch's outcome is unknown: verify it before anything else. */
 	readonly state: "reserved" | "pending";
 	readonly entry: PendingCommand;
 	readonly checked: Checked | undefined;
-	/** A definitively rejected first dispatch frees the reference; a pending command re-sends only when idempotent. */
 	send<Result>(request: () => Promise<Result>, options?: SendOptions): Promise<Result>;
 	settle<Response extends object>(
 		settlement: (order: OrderRecord) => Settlement<Response>,
@@ -150,8 +139,6 @@ function conflict(message: string, commandId?: string): never {
 	throw commandConflict(message, commandId);
 }
 
-// One reservation per reference and input, a saved result replayed on retry, and no provider request while
-// any command on the order is unresolved.
 export async function runMoneyCommand<Response, Checked = undefined>(
 	ctx: GenericEndpointContext,
 	spec: MoneyCommandSpec<Checked> & {
@@ -178,19 +165,16 @@ export async function runMoneyCommand<Response, Checked = undefined>(
 						throw new Error(
 							"gcc-payments: a command whose outcome is uncertain must be verified, not resent",
 						);
-					// A re-send may be the first effective dispatch: the command's checks run again inside the guarded claim.
-					const check = spec.check;
 					const claim = await claimDispatch(
 						ctx,
 						spec.where,
 						entry,
-						check ? { revalidate: (order) => void check(order) } : {},
+						(order) => void spec.check(order),
 					);
 					if (claim.kind === "busy")
 						throw commandConflict(claim.reason, entry.id, spec.unknownCode);
 					if (claim.kind === "refused") {
 						if (isDiscrepancyBlock(claim.error)) throw claim.error;
-						// Nothing was sent, but the earlier dispatch may still have landed: the command stays pending.
 						throw commandConflict(
 							`the latest order no longer supports sending it again (${errorMessage(claim.error)}); it stays pending until a provider read or an operator resolves it`,
 							entry.id,
@@ -205,18 +189,19 @@ export async function runMoneyCommand<Response, Checked = undefined>(
 					return await sendUnderLease(ctx, spec.where, entry, request);
 				} catch (error) {
 					// The block is persisted first, so no other dispatch acts on the disputed balance.
-					if (isDiscrepancy(error)) await spec.block(error);
-					const observed = spec.observe ? observedOrderOf(error) : undefined;
-					const observe = spec.observe;
+					if (isDiscrepancy(error)) await spec.writer.block(error);
+					const observed = observedOrderOf(error);
 					let booked = false;
 					if (first && isDefinitiveRejection(error) && !options.recoverable?.(error)) {
-						const rederive: Rederive | undefined =
-							observed && observe ? (order) => observe(order, observed).patch : spec.rederive;
-						booked = await removeCommand(ctx, spec.where, entry, rederive);
+						booked = await removeCommand(
+							ctx,
+							spec.where,
+							entry,
+							observed ? (order) => spec.writer.observed(order, observed).patch : spec.rederive,
+						);
 						owned = false;
 					}
-					if (observed && observe && !booked)
-						await applyObserved(ctx, spec.where, observed, observe);
+					if (observed && !booked) await applyObserved(ctx, spec.where, observed, spec.writer);
 					throw error;
 				}
 			},
@@ -227,23 +212,20 @@ export async function runMoneyCommand<Response, Checked = undefined>(
 			},
 		});
 	} finally {
-		// A dispatch this request owned has ended; the in-flight grace runs from now.
 		if (owned) await endDispatch(ctx, spec.where, entry);
 	}
 }
 
-export type DispatchClaim =
+type DispatchClaim =
 	| { kind: "claimed"; entry: PendingCommand }
 	| { kind: "busy"; reason: string }
 	| { kind: "refused"; error: unknown };
 
-// No dispatch may be live or within its in-flight grace: a request that may still be on the wire is never
-// sent twice. The write replaces the token, so exactly one worker sends.
 export async function claimDispatch(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
 	entry: PendingCommand,
-	options: { revalidate?: (order: OrderRecord) => void } = {},
+	revalidate: (order: OrderRecord) => void,
 ): Promise<DispatchClaim> {
 	let claim: DispatchClaim | undefined;
 	await mutateOrder<OrderRecord>(ctx, where, (order) => {
@@ -263,8 +245,7 @@ export async function claimDispatch(
 			};
 			return null;
 		}
-		// A standing discrepancy refuses every re-send, checked before the in-flight grace. A cancel moves no money
-		// and may be re-sent after its grace whatever the block.
+		// A cancel moves no money and may be re-sent after its grace whatever the block.
 		const active = dispatchMayBeActive(existing, now);
 		const blocked =
 			existing.operation === "refund" || existing.operation === "void"
@@ -286,17 +267,12 @@ export async function claimDispatch(
 			};
 			return null;
 		}
-		if (options.revalidate) {
-			const others = journal.filter((candidate) => candidate.key !== entry.key);
-			try {
-				options.revalidate({
-					...order,
-					moneyCommands: others.length > 0 ? JSON.stringify(others) : null,
-				});
-			} catch (error) {
-				claim = { kind: "refused", error };
-				return null;
-			}
+		const others = journal.filter((candidate) => candidate.key !== entry.key);
+		try {
+			revalidate({ ...order, moneyCommands: others.length > 0 ? JSON.stringify(others) : null });
+		} catch (error) {
+			claim = { kind: "refused", error };
+			return null;
 		}
 		const claimed: PendingCommand = {
 			...existing,
@@ -315,14 +291,9 @@ async function updateOwned(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
 	entry: PendingCommand,
-	update: (
-		journal: JournalEntry[],
-		index: number,
-		owned: PendingCommand | CompletedCommand,
-	) => void,
-	rederive?: Rederive,
-	provisional = false,
+	change: { lease: () => number } | { remove: Rederive },
 ): Promise<boolean> {
+	const lease = "lease" in change ? change.lease : undefined;
 	let updated = false;
 	await mutateOrder<OrderRecord>(ctx, where, (order) => {
 		updated = false;
@@ -331,23 +302,16 @@ async function updateOwned(
 		const existing = journal[index];
 		const live =
 			existing?.state === "pending" ||
-			(provisional && existing?.state === "completed" && existing.token !== undefined);
-		if (
-			!existing ||
-			existing.state === "released" ||
-			!live ||
-			existing.hash !== entry.hash ||
-			existing.token !== entry.token
-		)
-			return null;
-		update(journal, index, existing);
+			(lease !== undefined && existing?.state === "completed" && existing.token !== undefined);
+		if (!live || existing.hash !== entry.hash || existing.token !== entry.token) return null;
+		if (lease) journal[index] = { ...existing, leaseUntil: lease() };
+		else journal.splice(index, 1);
 		updated = true;
-		return journalWrite(order, journal, rederive);
+		return journalWrite(order, journal, "remove" in change ? change.remove : undefined);
 	});
 	return updated;
 }
 
-// A lease another worker took over is never extended again.
 export async function sendUnderLease<Result>(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -356,17 +320,7 @@ export async function sendUnderLease<Result>(
 ): Promise<Result> {
 	return whileRenewing(
 		request,
-		() =>
-			updateOwned(
-				ctx,
-				where,
-				entry,
-				(journal, index, owned) => {
-					journal[index] = { ...owned, leaseUntil: Date.now() + DISPATCH_LEASE_MS };
-				},
-				undefined,
-				true,
-			),
+		() => updateOwned(ctx, where, entry, { lease: () => Date.now() + DISPATCH_LEASE_MS }),
 		LEASE_RENEW_MS,
 		(error) =>
 			ctx.context.logger.warn(
@@ -381,16 +335,7 @@ export async function endDispatch(
 	entry: PendingCommand,
 ): Promise<void> {
 	try {
-		await updateOwned(
-			ctx,
-			where,
-			entry,
-			(journal, index, owned) => {
-				journal[index] = { ...owned, leaseUntil: Date.now() };
-			},
-			undefined,
-			true,
-		);
+		await updateOwned(ctx, where, entry, { lease: () => Date.now() });
 	} catch (error) {
 		ctx.context.logger.error(
 			`gcc-payments: could not end the dispatch of command ${entry.id}: ${errorMessage(error)}`,
@@ -398,23 +343,14 @@ export async function endDispatch(
 	}
 }
 
-// Only a definitively refused first dispatch does this: no earlier request exists that could still land.
 async function removeCommand(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
 	entry: PendingCommand,
-	rederive?: Rederive,
+	rederive: Rederive,
 ): Promise<boolean> {
 	try {
-		return await updateOwned(
-			ctx,
-			where,
-			entry,
-			(journal, index) => {
-				journal.splice(index, 1);
-			},
-			rederive,
-		);
+		return await updateOwned(ctx, where, entry, { remove: rederive });
 	} catch (error) {
 		ctx.context.logger.error(
 			`gcc-payments: could not release command ${entry.id}: ${errorMessage(error)}`,
@@ -427,10 +363,14 @@ async function applyObserved(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
 	observed: PaymentOrderState,
-	observe: (order: OrderRecord, observed: PaymentOrderState) => ObservedPatch,
+	writer: EvidenceWriter,
 ): Promise<void> {
 	try {
-		await mutateOrder<OrderRecord>(ctx, where, (order) => observe(order, observed).patch ?? null);
+		await mutateOrder<OrderRecord>(
+			ctx,
+			where,
+			(order) => writer.observed(order, observed).patch ?? null,
+		);
 	} catch (error) {
 		ctx.context.logger.warn(
 			`gcc-payments: could not book the order the provider observed: ${errorMessage(error)}`,
@@ -453,7 +393,6 @@ export function isCommandConflict(error: unknown): error is APIError {
 	);
 }
 
-/** The saved result when the stored order records the command completed, found by its ID or its key and hash. */
 export async function completedResult(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -483,11 +422,15 @@ export async function settleCommand<Response extends object>(
 	let response: Response | undefined;
 	let conflictReason: string | undefined;
 	let failure: Error | undefined;
-	const withResult = (candidate: CompletedCommand, result: Record<string, unknown>) => {
-		const { failedTarget: _stale, ...rest } = candidate;
-		const failedTarget = candidate.awaiting ? undefined : failedRefundTarget(entry, result);
-		return { ...rest, result, ...(failedTarget ? { failedTarget } : {}) };
-	};
+	const withResult = (journal: JournalEntry[], result: Record<string, unknown>) =>
+		JSON.stringify(
+			journal.map((candidate) => {
+				if (candidate.key !== entry.key || candidate.state !== "completed") return candidate;
+				const { failedTarget: _stale, ...rest } = candidate;
+				const failedTarget = candidate.awaiting ? undefined : failedRefundTarget(entry, result);
+				return { ...rest, result, ...(failedTarget ? { failedTarget } : {}) };
+			}),
+		);
 	await mutateOrder<OrderRecord>(ctx, where, (order) => {
 		response = undefined;
 		conflictReason = undefined;
@@ -513,12 +456,11 @@ export async function settleCommand<Response extends object>(
 				if (reopened) response = reopened.result as Response;
 				return patch;
 			}
-			const patch = settled.record?.(order);
+			const patch = settled.record(order);
 			const after: OrderRecord = patch ? { ...order, ...patch } : order;
 			const merged = readCommands(after.moneyCommands);
 			const saved = merged.find((candidate) => candidate.key === entry.key);
 			const current = saved?.state === "completed" ? saved.result : existing.result;
-			// A hold's result comes from the hold and the ledger, never refreshed from the IDs a late answer names.
 			const held =
 				existing.awaiting !== undefined ||
 				(saved?.state === "completed" && saved.awaiting !== undefined);
@@ -526,24 +468,17 @@ export async function settleCommand<Response extends object>(
 				settled.conflict || held ? current : (settled.refresh?.(current, after) ?? current);
 			response = refreshed as Response;
 			if (refreshed === current || saved?.state !== "completed") return patch ?? null;
-			const next = merged.map((candidate) =>
-				candidate.key === entry.key && candidate.state === "completed"
-					? withResult(candidate, refreshed)
-					: candidate,
-			);
-			return { updatedAt: new Date(), ...patch, moneyCommands: JSON.stringify(next) };
+			return { updatedAt: new Date(), ...patch, moneyCommands: withResult(merged, refreshed) };
 		}
 		const settled = settlement(order);
-		// The reply is still the provider's answer to this request, so its facts are recorded before it fails.
 		if (!existing || existing.hash !== entry.hash || existing.state !== "pending")
 			failure = new Error("gcc-payments: money command reservation changed");
 		else if (existing.token !== entry.token)
 			failure = new Error("gcc-payments: money command ownership changed");
 		else if (settled.conflict !== undefined) conflictReason = settled.conflict;
-		if (!existing || failure || conflictReason !== undefined)
-			return settled.record?.(order) ?? null;
+		if (!existing || failure || conflictReason !== undefined) return settled.record(order) ?? null;
 		if (settled.derive !== undefined) {
-			const patch = settled.record?.(order) ?? null;
+			const patch = settled.record(order) ?? null;
 			const after =
 				typeof patch?.moneyCommands === "string" ? readCommands(patch.moneyCommands) : journal;
 			const derived = after.find((candidate) => candidate.key === entry.key);
@@ -559,18 +494,15 @@ export async function settleCommand<Response extends object>(
 			response = reopened.result as Response;
 			return patch;
 		}
-		// When the same write froze the operation, the caller sees the frozen state, never the reply's own word.
 		if (settled.refresh && typeof patch.moneyCommands === "string") {
 			const after = { ...order, ...patch } as OrderRecord;
 			const refreshed = settled.refresh(settled.response as Record<string, unknown>, after);
 			if (refreshed !== settled.response) {
 				response = refreshed as Response;
-				const commands = readCommands(patch.moneyCommands).map((candidate) =>
-					candidate.key === entry.key && candidate.state === "completed"
-						? withResult(candidate, refreshed)
-						: candidate,
-				);
-				return { ...patch, moneyCommands: JSON.stringify(commands) };
+				return {
+					...patch,
+					moneyCommands: withResult(readCommands(patch.moneyCommands), refreshed),
+				};
 			}
 		}
 		return patch;
@@ -581,13 +513,6 @@ export async function settleCommand<Response extends object>(
 		throw new Error("gcc-payments: money command settlement produced no response");
 	return response;
 }
-
-export function reportsAlready(states: readonly string[]) {
-	return (error: unknown): boolean =>
-		error instanceof PaymentProviderError && error.reportsAlready(states);
-}
-export const reportsAlreadyVoided = reportsAlready(["voided", "reversed"]);
-export const reportsAlreadyCanceled = reportsAlready(["canceled", "cancelled", "expired"]);
 
 type Reserved<Checked> =
 	| { kind: "reserved" | "pending"; entry: PendingCommand; checked?: Checked }
@@ -604,7 +529,6 @@ async function reserve<Checked>(
 		const journal = readCommands(order.moneyCommands);
 		const existing = journal.find((entry) => entry.key === key);
 		if (existing && existing.state !== "released") {
-			// The same reference sent with another body or to another target is a different command.
 			if (
 				existing.hash !== hash ||
 				(existing.state === "pending" &&
@@ -624,7 +548,7 @@ async function reserve<Checked>(
 				"Another order operation is uncertain; verify it before issuing a new command",
 				blocking.id,
 			);
-		const checked = spec.check?.(order);
+		const checked = spec.check(order);
 		const now = Date.now();
 		const entry: PendingCommand = {
 			key,
@@ -647,32 +571,25 @@ async function reserve<Checked>(
 
 export type OperatorOutcome = "applied" | "not_applied";
 
-/** `released` or `completed` changed the journal, `updated` a hold now waits for the given refund ID. */
 export type OperatorResolution = "released" | "completed" | "updated" | "unchanged";
 
-export interface OperatorDecision {
+interface OperatorDecision {
 	commandId: string;
 	outcome: OperatorOutcome;
-	refundIds?: readonly string[] | undefined;
+	refundIds: readonly string[];
 	disownRefundIds?: readonly string[] | undefined;
 	appliedResult: (entry: PendingCommand) => Record<string, unknown>;
 	rederive: Rederive;
-	actor?: string | undefined;
-	unshownRefundIds?: readonly string[] | undefined;
+	actor: string;
+	unshownRefundIds: readonly string[];
 }
 
-export interface OperatorResolutionResult {
+interface OperatorResolutionResult {
 	command: OperatorResolution;
 	operation: JournalOperation;
 	reference: string;
 	disownedRefundIds?: string[];
 	overruledKeys?: string[];
-}
-
-function refundEntryOf(ledger: Ledger, refundId: string): RefundEntry | undefined {
-	return Object.values(ledger.entries).find(
-		(entry): entry is RefundEntry => entry.kind === "refunded" && entry.id === refundId,
-	);
 }
 
 function commandRequestKey(entry: JournalEntry, ledger: Ledger, refundIds: readonly string[]) {
@@ -682,7 +599,7 @@ function commandRequestKey(entry: JournalEntry, ledger: Ledger, refundIds: reado
 		entry.awaiting?.requestKey ?? entry.binding?.requestKey ?? entry.failedTarget?.requestKey;
 	if (key !== undefined) return key;
 	for (const id of refundIds) {
-		const request = refundEntryOf(ledger, id)?.request;
+		const request = refundEntry(ledger, id)?.request;
 		if (request && !request.inferred) return request.key;
 	}
 	return undefined;
@@ -692,13 +609,13 @@ function decideOwnership(
 	ledger: Ledger,
 	refundIds: readonly string[],
 	owner: { commandId: string | null; requestKey?: string | undefined },
-	actor: string | undefined,
+	actor: string,
 	options: { contestedOnly: boolean; reason?: string | undefined },
 ): string[] | undefined {
 	const overruled = new Set<string>();
 	const entries: RefundEntry[] = [];
 	for (const id of refundIds) {
-		const entry = refundEntryOf(ledger, id);
+		const entry = refundEntry(ledger, id);
 		if (!entry) continue;
 		entries.push(entry);
 		for (const key of confirmedKeysOf(refundView(entry).identity, entry))
@@ -722,7 +639,7 @@ function decideOwnership(
 		...(ledger.refundOwnership ?? []),
 		{
 			id: randomUUID(),
-			actor: actor ?? "operator",
+			actor,
 			decidedAt,
 			refundIds: entries.map((entry) => entry.id).sort(),
 			commandId: owner.commandId,
@@ -742,10 +659,12 @@ function notFound(): never {
 }
 
 function commandIdentity(entry: JournalEntry): { operation: JournalOperation; reference: string } {
-	if (entry.state === "released" || entry.state === "pending") {
-		if (entry.operation && entry.reference !== undefined)
-			return { operation: entry.operation, reference: entry.reference };
-	}
+	if (
+		(entry.state === "released" || entry.state === "pending") &&
+		entry.operation &&
+		entry.reference !== undefined
+	)
+		return { operation: entry.operation, reference: entry.reference };
 	const [operation, reference] = JSON.parse(entry.key) as [JournalOperation, string];
 	return { operation, reference };
 }
@@ -769,12 +688,11 @@ function namedRefunds(refundIds: readonly string[]): Pick<OperatorHold, "refundI
 	return refundIds.length > 1 ? { refundIds: [...refundIds] } : {};
 }
 
-// A confirmed key carrier is never released; an observed-only one only when the operator disowns it.
 function assertNoKeyCarrier(
 	order: OrderRecord,
 	claim: RefundClaim,
 	commandId: string,
-	disowned: readonly string[] = [],
+	disowned: readonly string[],
 ): void {
 	const carriers = keyCarriers(readLedger(order.appliedOperations), claim);
 	const confirmed = carriers.find((carrier) => carrier.confirmed);
@@ -800,16 +718,15 @@ function assertNoKeyCarrier(
 
 function releasedRecord(
 	entry: JournalEntry,
-	commandId: string,
 	identity: { operation: JournalOperation; reference: string },
 	disowned: readonly string[],
 	requestKey: string | undefined,
-	unshown: { refundIds: readonly string[]; actor?: string | undefined } = { refundIds: [] },
+	unshown?: { refundIds: readonly string[]; actor: string },
 ): ReleasedCommand {
 	return {
-		key: releasedKey(commandId),
+		key: releasedKey(entry.id),
 		hash: entry.hash,
-		id: commandId,
+		id: entry.id,
 		state: "released",
 		...identity,
 		...(disowned.length > 0
@@ -818,11 +735,8 @@ function releasedRecord(
 					...(requestKey !== undefined ? { requestKey } : {}),
 				}
 			: {}),
-		...(unshown.refundIds.length > 0
-			? {
-					unshownRefundIds: [...unshown.refundIds].sort(),
-					...(unshown.actor !== undefined ? { actor: unshown.actor } : {}),
-				}
+		...(unshown && unshown.refundIds.length > 0
+			? { unshownRefundIds: [...unshown.refundIds].sort(), actor: unshown.actor }
 			: {}),
 	};
 }
@@ -840,7 +754,6 @@ function operatorHold(entry: PendingCommand, refundIds: readonly string[]): Oper
 	return { ...target, ...namedRefunds(refundIds) };
 }
 
-// By reservation ID: a newer command that reuses the reference is never touched.
 export async function resolveByOperator(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -854,10 +767,14 @@ export async function resolveByOperator(
 		if (!entry) notFound();
 		const identity = commandIdentity(entry);
 		let overruled: string[] | undefined;
-		const answer = (command: OperatorResolution) => {
-			resolved = { command, ...identity, ...(overruled ? { overruledKeys: overruled } : {}) };
+		const answer = (command: OperatorResolution, extra: { disownedRefundIds?: string[] } = {}) => {
+			resolved = {
+				command,
+				...identity,
+				...(overruled ? { overruledKeys: overruled } : {}),
+				...extra,
+			};
 		};
-		// Naming refunds another request's confirmed key carries is an ownership decision, recorded in this write.
 		const ledger = cloneLedger(readLedger(order.appliedOperations));
 		const own = (refundIds: readonly string[], requestKey: string | undefined) => {
 			overruled = decideOwnership(
@@ -871,7 +788,7 @@ export async function resolveByOperator(
 		};
 		const write = (decided: boolean) =>
 			journalWrite(order, journal, decision.rederive, decided ? ledger : undefined);
-		const named = [...new Set(decision.refundIds ?? [])];
+		const named = [...new Set(decision.refundIds)];
 		const disowned = [...new Set(decision.disownRefundIds ?? [])];
 		if ((named.length > 0 || disowned.length > 0) && identity.operation !== "refund")
 			throw new APIError("BAD_REQUEST", {
@@ -881,18 +798,19 @@ export async function resolveByOperator(
 		if (entry.state === "released") {
 			if (decision.outcome === "applied")
 				conflict("This command was released; it cannot be marked applied", entry.id);
-			answer("unchanged");
-			if (entry.disownedRefundIds && resolved)
-				resolved.disownedRefundIds = [...entry.disownedRefundIds];
+			answer(
+				"unchanged",
+				entry.disownedRefundIds ? { disownedRefundIds: [...entry.disownedRefundIds] } : {},
+			);
 			return null;
 		}
 		if (entry.state === "completed") {
+			const unshown = new Set(decision.unshownRefundIds);
 			const provisional = entry.awaiting === undefined ? entry.binding : undefined;
 			const releasable =
-				entry.awaiting && releasableHold(entry.awaiting, ledger, new Set(decision.unshownRefundIds))
+				entry.awaiting && releasableHold(entry.awaiting, ledger, unshown)
 					? entry.awaiting
 					: undefined;
-			// A dashboard check cannot see what has not landed yet: no decision while the dispatch may be active.
 			if (dispatchMayBeActive(entry))
 				conflict("A dispatch of this command may still be in flight; retry shortly", entry.id);
 			if (decision.outcome === "not_applied") {
@@ -905,23 +823,24 @@ export async function resolveByOperator(
 						entry.id,
 					);
 				assertNoKeyCarrier(order, target, entry.id, disowned);
-				const unshown = new Set(decision.unshownRefundIds);
-				journal[index] = releasedRecord(
-					entry,
-					decision.commandId,
-					identity,
-					disowned,
-					target.requestKey,
-					{
-						refundIds: releasable ? heldRefundIds(releasable).filter((id) => unshown.has(id)) : [],
-						actor: decision.actor,
-					},
-				);
+				journal[index] = releasedRecord(entry, identity, disowned, target.requestKey, {
+					refundIds: releasable ? heldRefundIds(releasable).filter((id) => unshown.has(id)) : [],
+					actor: decision.actor,
+				});
 				answer("released");
-				return journalWrite(order, journal, decision.rederive);
+				return write(false);
 			}
 			answer("unchanged");
 			if (named.length === 0) return null;
+			const applied = (target: RefundBinding) =>
+				decision.appliedResult({
+					...target,
+					key: entry.key,
+					hash: entry.hash,
+					id: entry.id,
+					state: "pending",
+					operation: "refund",
+				});
 			if (provisional) {
 				const { binding, unproven: _unproven, ...rest } = entry;
 				const recorded = resultRefundIds(entry.result);
@@ -937,62 +856,39 @@ export async function resolveByOperator(
 				const decided = own(named, provisional.requestKey);
 				journal[index] = {
 					...rest,
-					...(confirms
-						? {}
-						: {
-								result: decision.appliedResult({
-									...binding,
-									key: entry.key,
-									hash: entry.hash,
-									id: entry.id,
-									state: "pending",
-									operation: "refund",
-								}),
-							}),
+					...(confirms ? {} : { result: applied(provisional) }),
 					awaiting: hold,
 				};
 				answer("updated");
 				return write(decided);
 			}
 			if (!entry.awaiting) {
-				// A recorded result is verified state: a refund ID it does not name contradicts it.
 				const recorded = resultRefundIds(entry.result);
+				const covered = named.every((id) => recorded.includes(id));
 				const failed = entry.failedTarget;
-				if (!named.every((id) => recorded.includes(id)) && failed) {
+				if (!covered && failed) {
 					const hold: OperatorHold = { operation: "refund", ...failed, ...namedRefunds(named) };
 					assertNameable(journal, order, entry, hold, named);
 					const decided = own(named, failed.requestKey);
 					const { failedTarget: _failed, ...rest } = entry;
-					journal[index] = {
-						...rest,
-						result: decision.appliedResult({
-							...failed,
-							key: entry.key,
-							hash: entry.hash,
-							id: entry.id,
-							state: "pending",
-							operation: "refund",
-						}),
-						awaiting: hold,
-					};
+					journal[index] = { ...rest, result: applied(failed), awaiting: hold };
 					answer("updated");
 					return write(decided);
 				}
-				if (!named.every((id) => recorded.includes(id)))
+				if (!covered)
 					conflict(
 						"This command's refund is already recorded; a refund ID cannot change it",
 						entry.id,
 					);
-				if (!own(named, commandRequestKey(entry, ledger, named))) return null;
+			}
+			if (!entry.awaiting || sameIds(heldRefundIds(entry.awaiting), named)) {
+				const key = entry.awaiting
+					? entry.awaiting.requestKey
+					: commandRequestKey(entry, ledger, named);
+				if (!own(named, key)) return null;
 				answer("updated");
 				return write(true);
 			}
-			if (sameIds(heldRefundIds(entry.awaiting), named)) {
-				if (!own(named, entry.awaiting.requestKey)) return null;
-				answer("updated");
-				return write(true);
-			}
-			// Nothing moves here: the hold clears only when the ledger records those refunds for this command.
 			assertNameable(journal, order, entry, entry.awaiting, named);
 			const decided = own(named, entry.awaiting.requestKey);
 			const {
@@ -1001,7 +897,6 @@ export async function resolveByOperator(
 				rejectedRefundIds,
 				...target
 			} = entry.awaiting;
-			// Naming a refund again withdraws an earlier rejection of it.
 			const rejected = (rejectedRefundIds ?? []).filter((id) => !named.includes(id));
 			journal[index] = {
 				...entry,
@@ -1019,26 +914,19 @@ export async function resolveByOperator(
 			conflict("A dispatch of this command may still be in flight; retry shortly", entry.id);
 		if (decision.outcome === "not_applied") {
 			if (identity.operation === "refund") assertNoKeyCarrier(order, entry, entry.id, disowned);
-			journal[index] = releasedRecord(
-				entry,
-				decision.commandId,
-				identity,
-				disowned,
-				entry.requestKey,
-			);
+			journal[index] = releasedRecord(entry, identity, disowned, entry.requestKey);
 			answer("released");
-		} else {
-			if (named.length > 0) assertNameable(journal, order, entry, entry, named);
-			const decided = named.length > 0 && own(named, entry.requestKey);
-			journal[index] = completedEntry(
-				entry,
-				decision.appliedResult(entry),
-				operatorHold(entry, named),
-			);
-			answer("completed");
-			return write(decided);
+			return write(false);
 		}
-		return journalWrite(order, journal, decision.rederive);
+		if (named.length > 0) assertNameable(journal, order, entry, entry, named);
+		const decided = named.length > 0 && own(named, entry.requestKey);
+		journal[index] = completedEntry(
+			entry,
+			decision.appliedResult(entry),
+			operatorHold(entry, named),
+		);
+		answer("completed");
+		return write(decided);
 	});
 	if (!resolved) throw new Error("gcc-payments: operator resolution produced no outcome");
 	const done: OperatorResolutionResult = resolved;
@@ -1049,19 +937,19 @@ export async function resolveByOperator(
 			`gcc-payments: an operator released refund command ${decision.commandId} as not applied, disowning refund ${disowned.join(", ")} that carried its request key only as observed; the refunds stay booked under their native IDs`,
 		);
 	}
-	const unshown = [...new Set(decision.unshownRefundIds ?? [])].sort();
+	const unshown = [...new Set(decision.unshownRefundIds)].sort();
 	if (done.command === "released" && unshown.length > 0)
 		ctx.context.logger.warn(
-			`gcc-payments: an operator (${decision.actor ?? "operator"}) released refund command ${decision.commandId} as not applied; its hold named refund ${unshown.join(", ")}, which the order never recorded and whose own provider read showed no money`,
+			`gcc-payments: an operator (${decision.actor}) released refund command ${decision.commandId} as not applied; its hold named refund ${unshown.join(", ")}, which the order never recorded and whose own provider read showed no money`,
 		);
 	if (done.overruledKeys)
 		ctx.context.logger.warn(
-			`gcc-payments: an operator (${decision.actor ?? "operator"}) decided that refund ${[...new Set(decision.refundIds ?? [])].join(", ")} belongs to command ${decision.commandId}, overruling the confirmed request key ${done.overruledKeys.join(", ")}; see order.refundOwnership`,
+			`gcc-payments: an operator (${decision.actor}) decided that refund ${[...new Set(decision.refundIds)].join(", ")} belongs to command ${decision.commandId}, overruling the confirmed request key ${done.overruledKeys.join(", ")}; see order.refundOwnership`,
 		);
 	return done;
 }
 
-export interface RefundOwnerDecision {
+interface RefundOwnerDecision {
 	refundIds: readonly string[];
 	commandId: string | null;
 	actor: string;
@@ -1069,7 +957,7 @@ export interface RefundOwnerDecision {
 	rederive: Rederive;
 }
 
-export interface RefundOwnerResult {
+interface RefundOwnerResult {
 	decided: boolean;
 	overruledKeys: string[];
 }
@@ -1084,17 +972,14 @@ export async function resolveRefundOwner(
 	await mutateOrder<OrderRecord>(ctx, where, (order) => {
 		const journal = readCommands(order.moneyCommands);
 		const ledger = cloneLedger(readLedger(order.appliedOperations));
-		const missing = ids.find((id) => refundEntryOf(ledger, id) === undefined);
+		const missing = ids.find((id) => refundEntry(ledger, id) === undefined);
 		if (missing !== undefined)
 			conflict(
 				`The order records no refund ${missing}; an ownership decision needs a recorded refund`,
 			);
 		let requestKey: string | undefined;
-		const winner =
-			decision.commandId === null
-				? undefined
-				: journal.find((candidate) => candidate.id === decision.commandId);
 		if (decision.commandId !== null) {
+			const winner = journal.find((candidate) => candidate.id === decision.commandId);
 			if (!winner) notFound();
 			if (commandIdentity(winner).operation !== "refund")
 				throw new APIError("BAD_REQUEST", {
@@ -1103,12 +988,10 @@ export async function resolveRefundOwner(
 				});
 			if (winner.state === "released")
 				conflict("This command was released; it cannot own a refund", winner.id);
-			// Its own request may still be on the wire: no decision while its dispatch may be active.
 			if (dispatchMayBeActive(winner))
 				conflict("A dispatch of this command may still be in flight; retry shortly", winner.id);
 			requestKey = commandRequestKey(winner, ledger, ids);
 		}
-		// Another command's verified result or hold is the operator's earlier word: change it there.
 		const recorded = new Map<string, string>();
 		for (const entry of journal)
 			if (entry.state === "completed" && entry.id !== decision.commandId)

@@ -104,12 +104,11 @@ export type PaymentStartCheckoutBody<Provider extends string = string> = Omit<
 	"provider"
 > & { provider: Provider };
 
-/** The checkout answer. Branch on `outcome`: only `payable` carries a `checkoutUrl`. */
+/** Branch on `outcome`: only `payable` carries a `checkoutUrl`. */
 export type PaymentStartCheckoutResult<Provider extends string = string> = CheckoutResponse & {
 	provider: Provider;
 };
 
-/** A webhook inbox row as the admin endpoint returns it, without payload, lease or delivery state. */
 export type PaymentStoredWebhookEvent = Omit<
 	StoredWebhookEvent,
 	"payload" | "processingToken" | "deliveryState" | "processingUntil" | "processedAt"
@@ -168,7 +167,7 @@ export interface PaymentClientError {
 	message?: string;
 	status: number;
 	statusText: string;
-	/** The unresolved money command a 409 names. Pass it to `admin.resolveCommand` once verified. */
+	/** The unresolved money command a 409 names; pass it to `admin.resolveCommand` once verified. */
 	commandId?: string;
 	/** What an operator decision must name, on `DECISION_STALE` and `CAPTURE_BELOW_REFUNDS`. */
 	scope?: RefundDecisionScope | CaptureDecisionScope;
@@ -196,18 +195,15 @@ export interface ProviderNamespacedClient<Provider extends string> {
 	) => Promise<PaymentClientResponse<PaymentStartCheckoutResult<Provider>>>;
 }
 
-/** Admin operations. Each order operation takes the order's `providerOrderId`. */
 export interface PaymentAdminClient<ConfiguredProvider extends string = string> {
 	listOrders: (
 		query?: PaymentAdminListOrdersQuery<ConfiguredProvider>,
 		options?: RequestOptions,
 	) => Promise<PaymentClientResponse<PaymentListOrdersResult<PaymentAdminOrder>>>;
-	/** The order a provider order belongs to. `refresh` re-reads the provider first. */
 	getOrder: (
 		providerOrderId: string,
 		options?: ReadOptions,
 	) => Promise<PaymentClientResponse<PaymentAdminOrderWithRemote>>;
-	/** Any user's order by its `orderReferenceId`. `refresh` re-reads the provider first. */
 	getOrderByReferenceId: (
 		orderReferenceId: string,
 		options?: ReadOptions,
@@ -232,37 +228,31 @@ export interface PaymentAdminClient<ConfiguredProvider extends string = string> 
 		providerOrderId: string,
 		options?: RequestOptions,
 	) => Promise<PaymentClientResponse<PaymentAdminReconcileResult>>;
-	/** Resolves a stuck refund, void or cancel by `commandId`, once checked with the provider. */
 	resolveCommand: (
 		providerOrderId: string,
 		data: AdminResolveCommandBody,
 		options?: RequestOptions,
 	) => Promise<PaymentClientResponse<AdminResolveCommandResponse>>;
-	/** Decides which refund command, if any, owns recorded native refunds. */
 	resolveRefundOwner: (
 		providerOrderId: string,
 		data: AdminResolveRefundOwnerBody,
 		options?: RequestOptions,
 	) => Promise<PaymentClientResponse<AdminResolveRefundOwnerResponse>>;
-	/** Resolves a partial, disputed or omitted refund by `refundId`, naming its current `generation`. */
 	resolveRefund: (
 		providerOrderId: string,
 		data: AdminResolveRefundBodyInput,
 		options?: RequestOptions,
 	) => Promise<PaymentClientResponse<AdminResolveRefundResponse>>;
-	/** Records the gross capture of a disputed capture after you checked it with the provider. */
 	resolveCapture: (
 		providerOrderId: string,
 		data: AdminResolveCaptureBodyInput,
 		options?: RequestOptions,
 	) => Promise<PaymentClientResponse<AdminResolveCaptureResponse>>;
-	/** Amends your latest capture decision after checking the provider's final statement. */
 	amendCapture: (
 		providerOrderId: string,
 		data: AdminAmendCaptureBodyInput,
 		options?: RequestOptions,
 	) => Promise<PaymentClientResponse<AdminAmendCaptureResponse>>;
-	/** Lifts a discrepancy block after you confirmed the real amounts with the provider. */
 	resolveDiscrepancy: (
 		providerOrderId: string,
 		data: AdminResolveDiscrepancyBody,
@@ -302,7 +292,6 @@ export interface PaymentClientApi<ConfiguredProvider extends string> {
 		query?: PaymentListOrdersQuery<ConfiguredProvider>,
 		options?: RequestOptions,
 	) => Promise<PaymentClientResponse<PaymentListOrdersResult<PaymentPersistedOrder>>>;
-	/** Providers for a checkout picker. With `currency` and `amount`, whether each can take it. */
 	listProviders: (
 		query?: PaymentListProvidersQuery,
 		options?: RequestOptions,
@@ -345,15 +334,20 @@ export type GccPaymentsClientPlugin<Providers extends PaymentClientProviderInput
 	) => PaymentClientActions<PaymentClientProviderIds<Providers>>;
 };
 
-function redirectIfBrowser(checkoutUrl: string | undefined, redirect: boolean | undefined): void {
-	const shouldRedirect = redirect ?? typeof window !== "undefined";
-	if (shouldRedirect && typeof window !== "undefined" && checkoutUrl) {
+async function startCheckout<Id extends string>(
+	$fetch: PaymentClientFetch,
+	body: PaymentStartCheckoutBody<Id>,
+	options: CheckoutOptions | undefined,
+): Promise<PaymentClientResponse<PaymentStartCheckoutResult<Id>>> {
+	const res = await $fetch<PaymentStartCheckoutResult<Id>>("/gcc-payments/checkout", {
+		method: "POST",
+		body,
+		...options?.fetchOptions,
+	});
+	const checkoutUrl = res.data?.outcome === "payable" ? res.data.checkoutUrl : undefined;
+	if (checkoutUrl && typeof window !== "undefined" && (options?.redirect ?? true))
 		window.location.href = checkoutUrl;
-	}
-}
-
-function checkoutUrlOf(result: CheckoutResponse): string | undefined {
-	return result.outcome === "payable" ? result.checkoutUrl : undefined;
+	return res;
 }
 
 function readQuery(options?: ReadOptions): { query?: { refresh: "true" } } {
@@ -365,15 +359,8 @@ function makeProviderNamespace<Id extends string>(
 	$fetch: PaymentClientFetch,
 ): ProviderNamespacedClient<Id> {
 	return {
-		startCheckout: async (data, options) => {
-			const res = await $fetch<PaymentStartCheckoutResult<Id>>("/gcc-payments/checkout", {
-				method: "POST",
-				body: { ...data, provider: providerId },
-				...options?.fetchOptions,
-			});
-			if (res.data) redirectIfBrowser(checkoutUrlOf(res.data), options?.redirect);
-			return res;
-		},
+		startCheckout: (data, options) =>
+			startCheckout($fetch, { ...data, provider: providerId }, options),
 	};
 }
 
@@ -458,15 +445,7 @@ export function gccPaymentsClient() {
 		$ERROR_CODES: PAYMENT_ERROR_CODES,
 		getActions: ($fetch: PaymentClientFetch) => {
 			const actions = {
-				startCheckout: async (data, options) => {
-					const res = await $fetch<PaymentStartCheckoutResult>("/gcc-payments/checkout", {
-						method: "POST",
-						body: data,
-						...options?.fetchOptions,
-					});
-					if (res.data) redirectIfBrowser(checkoutUrlOf(res.data), options?.redirect);
-					return res;
-				},
+				startCheckout: (data, options) => startCheckout($fetch, data, options),
 				getOrder: (providerOrderId, options) =>
 					$fetch("/gcc-payments/orders/:providerOrderId", {
 						method: "GET",

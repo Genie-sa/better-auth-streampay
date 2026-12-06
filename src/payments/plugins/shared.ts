@@ -8,6 +8,7 @@ import {
 	PaymentMoneyParseError,
 	parseAmount,
 } from "../core/money";
+import type { PaymentProvider } from "../core/provider";
 import type { PublicSchema } from "../core/schema";
 import { PAYMENT_METHODS } from "../core/types";
 import { type AbsoluteUrl, isAbsoluteUrl } from "../core/url";
@@ -37,12 +38,10 @@ export const moneySchema = z
 		currency: z.enum(PAYMENT_CURRENCIES),
 	})
 	.superRefine((money, ctx) => {
-		// The format refinement already failed: one issue is enough.
 		if (!DECIMAL_PATTERN.test(money.amount)) return;
 		try {
 			parseAmount(money);
 		} catch (error) {
-			// Fixed wording by parse code, never the refused value.
 			ctx.addIssue({
 				code: "custom",
 				path: ["amount"],
@@ -116,7 +115,6 @@ export interface PaginationQuery {
 	offset?: number | undefined;
 }
 
-/** Typed as a plain number schema, which Zod 3 and Zod 4 both accept. */
 export const paginationQuery = {
 	limit: (z.coerce.number() as unknown as z.ZodNumber).int().min(1).max(100).optional(),
 	offset: (z.coerce.number() as unknown as z.ZodNumber)
@@ -151,6 +149,20 @@ export function badRequest(code: PaymentErrorCode, message?: string): APIError {
 		code,
 		message: message ?? PAYMENT_ERROR_CODES[code].message,
 	});
+}
+
+export function requireProvider(
+	providers: Record<string, PaymentProvider>,
+	providerId: string,
+): PaymentProvider {
+	const provider = Object.hasOwn(providers, providerId) ? providers[providerId] : undefined;
+	if (!provider) {
+		throw new APIError("BAD_REQUEST", {
+			message: `${PAYMENT_ERROR_CODES.PROVIDER_NOT_CONFIGURED.message}: \`${providerId}\``,
+			code: "PROVIDER_NOT_CONFIGURED",
+		});
+	}
+	return provider;
 }
 
 export function invalidUrl(label: string): APIError {

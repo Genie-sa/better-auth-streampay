@@ -1,7 +1,3 @@
-// The order's money ledger (`gccPaymentOrder.appliedOperations`). A native operation ID names one
-// provider operation forever, so recording a report is a commutative, associative, idempotent merge,
-// and balances, status and callbacks are derived from it. Only the current format is read: a
-// pre-release row is refused, since dropping a field that held money would release it.
 import { isRecord } from "../core/guards";
 import {
 	type CanonicalStatus,
@@ -10,22 +6,43 @@ import {
 	isCanonicalStatus,
 } from "../core/status";
 import type { PaymentRefundState } from "../core/types";
+import {
+	absent,
+	anyValue,
+	copy,
+	filled,
+	flag,
+	int,
+	isFilled,
+	type Loose,
+	list,
+	money,
+	nonEmpty,
+	oneOf,
+	opt,
+	type Part,
+	part,
+	positive,
+	rec,
+	type Spec,
+	some,
+	sortedUnique,
+	str,
+	text,
+	truthy,
+	writeMap,
+} from "./field-spec";
 import type { JournalEntry } from "./journals";
 
-// `undefined`: no report named it. `null`: reports named different values, so the operation belongs to
-// no request the engine can prove (never anonymous, never anyone's).
+// `null`: reports named different values, so the operation belongs to no request the engine can prove.
 export interface Identity {
 	requestKey?: string | null;
 	reference?: string | null;
-	// Every report of `requestKey` only observed it: the key still conflicts with others, but completes no
-	// command and proves no failure. One confirmed report clears it.
 	keyObserved?: true;
-	// Every key with its strength once reports disagree (`requestKey: null`), so a confirmed carrier is
-	// never erased. Exactly one confirmed key is the owner; otherwise an operator decides.
 	requestKeys?: ReportedKey[];
 }
 
-export interface ReportedKey {
+interface ReportedKey {
 	key: string;
 	observed?: true;
 }
@@ -54,8 +71,6 @@ export function reportedKeys(identity: Identity): ReportedKey[] {
 export interface RefundRequest {
 	key: string;
 	reference?: string;
-	// Derived from a unique merchant reference, not evidence: recomputed on every write, and it never
-	// counts as carrying the command's request key.
 	inferred?: true;
 }
 
@@ -64,42 +79,23 @@ export interface CaptureEntry {
 	id: string;
 	amountMinor: number;
 	announced?: number;
-	// Not evidence. A later report above `coveredMinor` contradicts it and disputes the capture again.
 	decision?: CaptureDecisionState;
 	corrections?: number;
-	// Moves on every change to the capture's dispute state. Capture evidence read under an older revision
-	// is dropped at commit. Absent: 0.
 	revision?: number;
-	confirmation?: CaptureConfirmation;
-	// The `:moved:<n>` and `:corrected:<n>` ID forms never collide, so a merchant who deduplicates by ID
-	// never drops a real movement.
+	confirmation?: { amountMinor: number; revision: number; confirmedAt: string };
 	movements?: number;
 }
 
-export interface CaptureConfirmation {
-	amountMinor: number;
-	revision: number;
-	confirmedAt: string;
-}
-
-export interface CaptureDecisionState {
+interface CaptureDecisionState {
 	amountMinor: number;
 	coveredMinor: number;
 	generation: string;
-	// A later conflict inside the reviewed range is no material change and never reopens the decision.
 	reviewedMinor?: number;
-	// A rejection and every amendment after it cover exactly these values and the current booking. Any
-	// other amount a provider reports later reaches the books or disputes the capture again.
 	rejectedMinor?: number[];
 }
 
-// A rejection lineage covers exactly the values it rejected and the current booking. A decision on
-// evidence covers every amount up to the claim it covered.
-export function decisionCoversReport(
-	decided: CaptureDecisionState,
-	rejected: readonly number[] | undefined,
-	amountMinor: number,
-): boolean {
+export function decisionCoversReport(decided: CaptureDecisionState, amountMinor: number): boolean {
+	const rejected = decided.rejectedMinor;
 	if (rejected !== undefined)
 		return amountMinor === decided.amountMinor || rejected.includes(amountMinor);
 	return amountMinor <= decided.coveredMinor;
@@ -107,10 +103,10 @@ export function decisionCoversReport(
 
 export function decisionCoversConflict(
 	decided: CaptureDecisionState,
-	rejected: readonly number[] | undefined,
 	values: readonly number[],
 ): boolean {
 	if (values.length === 0) return true;
+	const rejected = decided.rejectedMinor;
 	if (rejected !== undefined)
 		return values.every((amount) => amount === decided.amountMinor || rejected.includes(amount));
 	return (
@@ -135,13 +131,7 @@ export interface RefundEvidence extends Identity {
 	amountMinor: number;
 }
 
-export interface OpenRefundEvidence extends RefundEvidence {
-	// `unknown` once any open report said unknown: an order-independent, conservative join.
-	state: "pending" | "unknown";
-}
-
-// A failure releases money only when one report suffices, so one report's amount is never combined
-// with another's identity.
+// Never merged: one report's amount is never combined with another report's identity.
 export interface FailureReport {
 	amountMinor: number;
 	requestKey?: string;
@@ -149,32 +139,16 @@ export interface FailureReport {
 	keyObserved?: true;
 }
 
-export interface RefundAnnouncement {
-	pending?: true;
-	succeeded?: number;
-	failed?: number;
-}
-
 export interface RefundEntry {
 	kind: "refunded";
 	id: string;
-	open?: OpenRefundEvidence;
+	open?: RefundEvidence & { state: "pending" | "unknown" };
 	succeeded?: RefundEvidence;
 	failed?: FailureReport[];
-	// `inferred` when a unique merchant reference alone ties it. `null`: two commands were reported for it,
-	// a dispute that books the money once and is nobody's proof.
 	request?: RefundRequest | null;
-	// Not provider evidence. Absent while the provider's evidence alone decides the refund.
 	money?: RefundMoney;
-	announced?: RefundAnnouncement;
-	// An operator's latest ownership decision. It outranks every key report and automatic attribution.
-	owner?: RefundOwner;
-}
-
-export interface RefundOwner {
-	commandId: string | null;
-	requestKey?: string;
-	decidedAt: string;
+	announced?: { pending?: true; succeeded?: number; failed?: number };
+	owner?: { commandId: string | null; requestKey?: string; decidedAt: string };
 }
 
 export interface RefundOwnershipDecision {
@@ -190,47 +164,24 @@ export interface RefundOwnershipDecision {
 
 export type RefundDecisionBasis = "partial" | "dispute" | "omitted";
 
-// A refund's one money state. `floorMinor` (settled money) never decreases, and never rises from a read
-// during a dispute. `claimMinor` is the largest credible claim; what lies above the floor and any
-// decided claim is reserved while unresolved. `generation` changes whenever the claim grows, the
-// floor changes, or a dispute is raised or decided.
+// `floorMinor` (settled money) never decreases, and never rises from a read during a dispute.
 export interface RefundMoney {
 	floorMinor: number;
 	claimMinor: number;
 	generation: string;
-	// Frozen: nothing is released, no terminal callback is owed, and a read may only raise the claim. Only
-	// `resolve-refund` naming this generation decides it; a block lift never does.
 	disputed?: true;
-	// Evidence beyond the decided claim disputes the refund again. The decided part stays decided.
 	resolvedMinor?: number;
 	decision?: RefundMoneyDecision;
-	omitted?: RefundOmission;
-	acknowledged?: RefundAcknowledgement;
+	omitted?: { observedAt: string; claimMinor: number; generation: string };
+	acknowledged?: { resolution: string; amountMinor: number };
 }
 
-// `partial` (P6) releases the rest only while the recorded success is exactly `settledMinor`, and never
-// moves the floor. `dispute` and `omitted` set the floor to the stated amount.
-export interface RefundMoneyDecision {
+interface RefundMoneyDecision {
 	settledMinor: number;
 	coveredMinor: number;
 	basis: RefundDecisionBasis;
 	generation: string;
-	// Kept for audit. They release nothing.
 	superseded?: number[];
-}
-
-// Releases nothing on its own. An operator may settle the claim while the claim and generation are
-// still the ones the read saw.
-export interface RefundOmission {
-	observedAt: string;
-	claimMinor: number;
-	generation: string;
-}
-
-// Capped at what the hold reviewed. Money booked above it is expected of complete reads again.
-export interface RefundAcknowledgement {
-	resolution: string;
-	amountMinor: number;
 }
 
 export interface RefundDecision {
@@ -257,7 +208,6 @@ export interface CaptureDecision {
 	generation: string;
 	previousBookedMinor: number;
 	correction?: true;
-	// A rejection books exactly the refund floor. A verified gross capture is a later amendment.
 	rejectedEvidence?: true;
 	rejectedMinor?: number[];
 	amends?: string;
@@ -266,43 +216,21 @@ export interface CaptureDecision {
 	ceilingMinor?: number;
 }
 
-export interface VoidEntry {
-	kind: "voided";
-	id: string;
-	amountMinor?: number;
-}
+export type LedgerEntry =
+	| CaptureEntry
+	| RefundEntry
+	| { kind: "voided"; id: string; amountMinor?: number };
 
-export type LedgerEntry = CaptureEntry | RefundEntry | VoidEntry;
-
-export interface VoidAnnouncement {
-	total: number;
-	count: number;
-}
-
-// A provider read rejected because its money did not add up. While it stands no refund or void is
-// dispatched (P8). Clearing is bound to the block's generation, never a clock.
 export interface Discrepancy {
 	reason: string;
 	observedAt: string;
-	// A read clears the block only if it planned against this generation and the same generation still
-	// stands when it writes.
 	generation: string;
-	// Each is read again on its own (or found in a complete snapshot), so a lagging list never clears what
-	// an earlier observation saw.
 	refundIds?: string[];
-	// No provider reads a void on its own, so a clearing pass must find each in a complete snapshot.
 	voidIds?: string[];
-	// A readable ID alone is not enough: an older version of the record may answer `unknown` with nothing.
 	refundEvidence?: Record<string, RetainedRefundEvidence>;
-	// An ID alone does not account for the money a rejected read saw.
 	voidEvidence?: Record<string, number>;
-	// Only an operator's lift clears a block that holds any.
 	unexplained?: UnexplainedMoney;
-	// Goes when a complete read shows every expected refund again, or with an operator's lift.
 	unshown?: UnshownHold;
-	// While disputed, nothing books more than every copy proved and refundable money counts no more than
-	// that. Clears on a two-source corroboration at exactly `provenMinor` or by `resolve-capture`, never
-	// by a lift.
 	captures?: Record<string, DisputedCapture>;
 }
 
@@ -326,12 +254,10 @@ export function captureGeneration(
 	return capture.generation ?? block.generation;
 }
 
-// Booked facts are never retracted: overstated refunds only understate what may still be refunded.
 export interface UnshownHold {
 	refundIds: string[];
 	shortfallMinor: number;
 	raisedAt: string;
-	// The lift acknowledges at most this much per refund.
 	amountsMinor?: Record<string, number>;
 }
 
@@ -340,41 +266,29 @@ export interface UnexplainedMoney {
 	voids?: UnexplainedHold;
 }
 
-// `requiredMinor` is the booked money of this kind plus the unexplained amount: a read cannot say which
-// booked refund its total includes, so the hold assumes none. Capped at `Number.MAX_SAFE_INTEGER`, so an
-// impossible report still persists. No read clears it: only the operator's audited lift.
-export interface UnexplainedHold {
+// Capped at `Number.MAX_SAFE_INTEGER`, so an impossible report still persists.
+interface UnexplainedHold {
 	requiredMinor: number;
 	unexplainedMinor: number;
 	exceedsCeiling?: true;
 	raisedAt: string;
 }
 
-// The success and the open request are kept independently, so a success that later proves disputed
-// never erases the request it appeared to cover.
 export interface RetainedRefundMoney {
 	state: "succeeded" | "pending" | "unknown";
 	amountMinor: number;
 	open?: { state: "pending" | "unknown"; amountMinor: number };
 }
 
-// `list` (a snapshot entry or an identity lookup) can lag the refund's own record in membership, state
-// and amount.
 export interface RetainedRefundEvidence {
 	detail?: RetainedRefundMoney;
 	list?: RetainedRefundMoney;
-	// Not evidence. The write that clears the block carries it onto the refund's money state.
 	finalSettled?: number;
 	finalSettledRequestedMinor?: number;
 	supersededFinalSettled?: number[];
-	// Recorded as the landed decision's generation, so an exact retry still answers `unchanged`.
 	finalSettledScope?: string;
 }
 
-// Discovery was incomplete, so the order stays scheduled. It limits no spending. A recovering list can
-// still lag, so the first complete pass records `confirmedAt`, and a later one planned with it whose
-// read started at least `DISCOVERY_CONFIRM_MS` after clears it. An incomplete pass mints a new
-// generation only when it changes the marker, so repeated incomplete reads write nothing.
 export interface IncompleteRead {
 	generation: string;
 	observedAt: string;
@@ -402,9 +316,7 @@ export interface UnexplainedShortfall {
 	countedMinor: number;
 }
 
-// It moved no money on the operator's word.
 export interface DiscrepancyResolution {
-	// Unique per call, so concurrent callers can tell whose write landed.
 	id: string;
 	generation: string;
 	blockReason: string;
@@ -421,7 +333,6 @@ export interface DiscrepancyResolution {
 	captures?: Record<string, DisputedCapture>;
 }
 
-// Only `booked` moved anything into the ledger.
 export interface VerifiedRefund {
 	id: string;
 	outcome: "booked" | "inconclusive" | "unreadable" | "foreign";
@@ -439,10 +350,9 @@ export interface RefundVerification {
 
 export interface Ledger {
 	status?: CanonicalStatus;
-	// Durable: once reported, it holds whatever arrives later.
 	closed?: true;
 	entries: Record<string, LedgerEntry>;
-	announcedVoid?: VoidAnnouncement;
+	announcedVoid?: { total: number; count: number };
 	discrepancy?: Discrepancy;
 	incompleteRead?: IncompleteRead;
 	discrepancyResolutions?: DiscrepancyResolution[];
@@ -452,586 +362,440 @@ export interface Ledger {
 	refundOwnership?: RefundOwnershipDecision[];
 }
 
-function optionalIdentityField(value: unknown): boolean {
-	return value === undefined || value === null || (typeof value === "string" && value.length > 0);
-}
+// Pre-release fields (`absent`) are refused, never dropped: dropping one could release money.
+const nullableText = part((value) => value === null || text.ok(value));
+const BASIS = oneOf("partial", "dispute", "omitted");
+const REFUND_STATE = oneOf("pending", "succeeded", "failed", "unknown");
+const KEY_OBSERVED = opt(
+	part(
+		(value, parent) => value === true && typeof parent.requestKey === "string",
+		(_, parent) => (typeof parent.requestKey === "string" ? true : undefined),
+	),
+	truthy,
+);
+const REPORTED_KEYS = list(
+	rec<ReportedKey>({ key: text, observed: flag }, (reported) =>
+		Object.keys(reported).every((field) => field === "key" || field === "observed"),
+	),
+	1,
+);
+const IDENTITY: Spec<Identity> = {
+	requestKey: opt(nullableText),
+	reference: opt(nullableText),
+	keyObserved: KEY_OBSERVED,
+	requestKeys: opt(
+		part(
+			(value, parent) =>
+				parent.requestKey === null &&
+				REPORTED_KEYS.ok(value) &&
+				value.every(
+					(reported: ReportedKey, index: number) =>
+						index === 0 || value[index - 1].key < reported.key,
+				),
+			(value, parent) => (parent.requestKey === null ? REPORTED_KEYS.out(value) : undefined),
+		),
+		filled,
+	),
+};
+const IDENTITY_FIELDS = rec<Identity>(IDENTITY);
+const EVIDENCE = rec<RefundEvidence>({ amountMinor: money, ...IDENTITY });
 
-function validIdentity(value: Record<string, unknown>): boolean {
-	return (
-		optionalIdentityField(value.requestKey) &&
-		optionalIdentityField(value.reference) &&
-		validKeyObserved(value) &&
-		validRequestKeys(value)
-	);
-}
+const REFUND_MONEY = rec<RefundMoney>(
+	{
+		floorMinor: money,
+		claimMinor: money,
+		generation: text,
+		disputed: flag,
+		resolvedMinor: opt(money),
+		decision: opt(
+			rec<RefundMoneyDecision>(
+				{
+					settledMinor: money,
+					coveredMinor: money,
+					basis: BASIS,
+					generation: text,
+					superseded: opt(list(money, 1, copy), filled),
+				},
+				(decision) => decision.basis !== "partial" || Number(decision.settledMinor) > 0,
+			),
+			truthy,
+		),
+		omitted: opt(rec({ observedAt: text, claimMinor: money, generation: text }), truthy),
+		acknowledged: opt(rec({ resolution: text, amountMinor: money }), truthy),
+		contradiction: absent,
+	},
+	(state) => Number(state.floorMinor) <= Number(state.claimMinor),
+);
 
-function validRequestKeys(value: Record<string, unknown>): boolean {
-	const keys = value.requestKeys;
-	if (keys === undefined) return true;
-	if (value.requestKey !== null || !Array.isArray(keys) || keys.length === 0) return false;
-	let previous: string | undefined;
-	for (const reported of keys) {
-		if (!isRecord(reported) || typeof reported.key !== "string" || reported.key.length === 0)
-			return false;
-		if (reported.observed !== undefined && reported.observed !== true) return false;
-		if (Object.keys(reported).some((field) => field !== "key" && field !== "observed"))
-			return false;
-		if (previous !== undefined && reported.key <= previous) return false;
-		previous = reported.key;
-	}
-	return true;
-}
+const settledOf = (entry: RefundEntry) =>
+	entry.money ? settledMinor(refundView(entry)) : (entry.succeeded?.amountMinor ?? 0);
+const REQUEST = rec<RefundRequest>({ key: text, reference: opt(str), inferred: flag });
+const REPORTED = rec({ succeeded: opt(EVIDENCE) }, (reported) =>
+	Object.keys(reported).every((field) => field === "succeeded"),
+);
 
-function validKeyObserved(value: Record<string, unknown>): boolean {
-	return (
-		value.keyObserved === undefined ||
-		(value.keyObserved === true && typeof value.requestKey === "string")
-	);
-}
+const REFUND_FIELDS = rec<StoredRefundEntry>({
+	kind: anyValue,
+	id: text,
+	open: opt(rec({ state: oneOf("pending", "unknown"), amountMinor: money, ...IDENTITY }), truthy),
+	succeeded: part(
+		(value) => value === undefined || EVIDENCE.ok(value),
+		(value, _, settled) =>
+			settled > 0
+				? { amountMinor: settled, ...(value ? IDENTITY_FIELDS.out(value) : {}) }
+				: undefined,
+	),
+	reported: part(
+		(value, entry) => value === undefined || (entry.money !== undefined && REPORTED.ok(value)),
+		(_, entry, settled) => {
+			const { succeeded } = entry;
+			if (settled === (succeeded?.amountMinor ?? 0)) return undefined;
+			return succeeded ? { succeeded: EVIDENCE.out(succeeded) } : {};
+		},
+	),
+	failed: opt(
+		list(
+			rec<FailureReport>({
+				amountMinor: money,
+				requestKey: opt(text),
+				reference: opt(text),
+				keyObserved: KEY_OBSERVED,
+			}),
+			1,
+			canonicalReports,
+		),
+		filled,
+	),
+	money: opt(REFUND_MONEY, truthy),
+	request: opt(
+		part(
+			(value) => value === null || REQUEST.ok(value),
+			(value) => (value === null ? null : value ? REQUEST.out(value) : undefined),
+		),
+	),
+	announced: opt(rec({ pending: flag, succeeded: opt(money), failed: opt(money) }), truthy),
+	owner: opt(rec({ commandId: nullableText, requestKey: opt(text), decidedAt: text }), truthy),
+	finalSettled: absent,
+	finalSettledFor: absent,
+	supersededFinalSettled: absent,
+	disputed: absent,
+	contestedFailed: absent,
+	unshownAcknowledged: absent,
+	omittedAt: absent,
+});
+// The settled figure is derived once per write and handed to `succeeded` and `reported`.
+const REFUND_ENTRY = part(REFUND_FIELDS.ok, (entry) =>
+	REFUND_FIELDS.out(entry, undefined, settledOf(entry)),
+);
 
-function optionalString(value: unknown): boolean {
-	return value === undefined || (typeof value === "string" && value.length > 0);
-}
+const CAPTURE_ENTRY = rec<CaptureEntry>({
+	kind: anyValue,
+	id: text,
+	amountMinor: money,
+	announced: opt(money),
+	decision: opt(
+		rec<CaptureDecisionState>(
+			{
+				amountMinor: money,
+				coveredMinor: money,
+				generation: text,
+				reviewedMinor: opt(money),
+				rejectedMinor: opt(list(money, 0, copy)),
+			},
+			(decision) => Number(decision.amountMinor) <= Number(decision.coveredMinor),
+		),
+		truthy,
+	),
+	corrections: opt(positive, truthy),
+	revision: opt(positive, truthy),
+	confirmation: opt(rec({ amountMinor: money, revision: positive, confirmedAt: text }), truthy),
+	movements: opt(positive, truthy),
+});
 
-function money(value: unknown): value is number {
-	return Number.isSafeInteger(value) && Number(value) >= 0;
-}
+const VOID_ENTRY = rec({ kind: anyValue, id: text, amountMinor: opt(money) });
 
-function optionalMoney(value: unknown): boolean {
-	return value === undefined || money(value);
-}
+const entryPart = (kind: unknown) =>
+	kind === "captured"
+		? CAPTURE_ENTRY
+		: kind === "refunded"
+			? REFUND_ENTRY
+			: kind === "voided"
+				? VOID_ENTRY
+				: undefined;
 
-function validEvidence(value: unknown): boolean {
-	return (
-		value === undefined || (isRecord(value) && money(value.amountMinor) && validIdentity(value))
-	);
-}
-
-function validReported(value: unknown, state: unknown): boolean {
-	if (value === undefined) return true;
-	return (
-		isRecord(value) &&
-		state !== undefined &&
-		Object.keys(value).every((key) => key === "succeeded") &&
-		validEvidence(value.succeeded)
-	);
-}
-
-function validReport(value: unknown): boolean {
-	return (
-		isRecord(value) &&
-		money(value.amountMinor) &&
-		optionalString(value.requestKey) &&
-		optionalString(value.reference) &&
-		validKeyObserved(value)
-	);
-}
-
-function validOwner(value: unknown): boolean {
-	return (
-		value === undefined ||
-		(isRecord(value) &&
-			(value.commandId === null || nonEmptyString(value.commandId)) &&
-			(value.requestKey === undefined || nonEmptyString(value.requestKey)) &&
-			nonEmptyString(value.decidedAt))
-	);
-}
-
-function validOwnership(value: unknown): boolean {
-	return (
-		isRecord(value) &&
-		nonEmptyString(value.id) &&
-		nonEmptyString(value.actor) &&
-		nonEmptyString(value.decidedAt) &&
-		Array.isArray(value.refundIds) &&
-		value.refundIds.length > 0 &&
-		value.refundIds.every(nonEmptyString) &&
-		(value.commandId === null || nonEmptyString(value.commandId)) &&
-		(value.requestKey === undefined || nonEmptyString(value.requestKey)) &&
-		Array.isArray(value.overruledKeys) &&
-		value.overruledKeys.every(nonEmptyString) &&
-		(value.reason === undefined || typeof value.reason === "string")
-	);
-}
-
-function validRequest(value: unknown): boolean {
-	return (
-		value === undefined ||
-		value === null ||
-		(isRecord(value) &&
-			typeof value.key === "string" &&
-			value.key.length > 0 &&
-			(value.reference === undefined || typeof value.reference === "string") &&
-			(value.inferred === undefined || value.inferred === true))
-	);
-}
-
-const DECISION_BASES: ReadonlySet<unknown> = new Set(["partial", "dispute", "omitted"]);
-
-function nonEmptyString(value: unknown): boolean {
-	return typeof value === "string" && value.length > 0;
-}
-
-function validMoneyDecision(value: unknown): boolean {
-	return (
-		value === undefined ||
-		(isRecord(value) &&
-			money(value.settledMinor) &&
-			money(value.coveredMinor) &&
-			DECISION_BASES.has(value.basis) &&
-			(value.basis !== "partial" || Number(value.settledMinor) > 0) &&
-			nonEmptyString(value.generation) &&
-			(value.superseded === undefined ||
-				(Array.isArray(value.superseded) &&
-					value.superseded.length > 0 &&
-					value.superseded.every((amount) => money(amount)))))
-	);
-}
-
-function validRefundMoney(value: unknown): boolean {
-	if (value === undefined) return true;
-	if (!isRecord(value)) return false;
-	const { omitted, acknowledged } = value;
-	return (
-		money(value.floorMinor) &&
-		money(value.claimMinor) &&
-		Number(value.floorMinor) <= Number(value.claimMinor) &&
-		nonEmptyString(value.generation) &&
-		(value.disputed === undefined || value.disputed === true) &&
-		optionalMoney(value.resolvedMinor) &&
-		validMoneyDecision(value.decision) &&
-		// Refused, never dropped: dropping a recorded contradiction could release what it held.
-		value.contradiction === undefined &&
-		(omitted === undefined ||
-			(isRecord(omitted) &&
-				nonEmptyString(omitted.observedAt) &&
-				money(omitted.claimMinor) &&
-				nonEmptyString(omitted.generation))) &&
-		(acknowledged === undefined ||
-			(isRecord(acknowledged) &&
-				nonEmptyString(acknowledged.resolution) &&
-				money(acknowledged.amountMinor)))
-	);
-}
-
-function validEntry(key: string, entry: unknown): boolean {
-	if (!isRecord(entry) || typeof entry.id !== "string" || entry.id.length === 0) return false;
-	if (!key.endsWith(`:${entry.kind}:${entry.id}`)) return false;
-	switch (entry.kind) {
-		case "captured":
-			return (
-				money(entry.amountMinor) &&
-				optionalMoney(entry.announced) &&
-				(entry.decision === undefined ||
-					(isRecord(entry.decision) &&
-						money(entry.decision.amountMinor) &&
-						money(entry.decision.coveredMinor) &&
-						Number(entry.decision.amountMinor) <= Number(entry.decision.coveredMinor) &&
-						nonEmptyString(entry.decision.generation) &&
-						optionalMoney(entry.decision.reviewedMinor) &&
-						(entry.decision.rejectedMinor === undefined ||
-							(Array.isArray(entry.decision.rejectedMinor) &&
-								entry.decision.rejectedMinor.every(money))))) &&
-				(entry.corrections === undefined ||
-					(Number.isSafeInteger(entry.corrections) && Number(entry.corrections) > 0)) &&
-				(entry.revision === undefined ||
-					(Number.isSafeInteger(entry.revision) && Number(entry.revision) > 0)) &&
-				(entry.movements === undefined ||
-					(Number.isSafeInteger(entry.movements) && Number(entry.movements) > 0)) &&
-				(entry.confirmation === undefined ||
-					(isRecord(entry.confirmation) &&
-						money(entry.confirmation.amountMinor) &&
-						Number.isSafeInteger(entry.confirmation.revision) &&
-						Number(entry.confirmation.revision) > 0 &&
-						nonEmptyString(entry.confirmation.confirmedAt)))
-			);
-		case "voided":
-			return optionalMoney(entry.amountMinor);
-		case "refunded": {
-			const { open, failed, announced } = entry;
-			return (
-				validEvidence(open) &&
-				(open === undefined ||
-					(isRecord(open) && (open.state === "pending" || open.state === "unknown"))) &&
-				validEvidence(entry.succeeded) &&
-				validReported(entry.reported, entry.money) &&
-				(failed === undefined ||
-					(Array.isArray(failed) && failed.length > 0 && failed.every(validReport))) &&
-				validRequest(entry.request) &&
-				validOwner(entry.owner) &&
-				validRefundMoney(entry.money) &&
-				// Pre-release money fields are refused, never dropped: dropping one could release money.
-				entry.finalSettled === undefined &&
-				entry.finalSettledFor === undefined &&
-				entry.supersededFinalSettled === undefined &&
-				entry.disputed === undefined &&
-				entry.contestedFailed === undefined &&
-				entry.unshownAcknowledged === undefined &&
-				entry.omittedAt === undefined &&
-				(announced === undefined ||
-					(isRecord(announced) &&
-						(announced.pending === undefined || announced.pending === true) &&
-						optionalMoney(announced.succeeded) &&
-						optionalMoney(announced.failed)))
-			);
+const ENTRIES = part(
+	(entries) =>
+		isRecord(entries) &&
+		Object.entries(entries).every(
+			([key, entry]) =>
+				isRecord(entry) &&
+				text.ok(entry.id) &&
+				key.endsWith(`:${entry.kind}:${entry.id}`) &&
+				entryPart(entry.kind)?.ok(entry) === true,
+		),
+	(entries) => {
+		const out: Record<string, unknown> = {};
+		for (const key of Object.keys(entries).sort()) {
+			const entry = entries[key];
+			if (entry) out[key] = entryPart(entry.kind)?.out(entry);
 		}
-		default:
-			return false;
-	}
-}
+		return out;
+	},
+);
 
-function validIds(value: unknown): boolean {
-	return (
-		value === undefined ||
-		(Array.isArray(value) && value.every((id) => typeof id === "string" && id.length > 0))
+const OPEN_COPY = rec({ state: oneOf("pending", "unknown"), amountMinor: positive });
+const RETAINED_MONEY = rec<RetainedRefundMoney>({
+	state: oneOf("succeeded", "pending", "unknown"),
+	amountMinor: positive,
+	open: part(
+		(value, money) => value === undefined || (money.state === "succeeded" && OPEN_COPY.ok(value)),
+		(value, money) =>
+			money.state === "succeeded" && value && value.amountMinor > 0
+				? OPEN_COPY.out(value)
+				: undefined,
+	),
+});
+const RETAINED: Spec<ResolvedRefund["retained"]> = {
+	detail: opt(RETAINED_MONEY, truthy),
+	list: opt(RETAINED_MONEY, truthy),
+};
+
+const withFinal = (inner: Part, out: Part["out"] = (value) => value) =>
+	part(
+		(value, evidence) =>
+			value === undefined || (evidence.finalSettled !== undefined && inner.ok(value)),
+		(value, evidence) => (evidence.finalSettled !== undefined ? out(value) : undefined),
 	);
-}
-
-function positiveMoney(value: unknown): boolean {
-	return money(value) && Number(value) > 0;
-}
-
-function validRetainedMoney(value: unknown): boolean {
-	if (value === undefined) return true;
-	if (!isRecord(value)) return false;
-	const { state, amountMinor, open } = value;
-	return (
-		(state === "succeeded" || state === "pending" || state === "unknown") &&
-		positiveMoney(amountMinor) &&
-		(open === undefined ||
-			(state === "succeeded" &&
-				isRecord(open) &&
-				(open.state === "pending" || open.state === "unknown") &&
-				positiveMoney(open.amountMinor)))
-	);
-}
-
-function validRefundEvidence(value: unknown, refundIds: unknown): boolean {
-	if (value === undefined) return true;
-	if (!isRecord(value) || !Array.isArray(refundIds)) return false;
-	return Object.entries(value).every(
-		([id, evidence]) =>
-			refundIds.includes(id) &&
-			isRecord(evidence) &&
-			(evidence.detail !== undefined || evidence.list !== undefined) &&
-			validRetainedMoney(evidence.detail) &&
-			validRetainedMoney(evidence.list) &&
-			(evidence.finalSettled === undefined
+const RETAINED_EVIDENCE = rec<RetainedRefundEvidence>(
+	{
+		...RETAINED,
+		finalSettled: part((value, evidence) =>
+			value === undefined
 				? evidence.finalSettledRequestedMinor === undefined
-				: positiveMoney(evidence.finalSettled) && money(evidence.finalSettledRequestedMinor)) &&
-			(evidence.supersededFinalSettled === undefined ||
-				(evidence.finalSettled !== undefined &&
-					Array.isArray(evidence.supersededFinalSettled) &&
-					evidence.supersededFinalSettled.length > 0 &&
-					evidence.supersededFinalSettled.every(positiveMoney))) &&
-			(evidence.finalSettledScope === undefined ||
-				(evidence.finalSettled !== undefined && nonEmptyString(evidence.finalSettledScope))),
-	);
-}
+				: positive.ok(value) && money.ok(evidence.finalSettledRequestedMinor),
+		),
+		finalSettledRequestedMinor: part(
+			() => true,
+			(value, evidence) => (evidence.finalSettled !== undefined ? (value ?? 0) : undefined),
+		),
+		supersededFinalSettled: withFinal(list(positive, 1), (value) =>
+			isFilled(value) ? [...value] : undefined,
+		),
+		finalSettledScope: withFinal(text),
+	},
+	(evidence) => evidence.detail !== undefined || evidence.list !== undefined,
+);
 
-function validVoidEvidence(value: unknown, voidIds: unknown): boolean {
-	if (value === undefined) return true;
-	if (!isRecord(value) || !Array.isArray(voidIds)) return false;
-	return Object.entries(value).every(
-		([id, amount]) => voidIds.includes(id) && positiveMoney(amount),
-	);
-}
+const UNEXPLAINED_HOLD = rec(
+	{ requiredMinor: positive, unexplainedMinor: positive, exceedsCeiling: flag, raisedAt: text },
+	(hold) => Number(hold.unexplainedMinor) <= Number(hold.requiredMinor),
+);
+const HOLD = part(
+	(value) => value === undefined || UNEXPLAINED_HOLD.ok(value),
+	(value) =>
+		value && value.requiredMinor > 0 && value.unexplainedMinor > 0
+			? UNEXPLAINED_HOLD.out(value)
+			: undefined,
+);
+const UNEXPLAINED = rec<UnexplainedMoney>(
+	{ refunds: HOLD, voids: HOLD },
+	(unexplained) => unexplained.refunds !== undefined || unexplained.voids !== undefined,
+);
 
-function validIncompleteRead(value: unknown): boolean {
-	return (
-		value === undefined ||
-		(isRecord(value) &&
-			typeof value.generation === "string" &&
-			value.generation.length > 0 &&
-			typeof value.observedAt === "string" &&
-			(value.confirmedAt === undefined || typeof value.confirmedAt === "string") &&
-			// A pre-release marker kept spending amounts here: refused, since dropping them would release money.
-			value.unexplainedRefundedMinor === undefined &&
-			value.unexplainedVoidedMinor === undefined)
-	);
-}
-
-function validHold(value: unknown): boolean {
-	return (
-		value === undefined ||
-		(isRecord(value) &&
-			positiveMoney(value.requiredMinor) &&
-			positiveMoney(value.unexplainedMinor) &&
-			Number(value.unexplainedMinor) <= Number(value.requiredMinor) &&
-			(value.exceedsCeiling === undefined || value.exceedsCeiling === true) &&
-			typeof value.raisedAt === "string" &&
-			value.raisedAt.length > 0)
-	);
-}
-
-function validUnexplained(value: unknown): boolean {
-	return (
-		value === undefined ||
-		(isRecord(value) &&
-			(value.refunds !== undefined || value.voids !== undefined) &&
-			validHold(value.refunds) &&
-			validHold(value.voids))
-	);
-}
-
-function refundIdList(value: unknown): boolean {
-	return Array.isArray(value) && value.every((id) => typeof id === "string" && id.length > 0);
-}
-
-function validUnshown(value: unknown): boolean {
-	return (
-		value === undefined ||
-		(isRecord(value) &&
-			refundIdList(value.refundIds) &&
-			positiveMoney(value.shortfallMinor) &&
-			typeof value.raisedAt === "string" &&
-			value.raisedAt.length > 0 &&
-			(value.amountsMinor === undefined ||
-				(isRecord(value.amountsMinor) &&
-					Object.values(value.amountsMinor).every((amount) => money(amount)))))
-	);
-}
-
-function validCaptures(value: unknown): boolean {
-	return (
+const CAPTURE_RANGE = rec<DisputedCapture>(
+	{
+		provenMinor: money,
+		claimedMinor: positive,
+		generation: opt(text),
+		observedMinor: opt(list(money, 0, distinctMinor)),
+	},
+	(capture) => Number(capture.provenMinor) < Number(capture.claimedMinor),
+);
+const CAPTURES = part(
+	(value) =>
 		value === undefined ||
 		(isRecord(value) &&
 			Object.keys(value).length > 0 &&
-			Object.values(value).every(
-				(capture) =>
-					isRecord(capture) &&
-					money(capture.provenMinor) &&
-					positiveMoney(capture.claimedMinor) &&
-					Number(capture.provenMinor) < Number(capture.claimedMinor) &&
-					(capture.generation === undefined || nonEmptyString(capture.generation)) &&
-					(capture.observedMinor === undefined ||
-						(Array.isArray(capture.observedMinor) && capture.observedMinor.every(money))),
-			))
+			Object.values(value).every((capture) => CAPTURE_RANGE.ok(capture))),
+	(value) =>
+		writeMap(value, (capture) =>
+			capture && capture.provenMinor < capture.claimedMinor
+				? CAPTURE_RANGE.out(capture)
+				: undefined,
+		),
+);
+
+const listedMap = (ids: "refundIds" | "voidIds", entry: Part, write: (value: Loose) => unknown) =>
+	part(
+		(value, block) =>
+			value === undefined ||
+			(isRecord(value) &&
+				Array.isArray(block[ids]) &&
+				Object.entries(value).every(
+					([id, evidence]) => block[ids].includes(id) && entry.ok(evidence),
+				)),
+		(value) => writeMap(value, write),
 	);
-}
 
-function validCaptureDecision(value: unknown): boolean {
-	return (
-		isRecord(value) &&
-		nonEmptyString(value.id) &&
-		nonEmptyString(value.actor) &&
-		typeof value.decidedAt === "string" &&
-		nonEmptyString(value.captureId) &&
-		money(value.capturedMinor) &&
-		money(value.provenMinor) &&
-		money(value.claimedMinor) &&
-		nonEmptyString(value.generation) &&
-		money(value.previousBookedMinor) &&
-		(value.correction === undefined || value.correction === true) &&
-		(value.rejectedEvidence === undefined || value.rejectedEvidence === true) &&
-		(value.rejectedMinor === undefined ||
-			(Array.isArray(value.rejectedMinor) && value.rejectedMinor.every(money))) &&
-		(value.amends === undefined || nonEmptyString(value.amends)) &&
-		(value.reason === undefined || nonEmptyString(value.reason)) &&
-		(value.refundFloorMinor === undefined || money(value.refundFloorMinor)) &&
-		(value.ceilingMinor === undefined || money(value.ceilingMinor))
-	);
-}
+const DISCREPANCY = rec<Discrepancy>({
+	reason: str,
+	observedAt: str,
+	generation: text,
+	refundIds: opt(list(text, 0, sortedUnique), filled),
+	voidIds: opt(list(text, 0, sortedUnique), filled),
+	refundEvidence: listedMap("refundIds", RETAINED_EVIDENCE, (evidence) => {
+		const kept = RETAINED_EVIDENCE.out(evidence ?? {});
+		return kept.detail || kept.list ? kept : undefined;
+	}),
+	voidEvidence: listedMap("voidIds", positive, (amount) =>
+		amount !== undefined && amount > 0 ? amount : undefined,
+	),
+	unexplained: part(
+		(value) => value === undefined || UNEXPLAINED.ok(value),
+		(value) => nonEmpty(UNEXPLAINED.out(value ?? {})),
+	),
+	unshown: opt(
+		rec<UnshownHold>({
+			refundIds: list(text, 0, sortedUnique),
+			shortfallMinor: positive,
+			raisedAt: text,
+			amountsMinor: part(
+				(value) =>
+					value === undefined ||
+					(isRecord(value) && Object.values(value).every((amount) => money.ok(amount))),
+				(value) => writeMap(value, (amount) => amount, true),
+			),
+		}),
+		truthy,
+	),
+	captures: CAPTURES,
+});
 
-function validShortfall(value: unknown): boolean {
-	return (
-		value === undefined ||
-		(isRecord(value) && money(value.requiredMinor) && money(value.countedMinor))
-	);
-}
+const SHORTFALL = opt(rec({ requiredMinor: money, countedMinor: money }), truthy);
+const SHORTFALLS = rec({ refunds: SHORTFALL, voids: SHORTFALL });
+const RESOLVED_REFUND: Spec<ResolvedRefund> = {
+	id: text,
+	retained: rec(RETAINED),
+	read: rec({ state: REFUND_STATE, amountMinor: money }),
+};
+const RESOLUTION = rec<DiscrepancyResolution>({
+	id: text,
+	generation: text,
+	blockReason: str,
+	reason: text,
+	actor: text,
+	resolvedAt: str,
+	covered: flag,
+	refunds: opt(list(rec(RESOLVED_REFUND)), some),
+	voids: opt(list(rec<ResolvedVoid>({ id: text, retainedMinor: money, readMinor: money })), some),
+	capped: opt(list(rec<CappedRefund>({ ...RESOLVED_REFUND, capacityMinor: money })), some),
+	unexplained: part(
+		(value) => value === undefined || SHORTFALLS.ok(value),
+		(value) => nonEmpty(SHORTFALLS.out(value ?? {})),
+	),
+	partialRead: opt(text, truthy),
+	unshown: opt(rec({ refundIds: list(text, 0, sortedUnique), shortfallMinor: money }), truthy),
+	captures: CAPTURES,
+});
 
-const REFUND_STATES: ReadonlySet<unknown> = new Set(["pending", "succeeded", "failed", "unknown"]);
+const VERIFICATION = rec<RefundVerification>({
+	id: text,
+	actor: text,
+	verifiedAt: str,
+	reason: opt(text),
+	refunds: list(
+		rec<VerifiedRefund>({
+			id: text,
+			outcome: oneOf("booked", "inconclusive", "unreadable", "foreign"),
+			state: opt(REFUND_STATE),
+			amountMinor: opt(money),
+		}),
+		1,
+	),
+});
 
-function validResolution(value: unknown): boolean {
-	if (!isRecord(value)) return false;
-	const {
-		id,
-		actor,
-		covered,
-		generation,
-		blockReason,
-		reason,
-		resolvedAt,
-		refunds,
-		voids,
-		capped,
-		unexplained,
-		partialRead,
-		unshown,
-		captures,
-	} = value;
-	const validRefund = (refund: unknown) =>
-		isRecord(refund) &&
-		typeof refund.id === "string" &&
-		refund.id.length > 0 &&
-		isRecord(refund.retained) &&
-		validRetainedMoney(refund.retained.detail) &&
-		validRetainedMoney(refund.retained.list) &&
-		isRecord(refund.read) &&
-		REFUND_STATES.has(refund.read.state) &&
-		money(refund.read.amountMinor);
-	const validCapped = (refund: unknown) =>
-		validRefund(refund) && isRecord(refund) && money(refund.capacityMinor);
-	const validVoid = (entry: unknown) =>
-		isRecord(entry) &&
-		typeof entry.id === "string" &&
-		entry.id.length > 0 &&
-		money(entry.retainedMinor) &&
-		money(entry.readMinor);
-	return (
-		typeof id === "string" &&
-		id.length > 0 &&
-		typeof actor === "string" &&
-		actor.length > 0 &&
-		(covered === undefined || covered === true) &&
-		typeof generation === "string" &&
-		generation.length > 0 &&
-		typeof blockReason === "string" &&
-		typeof reason === "string" &&
-		reason.length > 0 &&
-		typeof resolvedAt === "string" &&
-		(refunds === undefined || (Array.isArray(refunds) && refunds.every(validRefund))) &&
-		(voids === undefined || (Array.isArray(voids) && voids.every(validVoid))) &&
-		(capped === undefined || (Array.isArray(capped) && capped.every(validCapped))) &&
-		(unexplained === undefined ||
-			(isRecord(unexplained) &&
-				validShortfall(unexplained.refunds) &&
-				validShortfall(unexplained.voids))) &&
-		(partialRead === undefined || (typeof partialRead === "string" && partialRead.length > 0)) &&
-		(unshown === undefined ||
-			(isRecord(unshown) && refundIdList(unshown.refundIds) && money(unshown.shortfallMinor))) &&
-		validCaptures(captures)
-	);
-}
+const REFUND_DECISION = rec<RefundDecision>({
+	id: text,
+	actor: text,
+	decidedAt: str,
+	refundId: text,
+	settledMinor: money,
+	requestedMinor: money,
+	basis: BASIS,
+	dispute: opt(text),
+	omission: opt(text),
+	previousSettledMinor: opt(money),
+});
 
-const VERIFIED_OUTCOMES: ReadonlySet<unknown> = new Set([
-	"booked",
-	"inconclusive",
-	"unreadable",
-	"foreign",
-]);
+const CAPTURE_DECISION = rec<CaptureDecision>({
+	id: text,
+	actor: text,
+	decidedAt: str,
+	captureId: text,
+	capturedMinor: money,
+	provenMinor: money,
+	claimedMinor: money,
+	generation: text,
+	previousBookedMinor: money,
+	correction: flag,
+	rejectedEvidence: flag,
+	rejectedMinor: opt(list(money, 0, distinctMinor)),
+	amends: opt(text),
+	reason: opt(text),
+	refundFloorMinor: opt(money),
+	ceilingMinor: opt(money),
+});
 
-function validVerification(value: unknown): boolean {
-	if (!isRecord(value)) return false;
-	const { id, actor, verifiedAt, reason, refunds } = value;
-	const validRefund = (refund: unknown) =>
-		isRecord(refund) &&
-		typeof refund.id === "string" &&
-		refund.id.length > 0 &&
-		VERIFIED_OUTCOMES.has(refund.outcome) &&
-		(refund.state === undefined || REFUND_STATES.has(refund.state)) &&
-		(refund.amountMinor === undefined || money(refund.amountMinor));
-	return (
-		typeof id === "string" &&
-		id.length > 0 &&
-		typeof actor === "string" &&
-		actor.length > 0 &&
-		typeof verifiedAt === "string" &&
-		(reason === undefined || (typeof reason === "string" && reason.length > 0)) &&
-		Array.isArray(refunds) &&
-		refunds.length > 0 &&
-		refunds.every(validRefund)
-	);
-}
+const OWNERSHIP = rec<RefundOwnershipDecision>({
+	id: text,
+	actor: text,
+	decidedAt: text,
+	refundIds: list(text, 1, copy),
+	commandId: nullableText,
+	requestKey: opt(text),
+	overruledKeys: list(text, 0, copy),
+	reason: opt(str),
+});
 
-function validDecision(value: unknown): boolean {
-	if (!isRecord(value)) return false;
-	return (
-		typeof value.id === "string" &&
-		value.id.length > 0 &&
-		typeof value.actor === "string" &&
-		value.actor.length > 0 &&
-		typeof value.decidedAt === "string" &&
-		typeof value.refundId === "string" &&
-		value.refundId.length > 0 &&
-		money(value.settledMinor) &&
-		money(value.requestedMinor) &&
-		DECISION_BASES.has(value.basis) &&
-		(value.dispute === undefined ||
-			(typeof value.dispute === "string" && value.dispute.length > 0)) &&
-		(value.omission === undefined || nonEmptyString(value.omission)) &&
-		optionalMoney(value.previousSettledMinor)
-	);
-}
-
-function validLedger(parsed: Record<string, unknown>): boolean {
-	const {
-		status,
-		closed,
-		announcedVoid,
-		discrepancy,
-		incompleteRead,
-		discrepancyResolutions,
-		refundVerifications,
-		refundDecisions,
-		captureDecisions,
-		refundOwnership,
-	} = parsed;
-	return (
-		isRecord(parsed.entries) &&
-		(status === undefined || (typeof status === "string" && isCanonicalStatus(status))) &&
-		(closed === undefined || closed === true) &&
-		(announcedVoid === undefined ||
-			(isRecord(announcedVoid) &&
-				Number.isSafeInteger(announcedVoid.total) &&
-				Number.isSafeInteger(announcedVoid.count) &&
-				Number(announcedVoid.count) > 0)) &&
-		(discrepancy === undefined ||
-			(isRecord(discrepancy) &&
-				typeof discrepancy.reason === "string" &&
-				typeof discrepancy.observedAt === "string" &&
-				typeof discrepancy.generation === "string" &&
-				discrepancy.generation.length > 0 &&
-				validIds(discrepancy.refundIds) &&
-				validIds(discrepancy.voidIds) &&
-				validRefundEvidence(discrepancy.refundEvidence, discrepancy.refundIds) &&
-				validVoidEvidence(discrepancy.voidEvidence, discrepancy.voidIds) &&
-				validUnexplained(discrepancy.unexplained) &&
-				validUnshown(discrepancy.unshown) &&
-				validCaptures(discrepancy.captures))) &&
-		validIncompleteRead(incompleteRead) &&
-		// A pre-release spending bound is refused, since dropping it would release the money it held.
-		parsed.spendingBound === undefined &&
-		(discrepancyResolutions === undefined ||
-			(Array.isArray(discrepancyResolutions) &&
-				discrepancyResolutions.length > 0 &&
-				discrepancyResolutions.every(validResolution))) &&
-		(refundVerifications === undefined ||
-			(Array.isArray(refundVerifications) &&
-				refundVerifications.length > 0 &&
-				refundVerifications.every(validVerification))) &&
-		(refundDecisions === undefined ||
-			(Array.isArray(refundDecisions) &&
-				refundDecisions.length > 0 &&
-				refundDecisions.every(validDecision))) &&
-		(captureDecisions === undefined ||
-			(Array.isArray(captureDecisions) &&
-				captureDecisions.length > 0 &&
-				captureDecisions.every(validCaptureDecision))) &&
-		(refundOwnership === undefined ||
-			(Array.isArray(refundOwnership) &&
-				refundOwnership.length > 0 &&
-				refundOwnership.every(validOwnership))) &&
-		Object.entries(parsed.entries).every(([key, entry]) => validEntry(key, entry))
-	);
-}
+const LEDGER = rec<Ledger>({
+	status: opt(part((value) => typeof value === "string" && isCanonicalStatus(value))),
+	closed: flag,
+	entries: ENTRIES,
+	announcedVoid: opt(rec({ total: int, count: positive }), truthy),
+	discrepancy: opt(DISCREPANCY, truthy),
+	incompleteRead: opt(
+		rec<IncompleteRead>({
+			generation: text,
+			observedAt: str,
+			confirmedAt: opt(str),
+			unexplainedRefundedMinor: absent,
+			unexplainedVoidedMinor: absent,
+		}),
+		truthy,
+	),
+	spendingBound: absent,
+	discrepancyResolutions: opt(list(RESOLUTION, 1), some),
+	refundVerifications: opt(list(VERIFICATION, 1), some),
+	refundDecisions: opt(list(REFUND_DECISION, 1), some),
+	captureDecisions: opt(list(CAPTURE_DECISION, 1), some),
+	refundOwnership: opt(list(OWNERSHIP, 1), some),
+});
 
 // Any other shape throws: a ledger the engine cannot read must stop money from moving.
 export function readLedger(value?: string | null): Ledger {
 	if (!value) return { entries: {} };
 	const parsed: unknown = JSON.parse(value);
-	if (!isRecord(parsed) || !validLedger(parsed))
+	if (!LEDGER.ok(parsed))
 		throw new Error(
 			"gcc-payments: invalid money ledger (rows written by a pre-release build are not supported)",
 		);
-	const ledger = parsed as unknown as Ledger;
+	const ledger = parsed as Ledger;
 	for (const entry of Object.values(ledger.entries))
 		if (entry.kind === "refunded") restoreReported(entry as StoredRefundEntry);
 	return ledger;
 }
 
-// The stored `succeeded` is the settled figure, so summing stored entries agrees with the order's
-// columns. A differing provider report is kept under `reported` and restored on read.
+// The stored `succeeded` is the settled figure; a differing provider report is kept under `reported`.
 interface StoredRefundEntry extends RefundEntry {
 	reported?: { succeeded?: RefundEvidence };
 }
@@ -1044,33 +808,14 @@ function restoreReported(entry: StoredRefundEntry): void {
 	else delete entry.succeeded;
 }
 
-function identityFields(value: Identity) {
-	return {
-		...(value.requestKey !== undefined ? { requestKey: value.requestKey } : {}),
-		...(value.reference !== undefined ? { reference: value.reference } : {}),
-		...(value.keyObserved && typeof value.requestKey === "string"
-			? { keyObserved: true as const }
-			: {}),
-		...(value.requestKey === null && value.requestKeys && value.requestKeys.length > 0
-			? {
-					requestKeys: value.requestKeys.map((reported) => ({
-						key: reported.key,
-						...(reported.observed ? { observed: true as const } : {}),
-					})),
-				}
-			: {}),
-	};
-}
-
-function reportKey(report: FailureReport): string {
-	return JSON.stringify([report.amountMinor, report.requestKey ?? null, report.reference ?? null]);
-}
-
-// Two reports of the same amount and identity are one report, confirmed when either confirmed its key.
 function canonicalReports(reports: readonly FailureReport[]): FailureReport[] {
 	const unique = new Map<string, FailureReport>();
 	for (const report of reports) {
-		const key = reportKey(report);
+		const key = JSON.stringify([
+			report.amountMinor,
+			report.requestKey ?? null,
+			report.reference ?? null,
+		]);
 		const prior = unique.get(key);
 		const observed =
 			report.keyObserved === true &&
@@ -1088,486 +833,10 @@ function canonicalReports(reports: readonly FailureReport[]): FailureReport[] {
 		.map(([, report]) => report);
 }
 
-function canonicalMoney(value: RefundMoney): RefundMoney {
-	const { decision, omitted, acknowledged } = value;
-	return {
-		floorMinor: value.floorMinor,
-		claimMinor: value.claimMinor,
-		generation: value.generation,
-		...(value.disputed ? { disputed: true as const } : {}),
-		...(value.resolvedMinor !== undefined ? { resolvedMinor: value.resolvedMinor } : {}),
-		...(decision
-			? {
-					decision: {
-						settledMinor: decision.settledMinor,
-						coveredMinor: decision.coveredMinor,
-						basis: decision.basis,
-						generation: decision.generation,
-						...(decision.superseded && decision.superseded.length > 0
-							? { superseded: [...decision.superseded] }
-							: {}),
-					},
-				}
-			: {}),
-		...(omitted
-			? {
-					omitted: {
-						observedAt: omitted.observedAt,
-						claimMinor: omitted.claimMinor,
-						generation: omitted.generation,
-					},
-				}
-			: {}),
-		...(acknowledged
-			? {
-					acknowledged: {
-						resolution: acknowledged.resolution,
-						amountMinor: acknowledged.amountMinor,
-					},
-				}
-			: {}),
-	};
-}
-
-function canonical(entry: LedgerEntry): LedgerEntry {
-	switch (entry.kind) {
-		case "captured":
-			return {
-				kind: "captured",
-				id: entry.id,
-				amountMinor: entry.amountMinor,
-				...(entry.announced !== undefined ? { announced: entry.announced } : {}),
-				...(entry.decision
-					? {
-							decision: {
-								amountMinor: entry.decision.amountMinor,
-								coveredMinor: entry.decision.coveredMinor,
-								generation: entry.decision.generation,
-								...(entry.decision.reviewedMinor !== undefined
-									? { reviewedMinor: entry.decision.reviewedMinor }
-									: {}),
-								...(entry.decision.rejectedMinor !== undefined
-									? { rejectedMinor: [...entry.decision.rejectedMinor] }
-									: {}),
-							},
-						}
-					: {}),
-				...(entry.corrections ? { corrections: entry.corrections } : {}),
-				...(entry.revision ? { revision: entry.revision } : {}),
-				...(entry.confirmation
-					? {
-							confirmation: {
-								amountMinor: entry.confirmation.amountMinor,
-								revision: entry.confirmation.revision,
-								confirmedAt: entry.confirmation.confirmedAt,
-							},
-						}
-					: {}),
-				...(entry.movements ? { movements: entry.movements } : {}),
-			};
-		case "voided":
-			return {
-				kind: "voided",
-				id: entry.id,
-				...(entry.amountMinor !== undefined ? { amountMinor: entry.amountMinor } : {}),
-			};
-		case "refunded": {
-			const { open, succeeded, failed, request, announced } = entry;
-			const reportedMinor = succeeded?.amountMinor ?? 0;
-			const settled = entry.money ? settledMinor(refundView(entry)) : reportedMinor;
-			const stored: StoredRefundEntry = {
-				kind: "refunded",
-				id: entry.id,
-				...(open
-					? { open: { state: open.state, amountMinor: open.amountMinor, ...identityFields(open) } }
-					: {}),
-				...(settled > 0
-					? {
-							succeeded: {
-								amountMinor: settled,
-								...(succeeded ? identityFields(succeeded) : {}),
-							},
-						}
-					: {}),
-				...(settled !== reportedMinor
-					? {
-							reported: succeeded
-								? {
-										succeeded: {
-											amountMinor: succeeded.amountMinor,
-											...identityFields(succeeded),
-										},
-									}
-								: {},
-						}
-					: {}),
-				...(failed && failed.length > 0 ? { failed: canonicalReports(failed) } : {}),
-				...(entry.money ? { money: canonicalMoney(entry.money) } : {}),
-				...(request === null
-					? { request: null }
-					: request
-						? {
-								request: {
-									key: request.key,
-									...(request.reference !== undefined ? { reference: request.reference } : {}),
-									...(request.inferred ? { inferred: true as const } : {}),
-								},
-							}
-						: {}),
-				...(announced
-					? {
-							announced: {
-								...(announced.pending ? { pending: true as const } : {}),
-								...(announced.succeeded !== undefined ? { succeeded: announced.succeeded } : {}),
-								...(announced.failed !== undefined ? { failed: announced.failed } : {}),
-							},
-						}
-					: {}),
-				...(entry.owner
-					? {
-							owner: {
-								commandId: entry.owner.commandId,
-								...(entry.owner.requestKey !== undefined
-									? { requestKey: entry.owner.requestKey }
-									: {}),
-								decidedAt: entry.owner.decidedAt,
-							},
-						}
-					: {}),
-			};
-			return stored;
-		}
-	}
-}
-
 export function writeLedger(ledger: Ledger): string | null {
-	const keys = Object.keys(ledger.entries).sort();
-	if (
-		keys.length === 0 &&
-		ledger.status === undefined &&
-		!ledger.closed &&
-		!ledger.announcedVoid &&
-		!ledger.discrepancy &&
-		!ledger.incompleteRead &&
-		!ledger.discrepancyResolutions?.length &&
-		!ledger.refundVerifications?.length &&
-		!ledger.refundDecisions?.length &&
-		!ledger.captureDecisions?.length &&
-		!ledger.refundOwnership?.length
-	)
-		return null;
-	const entries: Record<string, LedgerEntry> = {};
-	for (const key of keys) {
-		const entry = ledger.entries[key];
-		if (entry) entries[key] = canonical(entry);
-	}
-	return JSON.stringify({
-		...(ledger.status !== undefined ? { status: ledger.status } : {}),
-		...(ledger.closed ? { closed: true } : {}),
-		entries,
-		...(ledger.announcedVoid
-			? { announcedVoid: { total: ledger.announcedVoid.total, count: ledger.announcedVoid.count } }
-			: {}),
-		...(ledger.discrepancy
-			? {
-					discrepancy: {
-						reason: ledger.discrepancy.reason,
-						observedAt: ledger.discrepancy.observedAt,
-						generation: ledger.discrepancy.generation,
-						...(ledger.discrepancy.refundIds && ledger.discrepancy.refundIds.length > 0
-							? { refundIds: [...new Set(ledger.discrepancy.refundIds)].sort() }
-							: {}),
-						...(ledger.discrepancy.voidIds && ledger.discrepancy.voidIds.length > 0
-							? { voidIds: [...new Set(ledger.discrepancy.voidIds)].sort() }
-							: {}),
-						...canonicalRefundEvidence(ledger.discrepancy.refundEvidence),
-						...canonicalVoidEvidence(ledger.discrepancy.voidEvidence),
-						...canonicalUnexplained(ledger.discrepancy.unexplained),
-						...(ledger.discrepancy.unshown
-							? {
-									unshown: {
-										refundIds: [...new Set(ledger.discrepancy.unshown.refundIds)].sort(),
-										shortfallMinor: ledger.discrepancy.unshown.shortfallMinor,
-										raisedAt: ledger.discrepancy.unshown.raisedAt,
-										...canonicalAmounts(ledger.discrepancy.unshown.amountsMinor),
-									},
-								}
-							: {}),
-						...canonicalCaptures(ledger.discrepancy.captures),
-					},
-				}
-			: {}),
-		...(ledger.incompleteRead
-			? {
-					incompleteRead: {
-						generation: ledger.incompleteRead.generation,
-						observedAt: ledger.incompleteRead.observedAt,
-						...(ledger.incompleteRead.confirmedAt !== undefined
-							? { confirmedAt: ledger.incompleteRead.confirmedAt }
-							: {}),
-					},
-				}
-			: {}),
-		...(ledger.discrepancyResolutions?.length
-			? { discrepancyResolutions: ledger.discrepancyResolutions.map(canonicalResolution) }
-			: {}),
-		...(ledger.refundVerifications?.length
-			? { refundVerifications: ledger.refundVerifications.map(canonicalVerification) }
-			: {}),
-		...(ledger.refundDecisions?.length
-			? { refundDecisions: ledger.refundDecisions.map(canonicalDecision) }
-			: {}),
-		...(ledger.captureDecisions?.length
-			? { captureDecisions: ledger.captureDecisions.map(canonicalCaptureDecision) }
-			: {}),
-		...(ledger.refundOwnership?.length
-			? { refundOwnership: ledger.refundOwnership.map(canonicalOwnership) }
-			: {}),
-	});
-}
-
-function canonicalOwnership(decision: RefundOwnershipDecision): RefundOwnershipDecision {
-	return {
-		id: decision.id,
-		actor: decision.actor,
-		decidedAt: decision.decidedAt,
-		refundIds: [...decision.refundIds],
-		commandId: decision.commandId,
-		...(decision.requestKey !== undefined ? { requestKey: decision.requestKey } : {}),
-		overruledKeys: [...decision.overruledKeys],
-		...(decision.reason !== undefined ? { reason: decision.reason } : {}),
-	};
-}
-
-function canonicalCaptureDecision(decision: CaptureDecision): CaptureDecision {
-	return {
-		id: decision.id,
-		actor: decision.actor,
-		decidedAt: decision.decidedAt,
-		captureId: decision.captureId,
-		capturedMinor: decision.capturedMinor,
-		provenMinor: decision.provenMinor,
-		claimedMinor: decision.claimedMinor,
-		generation: decision.generation,
-		previousBookedMinor: decision.previousBookedMinor,
-		...(decision.correction ? { correction: true as const } : {}),
-		...(decision.rejectedEvidence ? { rejectedEvidence: true as const } : {}),
-		...(decision.rejectedMinor !== undefined
-			? { rejectedMinor: distinctMinor(decision.rejectedMinor) }
-			: {}),
-		...(decision.amends !== undefined ? { amends: decision.amends } : {}),
-		...(decision.reason !== undefined ? { reason: decision.reason } : {}),
-		...(decision.refundFloorMinor !== undefined
-			? { refundFloorMinor: decision.refundFloorMinor }
-			: {}),
-		...(decision.ceilingMinor !== undefined ? { ceilingMinor: decision.ceilingMinor } : {}),
-	};
-}
-
-function canonicalDecision(decision: RefundDecision): RefundDecision {
-	return {
-		id: decision.id,
-		actor: decision.actor,
-		decidedAt: decision.decidedAt,
-		refundId: decision.refundId,
-		settledMinor: decision.settledMinor,
-		requestedMinor: decision.requestedMinor,
-		basis: decision.basis,
-		...(decision.dispute !== undefined ? { dispute: decision.dispute } : {}),
-		...(decision.omission !== undefined ? { omission: decision.omission } : {}),
-		...(decision.previousSettledMinor !== undefined
-			? { previousSettledMinor: decision.previousSettledMinor }
-			: {}),
-	};
-}
-
-function canonicalVerification(verification: RefundVerification): RefundVerification {
-	return {
-		id: verification.id,
-		actor: verification.actor,
-		verifiedAt: verification.verifiedAt,
-		...(verification.reason !== undefined ? { reason: verification.reason } : {}),
-		refunds: verification.refunds.map((refund) => ({
-			id: refund.id,
-			outcome: refund.outcome,
-			...(refund.state !== undefined ? { state: refund.state } : {}),
-			...(refund.amountMinor !== undefined ? { amountMinor: refund.amountMinor } : {}),
-		})),
-	};
-}
-
-function canonicalRetainedMoney(value: RetainedRefundMoney): RetainedRefundMoney {
-	return {
-		state: value.state,
-		amountMinor: value.amountMinor,
-		...(value.state === "succeeded" && value.open && value.open.amountMinor > 0
-			? { open: { state: value.open.state, amountMinor: value.open.amountMinor } }
-			: {}),
-	};
-}
-
-function canonicalResolvedRefund(refund: ResolvedRefund): ResolvedRefund {
-	return {
-		id: refund.id,
-		retained: {
-			...(refund.retained.detail ? { detail: canonicalRetainedMoney(refund.retained.detail) } : {}),
-			...(refund.retained.list ? { list: canonicalRetainedMoney(refund.retained.list) } : {}),
-		},
-		read: { state: refund.read.state, amountMinor: refund.read.amountMinor },
-	};
-}
-
-function canonicalResolution(resolution: DiscrepancyResolution): DiscrepancyResolution {
-	const shortfall = (part: UnexplainedShortfall | undefined) =>
-		part ? { requiredMinor: part.requiredMinor, countedMinor: part.countedMinor } : undefined;
-	const refundsShort = shortfall(resolution.unexplained?.refunds);
-	const voidsShort = shortfall(resolution.unexplained?.voids);
-	return {
-		id: resolution.id,
-		generation: resolution.generation,
-		blockReason: resolution.blockReason,
-		reason: resolution.reason,
-		actor: resolution.actor,
-		resolvedAt: resolution.resolvedAt,
-		...(resolution.covered ? { covered: true as const } : {}),
-		...(resolution.refunds?.length
-			? { refunds: resolution.refunds.map(canonicalResolvedRefund) }
-			: {}),
-		...(resolution.voids?.length
-			? {
-					voids: resolution.voids.map((entry) => ({
-						id: entry.id,
-						retainedMinor: entry.retainedMinor,
-						readMinor: entry.readMinor,
-					})),
-				}
-			: {}),
-		...(resolution.capped?.length
-			? {
-					capped: resolution.capped.map((refund) => ({
-						...canonicalResolvedRefund(refund),
-						capacityMinor: refund.capacityMinor,
-					})),
-				}
-			: {}),
-		...(refundsShort || voidsShort
-			? {
-					unexplained: {
-						...(refundsShort ? { refunds: refundsShort } : {}),
-						...(voidsShort ? { voids: voidsShort } : {}),
-					},
-				}
-			: {}),
-		...(resolution.partialRead ? { partialRead: resolution.partialRead } : {}),
-		...(resolution.unshown
-			? {
-					unshown: {
-						refundIds: [...new Set(resolution.unshown.refundIds)].sort(),
-						shortfallMinor: resolution.unshown.shortfallMinor,
-					},
-				}
-			: {}),
-		...canonicalCaptures(resolution.captures),
-	};
-}
-
-function canonicalUnexplained(value: UnexplainedMoney | undefined): {
-	unexplained?: UnexplainedMoney;
-} {
-	const hold = (part: UnexplainedHold | undefined): UnexplainedHold | undefined =>
-		part && part.requiredMinor > 0 && part.unexplainedMinor > 0
-			? {
-					requiredMinor: part.requiredMinor,
-					unexplainedMinor: part.unexplainedMinor,
-					...(part.exceedsCeiling ? { exceedsCeiling: true as const } : {}),
-					raisedAt: part.raisedAt,
-				}
-			: undefined;
-	const refunds = hold(value?.refunds);
-	const voids = hold(value?.voids);
-	if (!refunds && !voids) return {};
-	return { unexplained: { ...(refunds ? { refunds } : {}), ...(voids ? { voids } : {}) } };
-}
-
-function canonicalRefundEvidence(evidence: Record<string, RetainedRefundEvidence> | undefined): {
-	refundEvidence?: Record<string, RetainedRefundEvidence>;
-} {
-	const ids = Object.keys(evidence ?? {}).sort();
-	if (!evidence || ids.length === 0) return {};
-	const money = canonicalRetainedMoney;
-	const refundEvidence: Record<string, RetainedRefundEvidence> = {};
-	for (const id of ids) {
-		const {
-			detail,
-			list,
-			finalSettled,
-			finalSettledRequestedMinor,
-			supersededFinalSettled,
-			finalSettledScope,
-		} = evidence[id] ?? {};
-		const kept: RetainedRefundEvidence = {
-			...(detail ? { detail: money(detail) } : {}),
-			...(list ? { list: money(list) } : {}),
-			...(finalSettled !== undefined
-				? { finalSettled, finalSettledRequestedMinor: finalSettledRequestedMinor ?? 0 }
-				: {}),
-			...(finalSettled !== undefined && supersededFinalSettled && supersededFinalSettled.length > 0
-				? { supersededFinalSettled: [...supersededFinalSettled] }
-				: {}),
-			...(finalSettled !== undefined && finalSettledScope !== undefined
-				? { finalSettledScope }
-				: {}),
-		};
-		if (kept.detail || kept.list) refundEvidence[id] = kept;
-	}
-	return Object.keys(refundEvidence).length > 0 ? { refundEvidence } : {};
-}
-
-function canonicalAmounts(amounts: Record<string, number> | undefined): {
-	amountsMinor?: Record<string, number>;
-} {
-	const ids = Object.keys(amounts ?? {}).sort();
-	if (!amounts || ids.length === 0) return {};
-	const amountsMinor: Record<string, number> = {};
-	for (const id of ids) {
-		const amount = amounts[id];
-		if (amount !== undefined) amountsMinor[id] = amount;
-	}
-	return { amountsMinor };
-}
-
-function canonicalCaptures(captures: Record<string, DisputedCapture> | undefined): {
-	captures?: Record<string, DisputedCapture>;
-} {
-	const ids = Object.keys(captures ?? {}).sort();
-	if (!captures || ids.length === 0) return {};
-	const kept: Record<string, DisputedCapture> = {};
-	for (const id of ids) {
-		const capture = captures[id];
-		if (capture && capture.provenMinor < capture.claimedMinor)
-			kept[id] = {
-				provenMinor: capture.provenMinor,
-				claimedMinor: capture.claimedMinor,
-				...(capture.generation !== undefined ? { generation: capture.generation } : {}),
-				...(capture.observedMinor !== undefined
-					? { observedMinor: distinctMinor(capture.observedMinor) }
-					: {}),
-			};
-	}
-	return Object.keys(kept).length > 0 ? { captures: kept } : {};
-}
-
-function canonicalVoidEvidence(evidence: Record<string, number> | undefined): {
-	voidEvidence?: Record<string, number>;
-} {
-	const ids = Object.keys(evidence ?? {}).sort();
-	if (!evidence || ids.length === 0) return {};
-	const voidEvidence: Record<string, number> = {};
-	for (const id of ids) {
-		const amount = evidence[id];
-		if (amount !== undefined && amount > 0) voidEvidence[id] = amount;
-	}
-	return Object.keys(voidEvidence).length > 0 ? { voidEvidence } : {};
+	const empty = Object.keys(ledger.entries).length === 0;
+	const stored = LEDGER.out(ledger);
+	return empty && Object.keys(stored).length === 1 ? null : JSON.stringify(stored);
 }
 
 export interface UnexplainedReport {
@@ -1576,15 +845,13 @@ export interface UnexplainedReport {
 	reason: string;
 }
 
-// The requirement only rises. One beyond the order's amount or exact integer range is stored capped,
-// with `exceedsCeiling`. A rise mints a new generation, so a pass planned before can never clear it.
 export function raiseUnexplained(
 	ledger: Ledger,
 	booked: { refunded: number; voided: number },
 	report: UnexplainedReport,
 	now: Date,
 	generation: string,
-	ceiling = Number.POSITIVE_INFINITY,
+	ceiling: number,
 ): boolean {
 	const current = ledger.discrepancy?.unexplained;
 	const next: UnexplainedMoney = { ...current };
@@ -1622,7 +889,7 @@ export function cloneLedger(ledger: Ledger): Ledger {
 	return readLedger(writeLedger(ledger));
 }
 
-export type LedgerFact =
+type LedgerFact =
 	| { kind: "captured"; id: string; amountMinor: number }
 	| {
 			kind: "refund";
@@ -1654,8 +921,7 @@ function joinKeys(a: readonly ReportedKey[], b: readonly ReportedKey[]): Reporte
 		.map(([key, only]) => ({ key, ...(only ? { observed: true as const } : {}) }));
 }
 
-// Two or more distinct keys set the key to `null` and keep every key with its strength.
-export function mergeIdentity(a: Identity, b: Identity): Identity {
+function mergeIdentity(a: Identity, b: Identity): Identity {
 	const reference = mergeField(a.reference, b.reference);
 	const keys = joinKeys(reportedKeys(a), reportedKeys(b));
 	const lost = a.requestKey === null || b.requestKey === null;
@@ -1682,8 +948,7 @@ function mergeEvidence(
 	};
 }
 
-// Two different commands reported for one operation are a dispute (`null`), whichever arrived first.
-export function mergeRequest(
+function mergeRequest(
 	current: RefundRequest | null | undefined,
 	reported: RefundRequest,
 ): RefundRequest | null {
@@ -1724,23 +989,19 @@ export function recordFact(ledger: Ledger, key: string, fact: LedgerFact): void 
 		case "refund": {
 			const current: RefundEntry =
 				existing?.kind === "refunded" ? { ...existing } : { kind: "refunded", id: fact.id };
-			const observed = fact.keyObserved === true && fact.requestKey !== undefined;
-			const identity: Identity = {
+			const identity = {
 				...(fact.requestKey !== undefined ? { requestKey: fact.requestKey } : {}),
 				...(fact.reference !== undefined ? { reference: fact.reference } : {}),
-				...(observed ? { keyObserved: true as const } : {}),
+				...(fact.keyObserved === true && fact.requestKey !== undefined
+					? { keyObserved: true as const }
+					: {}),
 			};
 			if (fact.state === "succeeded")
 				current.succeeded = mergeEvidence(current.succeeded, fact.amountMinor, identity);
 			else if (fact.state === "failed")
 				current.failed = canonicalReports([
 					...(current.failed ?? []),
-					{
-						amountMinor: fact.amountMinor,
-						...(fact.requestKey !== undefined ? { requestKey: fact.requestKey } : {}),
-						...(fact.reference !== undefined ? { reference: fact.reference } : {}),
-						...(observed ? { keyObserved: true as const } : {}),
-					},
+					{ amountMinor: fact.amountMinor, ...identity },
 				]);
 			else {
 				const merged = mergeEvidence(current.open, fact.amountMinor, identity);
@@ -1761,13 +1022,12 @@ export interface RefundView {
 	state: PaymentRefundState;
 	amountMinor: number;
 	requestedMinor: number;
-	// Still reserved: nothing proved the rest failed (P-E).
 	remainderMinor: number;
 	releasedMinor: number;
 	identity: Identity;
 }
 
-export function requestIdentity(request: RefundRequest | null | undefined): Identity {
+function requestIdentity(request: RefundRequest | null | undefined): Identity {
 	if (request === undefined) return {};
 	if (request === null) return { requestKey: null };
 	return {
@@ -1784,8 +1044,6 @@ export function sameRequest(a: Identity, b: Identity): boolean {
 	return true;
 }
 
-// The provider evidence under the refund's money state. Disputed: the floor is settled and the claim
-// above any decided part is reserved. Decided: the rest of the decided claim is released.
 export function refundView(entry: RefundEntry): RefundView {
 	const state = entry.money;
 	if (!state) return evidenceView(entry);
@@ -1836,17 +1094,15 @@ function disputedView(
 	};
 }
 
-// A claim above the decided one is only reserved, never released by a failure report here.
 function resolvedView(
 	entry: RefundEntry,
 	floor: number,
 	claimMinor: number,
 	resolved: number,
 ): RefundView {
-	const evidence = evidenceView(entry);
+	const identity = evidenceView(entry).identity;
 	const uncovered = Math.max(0, claimMinor - Math.max(resolved, floor));
 	const releasedMinor = Math.max(0, claimMinor - floor - uncovered);
-	const identity = evidence.identity;
 	if (floor > 0)
 		return {
 			state: "succeeded",
@@ -1876,8 +1132,7 @@ function resolvedView(
 }
 
 function withFloor(view: RefundView, floor: number): RefundView {
-	const settled = view.state === "succeeded" ? view.amountMinor : 0;
-	if (settled >= floor) return view;
+	if (settledMinor(view) >= floor) return view;
 	const reserved =
 		view.state === "succeeded" ? view.remainderMinor : isOpenRefund(view) ? view.amountMinor : 0;
 	const requestedMinor = Math.max(view.requestedMinor, floor);
@@ -1904,7 +1159,6 @@ export function ensureRefundMoney(entry: RefundEntry, mint: () => string): Refun
 	return entry.money;
 }
 
-// The stored shape of an ordinary refund stays its evidence alone.
 export function pruneRefundMoney(entry: RefundEntry): void {
 	const state = entry.money;
 	if (!state) return;
@@ -1924,7 +1178,6 @@ export function settledMinor(view: Pick<RefundView, "state" | "amountMinor">): n
 	return view.state === "succeeded" ? view.amountMinor : 0;
 }
 
-// Lets the guarded write tell whether newer state arrived after the read was planned.
 export interface PlannedRefund {
 	state: PaymentRefundState;
 	settledMinor: number;
@@ -1940,27 +1193,18 @@ export function refundPlan(ledger: Ledger): Map<string, PlannedRefund> {
 	const plan = new Map<string, PlannedRefund>();
 	for (const entry of Object.values(ledger.entries)) {
 		if (entry.kind !== "refunded") continue;
-		plan.set(entry.id, plannedRefund(entry));
+		const view = refundView(entry);
+		const state = entry.money;
+		plan.set(entry.id, {
+			state: view.state,
+			settledMinor: settledMinor(view),
+			claimMinor: view.requestedMinor,
+			...(state ? { generation: state.generation } : {}),
+			...(state?.disputed ? { disputed: true as const } : {}),
+			...(state?.acknowledged ? { acknowledgedMinor: state.acknowledged.amountMinor } : {}),
+		});
 	}
 	return plan;
-}
-
-function plannedRefund(entry: RefundEntry): PlannedRefund {
-	const view = refundView(entry);
-	const state = entry.money;
-	return {
-		state: view.state,
-		settledMinor: settledMinor(view),
-		claimMinor: view.requestedMinor,
-		...(state ? { generation: state.generation } : {}),
-		...(state?.disputed ? { disputed: true as const } : {}),
-		...(state?.acknowledged ? { acknowledgedMinor: state.acknowledged.amountMinor } : {}),
-	};
-}
-
-// A cumulative refund ID that grew past its acknowledgement is expected again.
-export function expectedOfRead(planned: PlannedRefund): boolean {
-	return planned.settledMinor > (planned.acknowledgedMinor ?? 0);
 }
 
 export function acknowledgementCovers(entry: RefundEntry): boolean {
@@ -1969,14 +1213,11 @@ export function acknowledgementCovers(entry: RefundEntry): boolean {
 	return settledMinor(refundView(entry)) <= acknowledged.amountMinor;
 }
 
-// A refund booked after the read started is never expected of it, and one that grew since is expected
-// only at the planned amount.
 export interface ShownRefunds {
 	refunds: ReadonlyArray<{ id: string; state: PaymentRefundState; amountMinor: number }>;
 	refundedMinor: number;
 	planned: RefundPlan;
 	providerOrderId: string;
-	// Only a whole pass marks an omission or drops a standing unshown hold.
 	whole?: true;
 }
 
@@ -1985,8 +1226,6 @@ export interface UnshownReport {
 	shortfallMinor: number;
 }
 
-// A read that still shows the planned amount pending is lagging, not short. An empty report means
-// every expected refund was shown.
 export function unshownRefunds(
 	ledger: Ledger,
 	reads: readonly ShownRefunds[],
@@ -2016,11 +1255,10 @@ export function unshownRefunds(
 	let lagging = 0;
 	let perRefund = 0;
 	for (const [id, planned] of expected) {
-		if (!expectedOfRead(planned) || acknowledged.has(id)) continue;
+		if (planned.settledMinor <= (planned.acknowledgedMinor ?? 0) || acknowledged.has(id)) continue;
 		const entry = Object.values(ledger.entries).find(
 			(candidate): candidate is RefundEntry => candidate.kind === "refunded" && candidate.id === id,
 		);
-		// An operator acknowledged it since the read was planned, at least at the planned amount.
 		const floor = Math.max(
 			planned.acknowledgedMinor ?? 0,
 			entry?.money?.acknowledged?.amountMinor ?? 0,
@@ -2052,11 +1290,10 @@ export function liveIdentityOf(entry: RefundEntry): Identity {
 	);
 }
 
-export function evidenceView(entry: RefundEntry, partial?: RefundMoneyDecision): RefundView {
+function evidenceView(entry: RefundEntry, partial?: RefundMoneyDecision): RefundView {
 	const { open, succeeded, failed } = entry;
 	const live = open || succeeded;
-	// A failure report never raises what was asked for, so a failure larger than the open refund is not
-	// evidence about it.
+	// A failure never raises what was asked for, so one larger than the open refund is not evidence.
 	const requestedMinor = live
 		? Math.max(open?.amountMinor ?? 0, succeeded?.amountMinor ?? 0)
 		: Math.max(0, ...(failed ?? []).map((report) => report.amountMinor));
@@ -2069,8 +1306,7 @@ export function evidenceView(entry: RefundEntry, partial?: RefundMoneyDecision):
 				(rest > 0 && report.amountMinor === rest)) &&
 			sameRequest(report, liveIdentity),
 	);
-	// The operator's word releases the rest only while the recorded success is exactly what they verified
-	// (P6), and only up to the request the decision covered.
+	// The operator's word releases the rest only while the recorded success is exactly what they verified.
 	const decided = partial?.settledMinor;
 	const covered = Math.min(requestedMinor, partial?.coveredMinor ?? 0);
 	if (succeeded) {
@@ -2122,8 +1358,7 @@ export function isLiveRefund(view: Pick<RefundView, "state">): boolean {
 	return view.state !== "failed";
 }
 
-// Completed commands whose reference attribution is no longer unique (`unproven`) are reserved again.
-export function claimedRefundMinor(journal: readonly JournalEntry[]): number {
+function claimedRefundMinor(journal: readonly JournalEntry[]): number {
 	let claimed = 0;
 	for (const entry of journal) {
 		if (entry.state === "pending") {
@@ -2138,7 +1373,6 @@ export function claimedRefundMinor(journal: readonly JournalEntry[]): number {
 
 export interface Money {
 	captured: number;
-	// Stays booked, but is not refundable while the dispute stands.
 	unprovenCaptured: number;
 	refunded: number;
 	pendingRefund: number;
@@ -2150,8 +1384,6 @@ export interface Money {
 	reversed: boolean;
 }
 
-// Open refunds no operator decision can release today: only the provider's settlement or failure
-// moves that money.
 export function providerHeldRefundMinor(ledger: Ledger): number {
 	let held = 0;
 	for (const entry of Object.values(ledger.entries)) {
@@ -2222,8 +1454,7 @@ export function deriveMoney(
 		refunded,
 		pendingRefund,
 		voided,
-		// A reversal releases whatever was never captured. It implies the payment was authorised, so this does
-		// not wait for an authorised status report, which may arrive late or never.
+		// A reversal implies the payment was authorised, so this does not wait for an authorised status report.
 		canceled: reversed ? Math.max(0, order.amountMinor - captured) : 0,
 		claimed,
 		voidRequested,
@@ -2232,8 +1463,7 @@ export function deriveMoney(
 	};
 }
 
-// A reversal booked from a `voided` status alone books whatever remains, so counting it would put the
-// requirement out of reach.
+// A reversal booked from a `voided` status alone books whatever remains, so it is not counted here.
 export function bookedForRequirement(
 	ledger: Ledger,
 	money: Pick<Money, "refunded" | "voidShares">,
@@ -2257,12 +1487,6 @@ const PROVIDER_STATUSES: ReadonlySet<string> = new Set([
 	"closed",
 ]);
 
-export function isProviderStatus(status: string): boolean {
-	return PROVIDER_STATUSES.has(status);
-}
-
-// Precedence: a reversal, then a durable `closed`, then refunds, then captures, then the provider's
-// latest status.
 export function deriveStatus(
 	order: { amountMinor: number; status: string },
 	ledger: Ledger,
@@ -2280,11 +1504,10 @@ export function deriveStatus(
 			totalAmountMinor: order.amountMinor - money.canceled,
 			cumulativeMinor: money.captured,
 		});
-	return ledger.status ?? (isProviderStatus(order.status) ? order.status : "new");
+	return ledger.status ?? (PROVIDER_STATUSES.has(order.status) ? order.status : "new");
 }
 
-// Capture and refund follow-ups carry the cumulative total, which only grows. `voided` follow-ups carry
-// a sequence number, since the void total can fall. Segments are percent-encoded, so no IDs collide.
+// Segments are percent-encoded, so IDs never collide. `voided` carries a sequence: its total can fall.
 export function operationCallbackId(
 	providerId: string,
 	kind: LedgerEntry["kind"],

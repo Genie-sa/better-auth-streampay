@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ObservedMoneyOperation, UnexplainedMoneyReport } from "../../core/errors";
+import type { ObservedMoneyOperation } from "../../core/errors";
 import { isOneOf } from "../../core/guards";
 import { type IncompleteNote, incompleteFields } from "../../core/incomplete";
 import {
@@ -60,7 +60,6 @@ import {
 
 export { TAP_PROVIDER_ID, TAP_RESERVED_METADATA_PREFIX };
 
-/** Every core currency is accepted by Tap (sandbox-verified); the merchant account decides. */
 export const TAP_CURRENCIES = PAYMENT_CURRENCIES;
 export type TapCurrency = (typeof TAP_CURRENCIES)[number];
 
@@ -135,7 +134,6 @@ export function tapSourceCurrencies(source: string): readonly PaymentCurrency[] 
 		: undefined;
 }
 
-/** Tap's charge statuses, plus the single-L `CANCELED`, `EXPIRED` and 3-D Secure `PENDING`. */
 export const TAP_CHARGE_STATUSES = [
 	"INITIATED",
 	"PENDING",
@@ -157,7 +155,6 @@ export const TAP_CHARGE_STATUSES = [
 ] as const;
 export type TapChargeStatus = (typeof TAP_CHARGE_STATUSES)[number];
 
-/** Tap refund statuses, including Refund Logic V2 (`ACCEPTED`, `REJECTED`). */
 export const TAP_REFUND_STATES = {
 	REFUNDED: "succeeded",
 	PENDING: "pending",
@@ -174,16 +171,12 @@ export const TAP_REFUND_STATES = {
 	UNKNOWN: "unknown",
 } as const satisfies Record<string, PaymentRefundState>;
 
-/** Refund response codes: the method refuses refunds (503) or partial refunds (504). */
 export const TAP_REFUND_METHOD_REFUSAL_CODES: ReadonlySet<string> = new Set(["503", "504"]);
 
 const TAP_HOSTED_EXPIRY_MINUTES = { min: 5, max: 60 } as const;
-/** Tap's documented hosted-page lifetime when a charge request omits `transaction.expiry`. */
 const TAP_DEFAULT_EXPIRY_MINUTES = 30;
 /** Metadata key recording the requested page lifetime, read back when Tap omits the expiry. */
 export const TAP_EXPIRY_METADATA_KEY = "gcc_expiry_minutes";
-// Only `INITIATED` pages complete payment for every method. `PENDING` pages are actionable only on
-// card charges (3-D Secure) and `IN_PROGRESS` only on Fawry; other `new` statuses get no page.
 const PAYABLE_NATIVE_STATUS = "INITIATED";
 const CARD_PENDING_STATUS = "PENDING";
 const IN_PROGRESS_STATUS = "IN_PROGRESS";
@@ -199,10 +192,7 @@ export function isTapChargeStatus(status: string): status is TapChargeStatus {
 	return isOneOf(normalizeTapStatus(status), TAP_CHARGE_STATUSES);
 }
 
-/**
- * Canonical status of a charge or authorization; unknown statuses throw. `TIMEDOUT` and `UNKNOWN`
- * stay `new`: `declined` would make a later capture impossible and lose the money.
- */
+/** Canonical status; `TIMEDOUT` and `UNKNOWN` stay `new`, as `declined` would lose a capture. */
 export function tapChargeStatusToCanonical(status: string): CanonicalStatus {
 	const normalized = normalizeTapStatus(status);
 	if (!isOneOf(normalized, TAP_CHARGE_STATUSES)) {
@@ -285,6 +275,14 @@ export function tapAmountToMinor(amount: number | string, currency: PaymentCurre
 	}
 }
 
+export function tapMinorOrNull(amount: number | string, currency: PaymentCurrency): number | null {
+	try {
+		return tapAmountToMinor(amount, currency);
+	} catch {
+		return null;
+	}
+}
+
 /** The JSON number Tap expects for an integer minor amount (`1050` SAR is `10.5`). */
 export function minorToTapAmount(minor: number, currency: PaymentCurrency): number {
 	const major = Number(formatAmount(minor, currency).amount);
@@ -312,7 +310,6 @@ export const TAP_REFUND_DECIMALS = {
 	JOD: 2,
 } as const satisfies Record<TapCurrency, number>;
 
-// Tap silently rounds excess decimals, which would refund another amount than the booked one.
 export function assertTapRequestPrecision(
 	minor: number,
 	currency: TapCurrency,
@@ -339,7 +336,6 @@ export function parseTapRequestMoney(money: PaymentMoney, what: string): number 
 	try {
 		minor = parseAmount(money);
 	} catch (cause) {
-		// The parser quotes the refused value, so the message carries the parse code only.
 		throw errors.rejected(
 			"INVALID_AMOUNT",
 			`${what} amount is invalid: ${amountParseReason(cause)}`,
@@ -478,7 +474,6 @@ export function tapSourceForMethods(
 	);
 }
 
-/** The one method a hosted-page source shows, or undefined for `src_all` and unknown sources. */
 export function tapMethodOfSource(source: string): TapSourceMethod | undefined {
 	return TAP_SUPPORTED_METHODS.find((method) => TAP_METHOD_SOURCES[method] === source);
 }
@@ -513,10 +508,7 @@ export interface TapChargeRequestOptions {
 export function tapRequestedExpiryMinutes(
 	input: Pick<PaymentCheckoutInput, "expiresInMinutes">,
 ): number | undefined {
-	return clampExpiry(input.expiresInMinutes);
-}
-
-function clampExpiry(minutes: number | undefined): number | undefined {
+	const minutes = input.expiresInMinutes;
 	if (minutes === undefined) return undefined;
 	if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) {
 		throw errors.rejected("CHECKOUT_REJECTED", "expiresInMinutes must be a positive number");
@@ -569,7 +561,6 @@ export function toTapChargeRequest(
 	const reserved = Object.keys(metadata?.data ?? {}).find((key) =>
 		key.startsWith(TAP_RESERVED_METADATA_PREFIX),
 	);
-	// The key is merchant input, so the message names the prefix only.
 	if (reserved !== undefined) {
 		throw errors.rejected(
 			"CHECKOUT_REJECTED",
@@ -646,8 +637,7 @@ function responseExpiryMs(charge: TapCharge): number | null | undefined {
 	return unitMs === undefined ? undefined : period * unitMs;
 }
 
-// The earliest known lifetime wins. Tap lets merchants edit the metadata that records it, so the
-// plugin also keeps the earliest deadline any read reported.
+// Tap lets merchants edit the metadata that records the lifetime, so the earliest one wins.
 export function tapCheckoutExpiresAt(
 	charge: TapCharge,
 	requestedMinutes?: number,
@@ -699,7 +689,6 @@ const TAP_PAYMENT_METHODS: Readonly<Record<string, PaymentMethod>> = {
 	OMANNET: "omannet",
 };
 
-/** Method, brand and last four digits from `source.payment_method` and `card`. */
 export function tapPaymentMethodDetails(charge: TapCharge): PaymentMethodDetails | undefined {
 	const raw = charge.source?.payment_method
 		?.trim()
@@ -728,7 +717,6 @@ export function tapResponseText(
 		| null
 		| undefined,
 ): string | undefined {
-	// Gateway free text reaches `failureReason` and logs, so URLs and credentials are scrubbed.
 	const message = response?.message ? scrubDiagnosticText(response.message).trim() : undefined;
 	const code = safeProviderCode(response?.code) ?? "";
 	if (message && code) return `${message} (${code})`;
@@ -850,8 +838,16 @@ function withoutIdentity(operation: PaymentMoneyOperation): PaymentMoneyOperatio
 	return rest;
 }
 
-function expectedLiveMode(charge: TapCharge, liveMode: boolean | undefined): boolean | undefined {
-	return liveMode ?? (typeof charge.live_mode === "boolean" ? charge.live_mode : undefined);
+function contradictsMode(
+	copy: { [key: string]: unknown },
+	charge: TapCharge,
+	liveMode: boolean | undefined,
+): boolean {
+	const expected =
+		liveMode ?? (typeof charge.live_mode === "boolean" ? charge.live_mode : undefined);
+	return (
+		typeof copy.live_mode === "boolean" && expected !== undefined && copy.live_mode !== expected
+	);
 }
 
 export function tapEmbeddedRefundConflict(
@@ -863,16 +859,12 @@ export function tapEmbeddedRefundConflict(
 	if (parent !== undefined && parent !== null && parent !== charge.id) {
 		return `it names ${typeof parent === "string" ? parent : JSON.stringify(parent)} as its charge`;
 	}
-	const expected = expectedLiveMode(charge, liveMode);
-	const mode = entry.live_mode;
-	if (typeof mode === "boolean" && expected !== undefined && mode !== expected) {
-		return `it states live_mode ${String(mode)}`;
-	}
+	if (contradictsMode(entry, charge, liveMode))
+		return `it states live_mode ${String(entry.live_mode)}`;
 	return undefined;
 }
 
-// Discovery, refund search and the mapping share this test, so no path ignores an entry.
-export function tapCredibleEntry(
+function isOwnedEntry(
 	entry: TapEmbeddedRefund,
 	charge: TapCharge,
 	liveMode: boolean | undefined,
@@ -880,7 +872,6 @@ export function tapCredibleEntry(
 ): boolean {
 	return (
 		tapEmbeddedRefundConflict(entry, charge, liveMode) === undefined &&
-		tapEmbeddedRefundContradiction(entry, charge.currency) === undefined &&
 		!isForeignTapMerchant(entry, merchantId)
 	);
 }
@@ -893,40 +884,19 @@ function fullRefundOf(
 ): TapRefund | undefined {
 	if (full === undefined || tapSignedObject(full) !== "refund") return undefined;
 	if (full.charge_id !== charge.id || full.currency !== currency) return undefined;
-	const expected = expectedLiveMode(charge, liveMode);
-	if (
-		typeof full.live_mode === "boolean" &&
-		expected !== undefined &&
-		full.live_mode !== expected
-	) {
-		return undefined;
-	}
-	return full;
-}
-
-interface RefundEvidence {
-	discovered: ReadonlyMap<string, TapRefund>;
-	verified: ReadonlySet<string>;
-	withheld: ReadonlySet<string>;
-	liveMode: boolean | undefined;
-	merchantId: string | undefined;
-	opposed: ReadonlyMap<string, number>;
+	return contradictsMode(full, charge, liveMode) ? undefined : full;
 }
 
 interface RefundMapping {
 	operations: PaymentMoneyOperation[];
 	withheld: string[];
-	/** IDs whose copies disagree on two non-final states: kept reserved, the snapshot a `scope`. */
 	unsettled: string[];
-	/** IDs whose copies show opposite final states: booked `pending`, the snapshot a `gap`. */
 	contradicted: string[];
-	/** IDs booked without keys because a charge entry states another key: a `gap`. */
 	keysDisputed: string[];
 	claimedMinor: Map<string, number>;
 	detailIds: Set<string>;
 	duplicates: string[];
 	duplicateEvidence: ObservedMoneyOperation[];
-	/** IDs this charge's ownership is established for, withheld ones included. */
 	attributable: Set<string>;
 	unreadable: UnreadableRefunds;
 	unidentified: Map<string, number>;
@@ -958,8 +928,6 @@ function refundEvidence(mapping: RefundMapping, currency: TapCurrency): Observed
 	return evidence;
 }
 
-// Withheld IDs are named too, so the block holds while a withheld sibling may hold money.
-// Evidence stays narrower: a withheld amount carries no money.
 function markedRefundIds(mapping: RefundMapping): string[] {
 	return [
 		...new Set([
@@ -973,7 +941,7 @@ function markedRefundIds(mapping: RefundMapping): string[] {
 	];
 }
 
-function isFinalRefundState(state: PaymentRefundState): boolean {
+export function isFinalRefundState(state: PaymentRefundState): boolean {
 	return state === "succeeded" || state === "failed";
 }
 
@@ -996,14 +964,9 @@ function duplicateMoney(
 	const money: ObservedMoneyOperation[] = [];
 	for (const copy of copies) {
 		if (tapEmbeddedRefundContradiction(copy, currency) !== undefined) continue;
-		let amountMinor: number;
-		try {
-			amountMinor = tapAmountToMinor(copy.amount, currency);
-		} catch {
-			continue;
-		}
+		const amountMinor = tapMinorOrNull(copy.amount, currency);
 		const state = tapRefundState(copy.status);
-		if (state === "failed" || amountMinor <= 0) continue;
+		if (amountMinor === null || state === "failed" || amountMinor <= 0) continue;
 		money.push({
 			operation: { id: copy.id, kind: "refunded", amountMinor, currency, state },
 			source: "list",
@@ -1012,12 +975,11 @@ function duplicateMoney(
 	return money;
 }
 
-// An embedded entry has no references: it borrows keys only from a full copy that agrees with it.
-// A verified own read stands for the ID; contradicting copies are withheld.
 function embeddedRefundOperations(
 	charge: TapCharge,
 	currency: TapCurrency,
-	evidence: RefundEvidence,
+	discovered: ReadonlyMap<string, TapRefund>,
+	options: FromTapChargeOptions,
 ): RefundMapping {
 	const groups = new Map<string, TapEmbeddedRefund[]>();
 	const unreadable = new Map<string, TapEmbeddedRefund[]>();
@@ -1055,15 +1017,11 @@ function embeddedRefundOperations(
 		unidentified: new Map(),
 	};
 	const ownedOf = (entries: readonly TapEmbeddedRefund[]) =>
-		entries.filter(
-			(entry) =>
-				tapEmbeddedRefundConflict(entry, charge, evidence.liveMode) === undefined &&
-				!isForeignTapMerchant(entry, evidence.merchantId),
-		);
+		entries.filter((entry) => isOwnedEntry(entry, charge, options.liveMode, options.merchantId));
 	for (const [id, entries] of groups) {
-		const listed = evidence.discovered.get(id);
-		const full = fullRefundOf(listed, charge, currency, evidence.liveMode);
-		const verified = full !== undefined && evidence.verified.has(id);
+		const listed = discovered.get(id);
+		const full = fullRefundOf(listed, charge, currency, options.liveMode);
+		const verified = full !== undefined && options.verifiedRefundIds?.has(id) === true;
 		const owned = ownedOf(entries);
 		if (owned.length > 0) mapping.attributable.add(id);
 		if (owned.length > 1) {
@@ -1076,28 +1034,23 @@ function embeddedRefundOperations(
 				});
 			continue;
 		}
-		// Opposite finals book one pending `disputed` operation at the largest credible success. An
-		// entry that states another key than the full copy keeps the money but drops the keys.
-		const credible = owned.filter((entry) =>
-			tapCredibleEntry(entry, charge, evidence.liveMode, evidence.merchantId),
+		const credible = owned.filter(
+			(entry) => tapEmbeddedRefundContradiction(entry, charge.currency) === undefined,
 		);
 		const attributed = (operation: PaymentMoneyOperation): PaymentMoneyOperation => {
 			if (full === undefined) return operation;
 			const supplied = operation.disputed === true ? "succeeded" : (operation.state ?? "succeeded");
-			const disputes = credible.some((entry) => {
-				if (tapRefundState(entry.status) !== supplied) return false;
-				try {
-					if (tapAmountToMinor(entry.amount, currency) !== operation.amountMinor) return false;
-				} catch {
-					return false;
-				}
-				return !tapEntryKeysAgree(entry, full);
-			});
+			const disputes = credible.some(
+				(entry) =>
+					tapRefundState(entry.status) === supplied &&
+					tapMinorOrNull(entry.amount, currency) === operation.amountMinor &&
+					!tapEntryKeysAgree(entry, full),
+			);
 			if (!disputes) return operation;
 			if (!mapping.keysDisputed.includes(id)) mapping.keysDisputed.push(id);
 			return withoutIdentity(operation);
 		};
-		const claim = evidence.opposed.get(id);
+		const claim = options.opposedRefundClaims?.get(id);
 		if (claim !== undefined && full !== undefined && owned.length > 0) {
 			const { createdAt: _disputed, ...operation } = fromTapRefund(full, currency);
 			mapping.operations.push(
@@ -1121,7 +1074,7 @@ function embeddedRefundOperations(
 		if (
 			refund === undefined ||
 			owned.length !== entries.length ||
-			evidence.withheld.has(id) ||
+			options.withheldRefundIds?.has(id) ||
 			tapEmbeddedRefundContradiction(refund, currency) !== undefined
 		) {
 			mapping.withheld.push(id);
@@ -1170,22 +1123,12 @@ function embeddedRefundOperations(
 		if (owned.length === 0) continue;
 		mapping.unreadable.embedded += 1;
 		if (owned.length > 1) mapping.unreadable.duplicated = true;
-		mapping.unreadable.claims.set(id, largestClaim(owned, currency));
+		const readable = owned.filter(
+			(copy) => tapEmbeddedRefundContradiction(copy, currency) === undefined,
+		);
+		mapping.unreadable.claims.set(id, largestSuccess(readable, currency)?.minor ?? 0);
 	}
 	return mapping;
-}
-
-// An unreadable ID cannot be settled by a read, so its largest claim counts once.
-function largestClaim(copies: readonly TapEmbeddedRefund[], currency: TapCurrency): number {
-	let claimed = 0;
-	for (const copy of copies) {
-		if (tapEmbeddedRefundContradiction(copy, currency) !== undefined) continue;
-		if (tapRefundState(copy.status) !== "succeeded") continue;
-		try {
-			claimed = Math.max(claimed, tapAmountToMinor(copy.amount, currency));
-		} catch {}
-	}
-	return claimed;
 }
 
 export function tapEmbeddedRefundContradiction(
@@ -1204,44 +1147,22 @@ function unreadableListedClaim(
 	currency: TapCurrency,
 	liveMode: boolean | undefined,
 ): number {
-	const expected = expectedLiveMode(charge, liveMode);
-	let claimed = 0;
-	for (const row of rows) {
-		const refund =
-			tapSignedObject(row) === "refund" ||
-			(tapObjectFromId(row.id) === null && row.object === "refund");
-		if (!refund || row.charge_id !== charge.id) continue;
-		if (row.currency !== currency) continue;
-		if (typeof row.live_mode === "boolean" && expected !== undefined && row.live_mode !== expected)
-			continue;
-		if (tapRefundState(row.status) !== "succeeded") continue;
-		let amountMinor: number;
-		try {
-			amountMinor = tapAmountToMinor(row.amount, currency);
-		} catch {
-			continue;
-		}
-		claimed = Math.max(claimed, amountMinor);
-	}
-	return claimed;
+	const counted = rows.filter(
+		(row) =>
+			(tapSignedObject(row) === "refund" ||
+				(tapObjectFromId(row.id) === null && row.object === "refund")) &&
+			row.charge_id === charge.id &&
+			row.currency === currency &&
+			!contradictsMode(row, charge, liveMode),
+	);
+	return largestSuccess(counted, currency)?.minor ?? 0;
 }
 
-// Discovery only adds: a refund the charge lists is decided by its entry; nothing is removed.
 function refundOperations(
 	charge: TapCharge,
 	currency: TapCurrency,
 	discovered: readonly TapRefund[],
-	options: Pick<
-		FromTapChargeOptions,
-		| "liveMode"
-		| "merchantId"
-		| "verifiedRefundIds"
-		| "withheldRefundIds"
-		| "attributableRefundIds"
-		| "undatedRefundIds"
-		| "opposedRefundClaims"
-		| "unidentifiedRefundClaims"
-	>,
+	options: FromTapChargeOptions,
 ): RefundMapping {
 	const verified = options.verifiedRefundIds ?? new Set<string>();
 	const withheld = options.withheldRefundIds ?? new Set<string>();
@@ -1250,7 +1171,6 @@ function refundOperations(
 	const foreignUnreadable = new Set<string>();
 	for (const refund of discovered) {
 		if (!isTapNativeId(refund.id, "refund")) {
-			// Ownership first: another merchant's copy never enters the refunded total.
 			if (isForeignTapMerchant(refund, options.merchantId)) {
 				if (refund.charge_id === charge.id) foreignUnreadable.add(refund.id);
 				continue;
@@ -1262,14 +1182,7 @@ function refundOperations(
 		}
 		if (!byId.has(refund.id) || verified.has(refund.id)) byId.set(refund.id, refund);
 	}
-	const mapping = embeddedRefundOperations(charge, currency, {
-		discovered: byId,
-		verified,
-		withheld,
-		liveMode: options.liveMode,
-		merchantId: options.merchantId,
-		opposed: options.opposedRefundClaims ?? new Map(),
-	});
+	const mapping = embeddedRefundOperations(charge, currency, byId, options);
 	for (const id of options.attributableRefundIds ?? []) {
 		if (isTapNativeId(id, "refund")) mapping.attributable.add(id);
 	}
@@ -1277,11 +1190,7 @@ function refundOperations(
 	const known = new Set(entries.map((refund) => refund.id));
 	const ownedEntryIds = new Set(
 		entries
-			.filter(
-				(entry) =>
-					tapEmbeddedRefundConflict(entry, charge, options.liveMode) === undefined &&
-					!isForeignTapMerchant(entry, options.merchantId),
-			)
+			.filter((entry) => isOwnedEntry(entry, charge, options.liveMode, options.merchantId))
 			.map((entry) => entry.id),
 	);
 	for (const [id, rows] of unreadableRows) {
@@ -1325,14 +1234,14 @@ function refundOperations(
 		if (!mapping.contradicted.includes(id)) mapping.contradicted.push(id);
 		if (claim > 0) mapping.claimedMinor.set(id, Math.max(mapping.claimedMinor.get(id) ?? 0, claim));
 	}
-	// Unidentified refunds claim money with no operation; contradictory rows alone book no ID.
 	const booked = new Set(
 		mapping.operations.filter((operation) => operation.kind === "refunded").map((op) => op.id),
 	);
 	for (const [id, claim] of options.unidentifiedRefundClaims ?? []) {
 		if (claim <= 0 || !isTapNativeId(id, "refund") || booked.has(id)) continue;
 		mapping.unidentified.set(id, Math.max(mapping.unidentified.get(id) ?? 0, claim));
-		if (refundsNameCharge(discovered, id, charge.id)) mapping.attributable.add(id);
+		if (discovered.some((row) => row.id === id && row.charge_id === charge.id))
+			mapping.attributable.add(id);
 	}
 	const undated = options.undatedRefundIds;
 	if (undated !== undefined && undated.size > 0)
@@ -1344,22 +1253,27 @@ function refundOperations(
 	return mapping;
 }
 
-function unreadableMoney(mapping: RefundMapping): UnexplainedMoneyReport {
-	const minor = unexplainedRefundMinor(mapping);
-	return minor > 0 ? { refundMinor: minor } : {};
-}
-
 function unexplainedRefundMinor(mapping: RefundMapping): number {
 	let minor = mapping.unreadable.claimedMinor;
 	for (const claim of mapping.unidentified.values()) minor += claim;
 	return minor;
 }
 
-function refundsNameCharge(rows: readonly TapRefund[], id: string, chargeId: string): boolean {
-	return rows.some((row) => row.id === id && row.charge_id === chargeId);
-}
-
 const TAP_MAX_NAMED_REFUNDS = 5;
+
+export function largestSuccess<T extends { status: string; amount: number | string }>(
+	copies: readonly T[],
+	currency: PaymentCurrency,
+): { copy: T; minor: number } | undefined {
+	let claimed: { copy: T; minor: number } | undefined;
+	for (const copy of copies) {
+		if (tapRefundState(copy.status) !== "succeeded") continue;
+		const minor = tapMinorOrNull(copy.amount, currency);
+		if (minor !== null && (claimed === undefined || minor > claimed.minor))
+			claimed = { copy, minor };
+	}
+	return claimed;
+}
 
 export function tapRefundIdPreview(ids: readonly string[]): string {
 	const named = ids.slice(0, TAP_MAX_NAMED_REFUNDS).join(", ");
@@ -1438,16 +1352,10 @@ function chargeRefundSummaryMinor(
 	const summary = charge.refunds?.summary;
 	if (summary === null || typeof summary !== "object" || Array.isArray(summary)) return undefined;
 	const field = (key: string): unknown => (summary as Record<string, unknown>)[key];
-	const minor = (value: unknown): number | undefined => {
-		if (typeof value !== "number" && typeof value !== "string") return undefined;
-		try {
-			return tapAmountToMinor(value, currency);
-		} catch {
-			return undefined;
-		}
-	};
+	const minor = (value: unknown): number | null =>
+		typeof value === "number" || typeof value === "string" ? tapMinorOrNull(value, currency) : null;
 	const refunded = minor(field("refund_amount"));
-	if (refunded === undefined || refunded < 0 || refunded > totalMinor) return undefined;
+	if (refunded === null || refunded < 0 || refunded > totalMinor) return undefined;
 	const stated = field("charge_amount");
 	if (stated !== undefined && stated !== null && minor(stated) !== totalMinor) return undefined;
 	const count = field("refunded_count");
@@ -1468,7 +1376,6 @@ function summaryReason(
 	return "the charge's refund summary reports more refunded than the refunds this read identifies";
 }
 
-// Diagnostics only: nothing about the payer or the merchant's references.
 function tapObservedRaw(charge: TapCharge, liveMode: boolean | undefined): Record<string, unknown> {
 	const own = (charge.refunds?.refund ?? []).filter(
 		(refund) =>
@@ -1493,7 +1400,6 @@ function tapObservedRaw(charge: TapCharge, liveMode: boolean | undefined): Recor
 	}) as Record<string, unknown>;
 }
 
-// Diagnostics only: never the `reason`, references, metadata or the payer's identity.
 export function tapRefundRaw(refund: TapRefund): Record<string, unknown> {
 	return scrubDiagnosticDeep({
 		id: refund.id,
@@ -1511,23 +1417,12 @@ function isFawryCharge(charge: TapCharge): boolean {
 	return charge.source?.id === TAP_FAWRY_SOURCE_ID || method === "FAWRY";
 }
 
-// An authorization's VOID is a documented release. Tap lists a charge's VOID as a failed payment,
-// so it is `declined`: a synthesized void would reuse the capture's payment ID.
-function chargeOutcome(native: CanonicalStatus, object: "charge" | "authorize"): CanonicalStatus {
-	return native === "voided" && object === "charge" ? "declined" : native;
-}
-
 const UNRESOLVED_OUTCOME_STATUSES: ReadonlySet<string> = new Set([
 	"TIMEDOUT",
 	"TIMED_OUT",
 	"UNKNOWN",
 ]);
 
-function isUnresolvedOutcome(charge: TapCharge): boolean {
-	return UNRESOLVED_OUTCOME_STATUSES.has(normalizeTapStatus(charge.status));
-}
-
-/** The method a card token funding the charge names (`card` or `mada`), else undefined. */
 export function tapTokenMethod(charge: Pick<TapCharge, "source">): "card" | "mada" | undefined {
 	const source = charge.source;
 	const id = source?.id?.trim();
@@ -1541,12 +1436,10 @@ export function tapTokenMethod(charge: Pick<TapCharge, "source">): "card" | "mad
 	return method === "MADA" ? "mada" : undefined;
 }
 
-function isTapTokenFundedCard(charge: Pick<TapCharge, "source">): boolean {
-	return tapTokenMethod(charge) !== undefined;
-}
-
 function isCardSourceCharge(charge: TapCharge): boolean {
-	return charge.source?.id?.trim() === TAP_METHOD_SOURCES.card || isTapTokenFundedCard(charge);
+	return (
+		charge.source?.id?.trim() === TAP_METHOD_SOURCES.card || tapTokenMethod(charge) !== undefined
+	);
 }
 
 function hasActionablePage(charge: TapCharge): boolean {
@@ -1556,7 +1449,6 @@ function hasActionablePage(charge: TapCharge): boolean {
 	return native === IN_PROGRESS_STATUS && isFawryCharge(charge);
 }
 
-// The clock check keeps a lagging read from handing out a dead link.
 function payableCheckoutUrl(
 	charge: TapCharge,
 	status: CanonicalStatus,
@@ -1577,7 +1469,6 @@ export function fromTapCharge(
 	options: FromTapChargeOptions = {},
 ): PaymentOrderState {
 	const object = tapSignedObject(charge);
-	// The whole ID becomes the capture's operation ID, so it must be well-formed.
 	if ((object !== "charge" && object !== "authorize") || !isTapNativeId(charge.id)) {
 		throw errors.provider(
 			`${String(charge.id)} is not a charge or authorization (object ${JSON.stringify(charge.object)})`,
@@ -1587,11 +1478,13 @@ export function fromTapCharge(
 	const currency = requireTapCurrency(charge.currency);
 	const totalMinor = tapAmountToMinor(charge.amount, currency);
 	const reported = tapChargeStatusToCanonical(charge.status);
-	const native = chargeOutcome(reported, object);
+	// Tap reports a failed charge as VOID; only an authorization's VOID releases money.
+	const native = reported === "voided" && object === "charge" ? "declined" : reported;
 	// A captured authorization is not a capture: capturing one creates a new `chg_` charge.
 	const isCapturedCharge = native === "fully_captured" && object === "charge";
 	const capturedMinor = isCapturedCharge ? totalMinor : 0;
 	const mapping = refundOperations(charge, currency, discoveredRefunds, options);
+	const unexplainedMinor = unexplainedRefundMinor(mapping);
 	const {
 		operations: refunds,
 		withheld,
@@ -1614,14 +1507,13 @@ export function fromTapCharge(
 			: []),
 	];
 	const marked = markedRefundIds(mapping);
-	// Blocks refunds and voids until every named refund is read again and its evidence accounted for.
 	const discrepancy = (message: string) =>
 		errors.discrepancy(message, {
 			body: charge,
 			refundIds: marked,
 			evidence,
 			voidIds,
-			unexplained: unreadableMoney(mapping),
+			unexplained: unexplainedMinor > 0 ? { refundMinor: unexplainedMinor } : {},
 		});
 	const [duplicate] = mapping.duplicates;
 	if (duplicate !== undefined || unreadable.duplicated) {
@@ -1634,9 +1526,10 @@ export function fromTapCharge(
 	if ((marked.length > 0 || unreadable.embedded > 0) && !isCapturedCharge) {
 		throw discrepancy(`charge ${charge.id} has refunds but is ${charge.status}`);
 	}
-	let refundedMinor = unexplainedRefundMinor(mapping);
+	let settledIdentified = 0;
 	for (const refund of refunds)
-		if (refund.state === "succeeded") refundedMinor += refund.amountMinor;
+		if (refund.state === "succeeded") settledIdentified += refund.amountMinor;
+	const refundedMinor = unexplainedMinor + settledIdentified;
 	// A refund one copy reports succeeded is money Tap says moved, even while it is kept reserved.
 	let claimedTotal = refundedMinor;
 	for (const amount of claimedMinor.values()) claimedTotal += amount;
@@ -1659,7 +1552,6 @@ export function fromTapCharge(
 	const requestKey = charge.reference?.idempotent?.trim();
 	const operations: PaymentMoneyOperation[] = [];
 	if (isCapturedCharge) {
-		// The capture is the charge itself, so it belongs to the request that created the charge.
 		operations.push({
 			id: charge.id,
 			kind: "captured",
@@ -1672,23 +1564,17 @@ export function fromTapCharge(
 		operations.push({ id: charge.id, kind: "voided", amountMinor: totalMinor, currency });
 	}
 	operations.push(...refunds);
-	// Timed-out and unknown outcomes stay `new`, but the reason (801, 901) is kept.
 	const failureReason =
-		FAILURE_STATUSES.has(native) || isUnresolvedOutcome(charge)
+		FAILURE_STATUSES.has(native) ||
+		UNRESOLVED_OUTCOME_STATUSES.has(normalizeTapStatus(charge.status))
 			? tapResponseText(charge.response)
 			: undefined;
 	const orderReferenceId = charge.reference?.order?.trim();
 	const expiresAt = tapCheckoutExpiresAt(charge, options.requestedExpiryMinutes);
 	const checkoutUrl = payableCheckoutUrl(charge, status, expiresAt, options.now?.() ?? new Date());
 	const paymentMethod = tapPaymentMethodDetails(charge);
-	// The charge is the payment once money moved or is held; a charge-level VOID moved nothing.
 	const providerPaymentId =
 		isCapturedCharge || native === "authorised" || native === "voided" ? charge.id : undefined;
-	// Withheld entries, unreadable claims, opposite finals and an unexplained summary are a `gap`;
-	// disagreeing pending states are `scope`; a capped history is `limit`.
-	let settledIdentified = 0;
-	for (const refund of refunds)
-		if (refund.state === "succeeded") settledIdentified += refund.amountMinor;
 	const limited =
 		options.historyLimit !== undefined &&
 		!(isCapturedCharge && capturedMinor > 0 && settledIdentified >= capturedMinor);
@@ -1764,7 +1650,6 @@ export function toTapCanonicalEvents(
 ): PaymentWebhookEvent[] {
 	const payload = tapWebhookProjection(delivery, merchantId);
 	const object = tapSignedObject(payload);
-	// Another merchant's charge or refund emits no money event; a re-fetch of the order decides.
 	if (object !== null && isTapForeignMarked(payload)) {
 		const orderId = object === "refund" ? payload.charge_id : payload.id;
 		return isTapNativeId(orderId, "charge") || isTapNativeId(orderId, "authorize")
@@ -1820,6 +1705,15 @@ export function toTapCanonicalEvents(
 		raw: payload,
 	};
 	const status = normalizeTapStatus(charge.status);
+	if (status === "VOID" && object === "authorize")
+		return [
+			{
+				kind: "voided",
+				...common,
+				voidId: charge.id,
+				amountMinor: tapAmountToMinor(charge.amount, state.totalAmount.currency),
+			},
+		];
 	switch (status) {
 		case "CAPTURED": {
 			if (object === "authorize") return [{ kind: "updated", ...common }];
@@ -1851,6 +1745,7 @@ export function toTapCanonicalEvents(
 		case "FAILED":
 		case "DECLINED":
 		case "RESTRICTED":
+		case "VOID":
 			return [
 				{
 					kind: "declined",
@@ -1864,25 +1759,6 @@ export function toTapCanonicalEvents(
 		case "CANCELLED":
 		case "CANCELED":
 			return [{ kind: "canceled", ...common }];
-		case "VOID":
-			// A charge-level VOID is a failed charge, not a reversal.
-			if (object === "charge") {
-				return [
-					{
-						kind: "declined",
-						...common,
-						...(state.failureReason ? { reason: state.failureReason } : {}),
-					},
-				];
-			}
-			return [
-				{
-					kind: "voided",
-					...common,
-					voidId: charge.id,
-					amountMinor: tapAmountToMinor(charge.amount, state.totalAmount.currency),
-				},
-			];
 		default:
 			return [{ kind: "updated", ...common, status: state.status }];
 	}

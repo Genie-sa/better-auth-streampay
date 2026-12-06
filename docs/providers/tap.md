@@ -741,9 +741,10 @@ With `TapOptions.merchantId` set, the adapter checks `merchant.id` (a string or 
 - 3DS result fields (ECI, protocol version, transaction status, directory-server and ACS transaction
   IDs) are kept on purpose. They cannot authenticate another payment and they let support match a
   disputed charge with Tap and the issuer.
-- An exception's body goes through `tapDiagnosticPayload`, which also redacts URLs and credentials in
-  references and metadata. `PaymentOrderState.raw` is a minimal copy: the charge's IDs, object,
-  status, amount, currency and mode, and each embedded refund's ID, status, amount and currency.
+- An exception's body goes through `errors.diagnostic` (the `sanitizeTapPayload` rules, then
+  `scrubDiagnosticDeep`), which also redacts URLs and credentials in references and metadata.
+  `PaymentOrderState.raw` is a minimal copy: the charge's IDs, object, status, amount, currency and
+  mode, and each embedded refund's ID, status, amount and currency.
 - Every outward diagnostic (log lines, error messages, transport messages) redacts URLs,
   credentials, emails, GCC mobile numbers and IP addresses. A network failure gets a fixed message,
   and its `cause` keeps only the error name, a system code and a `timedOut` flag. A schema failure

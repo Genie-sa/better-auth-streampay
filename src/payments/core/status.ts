@@ -1,3 +1,5 @@
+import { isOneOf } from "./guards";
+
 export const CANONICAL_STATUSES = [
 	"new",
 	"approved",
@@ -14,12 +16,8 @@ export const CANONICAL_STATUSES = [
 	"closed",
 ] as const;
 export type CanonicalStatus = (typeof CANONICAL_STATUSES)[number];
-export const isCanonicalStatus = (s: string): s is CanonicalStatus => {
-	for (const status of CANONICAL_STATUSES) {
-		if (status === s) return true;
-	}
-	return false;
-};
+export const isCanonicalStatus = (s: string): s is CanonicalStatus =>
+	isOneOf(s, CANONICAL_STATUSES);
 export const APPROVED_STATUSES: ReadonlySet<CanonicalStatus> = new Set(["approved", "authorised"]);
 /** Final for the order lifecycle, but not sinks: `fully_refunded` and `closed` can still take refunds. */
 export const TERMINAL_STATUSES: ReadonlySet<CanonicalStatus> = new Set([
@@ -30,21 +28,22 @@ export const TERMINAL_STATUSES: ReadonlySet<CanonicalStatus> = new Set([
 	"voided",
 	"closed",
 ]);
-export interface PartialFullDerivationContext {
+interface PartialFullDerivationContext {
 	totalAmountMinor: number | null;
 	cumulativeMinor?: number | null;
 }
+function isFull(ctx: PartialFullDerivationContext): boolean {
+	return (
+		ctx.totalAmountMinor != null &&
+		ctx.cumulativeMinor != null &&
+		ctx.cumulativeMinor >= ctx.totalAmountMinor
+	);
+}
 export function deriveCapturedStatus(ctx: PartialFullDerivationContext): CanonicalStatus {
-	if (ctx.totalAmountMinor == null || ctx.cumulativeMinor == null) {
-		return "partially_captured";
-	}
-	return ctx.cumulativeMinor >= ctx.totalAmountMinor ? "fully_captured" : "partially_captured";
+	return isFull(ctx) ? "fully_captured" : "partially_captured";
 }
 export function deriveRefundedStatus(ctx: PartialFullDerivationContext): CanonicalStatus {
-	if (ctx.totalAmountMinor == null || ctx.cumulativeMinor == null) {
-		return "partially_refunded";
-	}
-	return ctx.cumulativeMinor >= ctx.totalAmountMinor ? "fully_refunded" : "partially_refunded";
+	return isFull(ctx) ? "fully_refunded" : "partially_refunded";
 }
 interface OrderBalances {
 	amountMinor: number;
@@ -68,7 +67,6 @@ export function statusFromBalances(
 			totalAmountMinor: balances.amountMinor - balances.canceled,
 			cumulativeMinor: balances.captured,
 		});
-	// `updated` carries no money evidence of its own, so it never implies an authorisation.
 	return native;
 }
 const STATUS_TRANSITIONS: Readonly<Record<CanonicalStatus, ReadonlySet<CanonicalStatus>>> = {
@@ -117,8 +115,7 @@ const STATUS_TRANSITIONS: Readonly<Record<CanonicalStatus, ReadonlySet<Canonical
 	]),
 	fully_captured: new Set(["partially_refunded", "fully_refunded", "voided", "closed"]),
 	partially_refunded: new Set(["fully_refunded", "closed"]),
-	// Verified money outranks a failure status: a retried invoice or a payment completed at expiry
-	// still reads as paid.
+	// Verified money outranks a failure status: a retried invoice still reads as paid.
 	declined: new Set([
 		"authorised",
 		"partially_captured",

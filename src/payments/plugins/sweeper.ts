@@ -14,11 +14,10 @@ import { recoverOperatorHold, recoverRefundCommand } from "./refund-command";
 import { EPOCH, moneyWork, needsReconcile, OPEN_STATUSES, reconcileBackoffMs } from "./schedule";
 
 export interface ReconcilePendingOptions {
-	/** Most orders re-read, and most orders whose callbacks are drained, in one run. */
 	limit?: number;
 	/** An order is re-read once its work has been due, untouched, for this long. */
 	staleAfterMinutes?: number;
-	/** Open checkouts older than this are re-read weekly. Refunds and commands are never slowed. */
+	/** Open checkouts older than this are re-read weekly; refunds and commands are never slowed. */
 	maxAgeDays?: number;
 }
 
@@ -26,11 +25,9 @@ export interface ReconcilePendingResult {
 	checked: number;
 	changed: number;
 	failed: Array<{ orderReferenceId: string; error: string }>;
-	/** Money commands the run settled or left unresolved. */
 	commands: { settled: number; unresolved: number };
 	/** Commands tied only by a merchant reference that is no longer unique. */
 	unproven: number;
-	/** Callback delivery, which needs no provider read. */
 	callbacks: { orders: number; delivered: number; failed: number };
 }
 
@@ -43,11 +40,10 @@ interface SweepDeps {
 	options: PaymentOptions;
 }
 
-/** The scheduled pass: neither provider guarantees a webhook for every change. */
-export async function reconcilePending(
+async function reconcilePending(
 	ctx: GenericEndpointContext,
 	deps: SweepDeps,
-	settings: ReconcilePendingOptions = {},
+	settings: ReconcilePendingOptions,
 ): Promise<ReconcilePendingResult> {
 	const limit = settings.limit ?? DEFAULTS.limit;
 	const now = Date.now();
@@ -81,8 +77,6 @@ export async function reconcilePending(
 		result.checked++;
 		const changed = await sweepOrder(ctx, deps, provider, order, result);
 		if (changed) result.changed++;
-		// Decided against the row the parking write sees, so a command or refund that appeared
-		// meanwhile keeps the normal schedule.
 		await reschedule(ctx, order, (latest) =>
 			!changed && isAgedCheckout(latest, now, maxAgeMs)
 				? { parkUntil: now + PARK_MS }
@@ -96,7 +90,6 @@ export async function reconcilePending(
 	return result;
 }
 
-/** Each step runs even when an earlier one failed, since they need different provider calls. */
 async function sweepOrder(
 	ctx: GenericEndpointContext,
 	deps: SweepDeps,
@@ -110,6 +103,11 @@ async function sweepOrder(
 			orderReferenceId: order.orderReferenceId,
 			error: errorMessage(error),
 		});
+	const reread = async (fallback: OrderRecord) =>
+		(await ctx.context.adapter.findOne<OrderRecord>({
+			model: ORDER_MODEL,
+			where: [{ field: "id", value: order.id }],
+		})) ?? fallback;
 	let latest = order;
 	if (order.providerOrderId) {
 		try {
@@ -124,11 +122,7 @@ async function sweepOrder(
 			latest = reconciled.order;
 		} catch (error) {
 			fail(error);
-			latest =
-				(await ctx.context.adapter.findOne<OrderRecord>({
-					model: ORDER_MODEL,
-					where: [{ field: "id", value: order.id }],
-				})) ?? order;
+			latest = await reread(order);
 		}
 	}
 	const before = moneyWork(order);
@@ -151,7 +145,6 @@ async function sweepOrder(
 	];
 	let recovered = false;
 	for (const recover of recoveries) {
-		// A void or cancel settles only from a verified read, which already ran.
 		if (!recover) {
 			result.commands.unresolved++;
 			continue;
@@ -169,12 +162,7 @@ async function sweepOrder(
 			fail(error);
 		}
 	}
-	const final = recovered
-		? ((await ctx.context.adapter.findOne<OrderRecord>({
-				model: ORDER_MODEL,
-				where: [{ field: "id", value: order.id }],
-			})) ?? latest)
-		: latest;
+	const final = recovered ? await reread(latest) : latest;
 	result.unproven += readCommands(final.moneyCommands).filter(
 		(entry) => entry.state === "completed" && entry.unproven === true,
 	).length;

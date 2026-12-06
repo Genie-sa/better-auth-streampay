@@ -7,7 +7,7 @@ export const WEBHOOK_EVENT_MODEL = "gccPaymentWebhookEvent";
 
 const MAX_ATTEMPTS = 3;
 
-export class OrderStoreConflictError extends Error {
+class OrderStoreConflictError extends Error {
 	readonly model = ORDER_MODEL;
 	constructor(message: string) {
 		super(message);
@@ -15,7 +15,7 @@ export class OrderStoreConflictError extends Error {
 	}
 }
 
-export class OrderStoreMissingError extends Error {
+class OrderStoreMissingError extends Error {
 	readonly model = ORDER_MODEL;
 	constructor(message: string) {
 		super(message);
@@ -29,11 +29,10 @@ interface Versioned {
 }
 
 export type OrderWhere = () => Where[];
-export type OrderUpdatePayload = Record<string, unknown>;
 
-export interface MutateResult<Row> {
+interface MutateResult<Row> {
 	previous: Row;
-	applied: OrderUpdatePayload;
+	applied: Record<string, unknown>;
 }
 
 export function mutatedRow<Row>(result: MutateResult<Row>): Row {
@@ -95,10 +94,9 @@ export async function mutateOrder<Row extends Versioned>(
 	);
 }
 
-export type InsertUniqueResult<Row> = { won: true; row: Row } | { won: false; row: Row | null };
+type InsertUniqueResult<Row> = { won: true; row: Row } | { won: false; row: Row | null };
 
-// Adapters that do not enforce uniqueness (the memory adapter) are handled by reading the key back:
-// the oldest row wins and a losing duplicate deletes itself.
+// Without a unique constraint (the memory adapter), the oldest row wins and a losing duplicate deletes itself.
 export async function insertUnique<Row extends { id: string }>(
 	ctx: GenericEndpointContext,
 	model: string,

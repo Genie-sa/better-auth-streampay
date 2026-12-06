@@ -29,7 +29,6 @@ import type {
 import { type AbsoluteUrl, isAbsoluteUrl } from "../core/url";
 import type { MapUserToCustomer, PaymentEngine, PaymentOptions } from "../plugin-types";
 import {
-	type CheckoutAttempt,
 	claimUncertainCheckout,
 	createTimeFacts,
 	discardRejectedCheckout,
@@ -38,7 +37,6 @@ import {
 	recordCheckoutResult,
 	releaseCheckoutClaim,
 	reserveCheckoutOrder,
-	type SavedCheckoutResult,
 	whileHoldingCheckoutClaim,
 } from "./checkout-attempt";
 import {
@@ -50,8 +48,8 @@ import {
 	RETURN_TOKEN_PATTERN,
 	returnTokenFor,
 } from "./command-input";
-import { commitBlock, type EvidencePlan, evidencePlan } from "./commit";
-import { applyObservedOrder } from "./observation";
+import { type EvidencePlan, type EvidenceWriter, openEvidence } from "./commit";
+import type { CheckoutAttempt, SavedCheckoutResult } from "./journals";
 import {
 	balances,
 	isDeadCheckout,
@@ -78,6 +76,7 @@ import {
 	moneySchema,
 	orderItemSchema,
 	paymentMethodSchema,
+	requireProvider,
 } from "./shared";
 import { isDiscrepancy } from "./validate";
 
@@ -106,7 +105,7 @@ const checkoutBodySchema: PublicSchema<CheckoutBodyInput, ParsedCheckoutBody> = 
 	...Object.fromEntries(SERVER_ONLY_FIELDS.map((field) => [field, z.unknown().optional()])),
 });
 
-/** What the browser may send. The price and destinations come from `resolveCheckout`. */
+/** What the browser may send; `resolveCheckout` sets the price and destinations. */
 export interface CheckoutBody {
 	provider: string;
 	orderReferenceId?: string;
@@ -165,7 +164,7 @@ export interface ResolvedCheckout {
 	items?: PaymentOrderItem[];
 	metadata?: Record<string, string>;
 	orderReferenceId?: string;
-	/** Server-trusted payer details. They override `mapUserToCustomer` and the browser's. */
+	/** Overrides `mapUserToCustomer` and the browser's payer details. */
 	customer?: PaymentCustomer;
 	locale?: PaymentLocale;
 	allowedMethods?: PaymentMethod[];
@@ -174,7 +173,7 @@ export interface ResolvedCheckout {
 	failureUrl?: string;
 	cancelUrl?: string;
 	pendingUrl?: string;
-	/** Trusted data the selected adapter interprets. Never echoed to the browser. */
+	/** Trusted data the selected adapter interprets; never echoed to the browser. */
 	providerData?: unknown;
 }
 
@@ -204,7 +203,6 @@ export interface CheckoutCreatedContext {
 		status: CanonicalStatus;
 		expiresAt?: Date;
 	};
-	/** The provider checkout was found again after its create response was lost. */
 	recovered: boolean;
 	user: User;
 	orderReferenceId: string;
@@ -230,22 +228,19 @@ export interface AcceptPartialPaymentContext {
 }
 
 export interface CheckoutSubpluginOptions {
-	/** Required. Prices the checkout on the server from the browser's input. */
 	resolveCheckout: (ctx: ResolveCheckoutContext) => Promise<ResolvedCheckout> | ResolvedCheckout;
-	/** Default destinations after the verified return. Relative paths resolve against `baseURL`. */
+	/** Default destinations after the verified return, relative to `baseURL`. */
 	successUrl?: string;
 	failureUrl?: string;
 	cancelUrl?: string;
-	/** Where a payer goes while the payment is still payable or in progress. */
 	pendingUrl?: string;
-	/** Extra exact origins (beyond `baseURL` and the configured URLs) redirects may target. */
 	trustedRedirectOrigins?: string[];
-	/** Lets anonymous-plugin users check out. A session is always required: orders are owner-scoped. */
+	/** Lets anonymous-plugin users check out; a session is still required. */
 	allowAnonymousUsers?: boolean;
 	generateOrderReferenceId?: () => string;
-	/** Runs once after the checkout is recorded (recovered ones too). Retried until it returns. */
+	/** Runs once per recorded checkout, recovered ones included, and is retried until it returns. */
 	onCheckoutCreated?: (ctx: CheckoutCreatedContext) => Promise<void> | void;
-	/** Treats an underpaid payment as completed. By default the payer gets `code=UNDERPAID`. */
+	/** Treats an underpaid payment as completed; by default the payer gets `code=UNDERPAID`. */
 	acceptPartialPayment?:
 		| boolean
 		| ((ctx: AcceptPartialPaymentContext) => boolean | Promise<boolean>);
@@ -274,7 +269,7 @@ class RedirectPolicy {
 		private readonly baseURL: string,
 	) {}
 
-	/** Exact origins a Location header may point at. Never derived from the request's Host. */
+	/** Never derived from the request's Host. */
 	allowedOrigins(): Set<string> {
 		const origins = new Set<string>();
 		const candidates = [
@@ -336,20 +331,6 @@ function requireSessionUser(
 	return session.user;
 }
 
-function requireProvider(
-	providers: Record<string, PaymentProvider>,
-	providerId: string,
-): PaymentProvider {
-	const provider = Object.hasOwn(providers, providerId) ? providers[providerId] : undefined;
-	if (!provider) {
-		throw new APIError("BAD_REQUEST", {
-			message: `${PAYMENT_ERROR_CODES.PROVIDER_NOT_CONFIGURED.message}: \`${providerId}\``,
-			code: "PROVIDER_NOT_CONFIGURED",
-		});
-	}
-	return provider;
-}
-
 function rejectUntrustedClientFields(body: Record<string, unknown>): void {
 	const supplied = SERVER_ONLY_FIELDS.filter((field) => body[field] !== undefined);
 	if (supplied.length === 0) return;
@@ -369,7 +350,6 @@ export function defaultCustomer(user: User): PaymentCustomer {
 	});
 }
 
-/** Later sources override earlier ones per field: the browser fills gaps but never overrides the server. */
 async function resolveCustomer(
 	mapUserToCustomer: MapUserToCustomer | undefined,
 	user: User,
@@ -475,7 +455,7 @@ const CLOSED_STATUSES: ReadonlySet<string> = new Set<ClosedCheckoutStatus>([
 	"closed",
 ]);
 
-/** Checkout answer: `payable` has a `checkoutUrl`; `pending` means poll; `closed` needs a new reference. */
+/** `payable` has a `checkoutUrl`; `pending` means poll; `closed` needs a new reference. */
 export type CheckoutResponse =
 	| (CheckoutResponseBase & { outcome: "payable"; checkoutUrl: AbsoluteUrl })
 	| (CheckoutResponseBase & { outcome: "paid"; underpaid?: true })
@@ -534,7 +514,6 @@ function uncertainConflict(message: string): APIError {
 	return new APIError("CONFLICT", { code: "CHECKOUT_CONFLICT", message });
 }
 
-/** Never the plugin's own return route, and never past the earliest expiry any read reported. */
 function payableUrl(
 	ctx: GenericEndpointContext,
 	provider: PaymentProvider,
@@ -683,7 +662,6 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 			}
 		}
 
-		/** A response that is not plainly payable is verified by reconciliation before use. */
 		async function recordCreated(
 			ctx: GenericEndpointContext,
 			provider: PaymentProvider,
@@ -692,16 +670,14 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 			owned: CheckoutAttempt,
 			result: PaymentCheckoutResult,
 			recovered: boolean,
-			plan: EvidencePlan,
+			writer: EvidenceWriter,
 		): Promise<CheckoutState & { attempt: CheckoutAttempt }> {
 			const saved = savedFromResult(result);
-			const recorded = await recordCheckoutResult(ctx, engine, provider, row, hash, owned, {
+			const recorded = await recordCheckoutResult(ctx, row, hash, owned, {
 				result: recovered ? { ...saved, recovered: true } : saved,
 				facts: createTimeFacts(result.status),
-				// Booked under the plan taken before the request, so an older response never restores a
-				// capture settled meanwhile.
 				observed: result.order,
-				plan,
+				writer,
 			});
 			const url =
 				result.status === "new" ? payableUrl(ctx, provider, result, result.expiresAt) : undefined;
@@ -710,7 +686,6 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 			return { ...read, attempt: recorded.attempt };
 		}
 
-		/** Recovers a lost create without ever making a second checkout outside provider idempotency. */
 		async function recoverCheckout(
 			ctx: GenericEndpointContext,
 			provider: PaymentProvider,
@@ -721,19 +696,16 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 			const { row, attempt: owned } = await claimUncertainCheckout(ctx, uncertain, hash);
 			try {
 				const found = await findLostCheckout(ctx, provider, row, owned.startedAt);
-				// Checked after the last awaited step: the replay is sent right after, synchronously.
-				if (
-					found.kind === "unresolved" &&
-					replayWindowOpen(provider.capabilities.replayableCreateWindowMs, owned.startedAt)
-				) {
-					const plan = evidencePlan(row);
+				if (found.kind === "unresolved") {
+					// Checked after the last await: the replay is sent right after, synchronously.
+					if (!replayWindowOpen(provider.capabilities.replayableCreateWindowMs, owned.startedAt))
+						throw uncertainConflict(`Checkout outcome is uncertain: ${found.reason}`);
+					const writer = openEvidence(ctx, { engine, provider }, orderById(row.id), row);
 					const result = await sendCreate(ctx, provider, row, owned, hash, request, "replay");
-					return await recordCreated(ctx, provider, row, hash, owned, result, true, plan);
+					return await recordCreated(ctx, provider, row, hash, owned, result, true, writer);
 				}
-				if (found.kind === "unresolved")
-					throw uncertainConflict(`Checkout outcome is uncertain: ${found.reason}`);
 				const candidate = found.remote;
-				const recorded = await recordCheckoutResult(ctx, engine, provider, row, hash, owned, {
+				const recorded = await recordCheckoutResult(ctx, row, hash, owned, {
 					result: {
 						providerOrderId: candidate.providerOrderId,
 						providerCheckoutId: candidate.providerOrderId,
@@ -741,11 +713,11 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 						...(candidate.expiresAt ? { expiresAt: candidate.expiresAt } : {}),
 						recovered: true,
 					},
-					plan: found.plan,
+					writer: found.writer,
 				});
 				const read = await readCheckout(ctx, provider, recorded.row, candidate.providerOrderId, {
 					snapshot: candidate,
-					plan: found.plan,
+					plan: found.writer.plan,
 				});
 				return { ...read, attempt: recorded.attempt };
 			} catch (error) {
@@ -758,40 +730,26 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 			}
 		}
 
-		/** Identity only: reference, amount and currency are shared with anything made for the order. */
 		async function findLostCheckout(
 			ctx: GenericEndpointContext,
 			provider: PaymentProvider,
 			row: OrderRecord,
 			startedAt: number | undefined,
 		): Promise<
-			| { kind: "found"; remote: PaymentOrderState; plan: EvidencePlan }
+			| { kind: "found"; remote: PaymentOrderState; writer: EvidenceWriter }
 			| { kind: "unresolved"; reason: string }
 		> {
 			const logger = ctx.context.logger;
 			const requestKey = checkoutRequestKey(row);
-			// Taken before the read or search, so whatever the recovery books commits under it.
-			const plan = evidencePlan(row);
+			const writer = openEvidence(ctx, { engine, provider }, orderById(row.id), row);
 			if (row.providerOrderId) {
 				let remote: PaymentOrderState;
 				try {
 					remote = await provider.fetchOrder(row.providerOrderId, { logger });
 				} catch (error) {
-					// A discrepancy on the bound provider order is this order's: its evidence holds a block
-					// before the conflict answers.
-					if (isDiscrepancy(error))
-						await commitBlock(ctx, { engine, provider }, orderById(row.id), error, {}, plan);
+					if (isDiscrepancy(error)) await writer.block(error);
 					const attached = observedOrderOf(error);
-					if (attached)
-						await applyObservedOrder(
-							ctx,
-							engine,
-							provider,
-							orderById(row.id),
-							attached,
-							false,
-							plan,
-						);
+					if (attached) await writer.apply(attached);
 					throw uncertainConflict(
 						`Checkout outcome is uncertain and could not be verified yet; retry later (${errorMessage(error)})`,
 					);
@@ -803,7 +761,7 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 					throw uncertainConflict(
 						"The provider checkout bound to this order does not match its request; an operator must resolve it",
 					);
-				return { kind: "found", remote, plan };
+				return { kind: "found", remote, writer };
 			}
 			if (!provider.findCheckoutsByReference)
 				return { kind: "unresolved", reason: "no provider checkout was found yet; retry later" };
@@ -832,7 +790,7 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 					"Several provider checkouts carry this order's request key; an operator must resolve it",
 				);
 			const [remote] = exact;
-			if (remote) return { kind: "found", remote, plan };
+			if (remote) return { kind: "found", remote, writer };
 			return {
 				kind: "unresolved",
 				reason:
@@ -854,12 +812,8 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 			const result = attempt.result;
 			if (!result || attempt.hooked || !attempt.processingToken) return row;
 			try {
-				if (
-					checkoutOptions.onCheckoutCreated &&
-					result.status !== "declined" &&
-					!isDeadCheckout(row)
-				) {
-					const hook = checkoutOptions.onCheckoutCreated;
+				const hook = checkoutOptions.onCheckoutCreated;
+				if (hook && result.status !== "declined" && !isDeadCheckout(row)) {
 					await whileHoldingCheckoutClaim(ctx, row, hash, attempt, async () =>
 						hook({
 							...hookContext,
@@ -895,7 +849,6 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 			}
 		}
 
-		/** A replay reads the provider again: the hosted page is a bearer link and is never stored. */
 		async function answerExisting(
 			ctx: GenericEndpointContext,
 			provider: PaymentProvider,
@@ -962,7 +915,6 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 
 		const PARTIAL_DECISIONS = 3;
 
-		/** A policy may run while money moves, so the row is re-read and the decision retaken. */
 		async function decidePayment(
 			ctx: GenericEndpointContext,
 			initial: OrderRecord,
@@ -1035,8 +987,7 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 				ctx.context.logger.warn("gcc-payments: a return named another provider order; ignoring it");
 				return fallback;
 			}
-			// A checkout that ended unpaid is read anyway: a capture the payer just made supersedes the
-			// end.
+			// A checkout that ended unpaid is read anyway: a capture the payer just made supersedes it.
 			if (
 				provider &&
 				order.providerOrderId &&
@@ -1062,7 +1013,6 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 				}
 			}
 			await deliverCallbacksQuietly(ctx, engine, order);
-			// A reversal committed while callbacks or the partial-payment policy ran decides the answer.
 			const decided = await decidePayment(ctx, await reloadOrder(ctx, order));
 			order = decided.order;
 			const status = order.status;
@@ -1176,31 +1126,34 @@ export const checkout = (checkoutOptions: CheckoutSubpluginOptions) => {
 					if (reservation.kind === "replay" || reservation.kind === "resume") {
 						answer = await answerExisting(ctx, provider, reservation, hookContext, hash);
 					} else {
-						const recorded =
-							reservation.kind === "created"
-								? await (async () => {
-										const plan = evidencePlan(reservation.row);
-										const created = await sendCreate(
-											ctx,
-											provider,
-											reservation.row,
-											reservation.attempt,
-											hash,
-											request,
-											"initial",
-										);
-										return recordCreated(
-											ctx,
-											provider,
-											reservation.row,
-											hash,
-											reservation.attempt,
-											created,
-											false,
-											plan,
-										);
-									})()
-								: await recoverCheckout(ctx, provider, reservation.row, hash, request);
+						let recorded: CheckoutState & { attempt: CheckoutAttempt };
+						if (reservation.kind === "created") {
+							const writer = openEvidence(
+								ctx,
+								{ engine, provider },
+								orderById(reservation.row.id),
+								reservation.row,
+							);
+							const created = await sendCreate(
+								ctx,
+								provider,
+								reservation.row,
+								reservation.attempt,
+								hash,
+								request,
+								"initial",
+							);
+							recorded = await recordCreated(
+								ctx,
+								provider,
+								reservation.row,
+								hash,
+								reservation.attempt,
+								created,
+								false,
+								writer,
+							);
+						} else recorded = await recoverCheckout(ctx, provider, reservation.row, hash, request);
 						const row = await deliverCreatedHook(
 							ctx,
 							hookContext,

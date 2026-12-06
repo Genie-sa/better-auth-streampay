@@ -14,13 +14,10 @@ import { MoyasarClient, moyasarNextPage } from "./client";
 import { moyasarWebhookEnvelopeSchema, moyasarWebhookVerificationDataSchema } from "./schemas";
 import type { MoyasarWebhook } from "./types";
 
-/** Header Moyasar sets to the webhook's shared secret on every delivery (sandbox-verified). */
-export const MOYASAR_SECRET_HEADER = "x-event-secret";
-/** Header carrying the event ID, equal to the body `id`. Retries reuse it. */
-export const MOYASAR_EVENT_ID_HEADER = "x-event-id";
+const MOYASAR_SECRET_HEADER = "x-event-secret";
+const MOYASAR_EVENT_ID_HEADER = "x-event-id";
 export const MOYASAR_WEBHOOK_VERIFICATION_EVENT = "webhook_verification";
 
-/** The events the payments engine consumes. */
 export const MOYASAR_ORDER_WEBHOOK_EVENTS = [
 	"payment_paid",
 	"payment_failed",
@@ -47,25 +44,22 @@ export function moyasarSecretsEqual(received: string, expected: string): boolean
 }
 
 export interface MoyasarWebhookVerifyConfig {
-	/** The `shared_secret` the webhook was registered with. */
 	secret: string;
 	/** `false` for `sk_test_`, `true` for `sk_live_`; a mismatched `live` flag is rejected. */
 	live?: boolean;
 }
 
-export interface MoyasarHandshakeCode {
+interface MoyasarHandshakeCode {
 	webhookId: string;
 	code: string;
 }
 
-export type MoyasarWebhookVerification =
+type MoyasarWebhookVerification =
 	| {
 			ok: true;
-			/** The minimal projection (`moyasarWebhookProjection`): safe to persist. */
 			payload: Record<string, unknown>;
 			deliveryId: string;
 			eventType: string;
-			/** Present only for `webhook_verification` deliveries. Never persist it. */
 			handshake?: MoyasarHandshakeCode;
 	  }
 	| { ok: false; reason: string };
@@ -125,7 +119,6 @@ export function verifyMoyasarWebhook(
 	};
 }
 
-/** Reads the verification code the engine hands back from `verifyWebhook`'s `handshake` field. */
 export function readMoyasarHandshakeCode(value: unknown): MoyasarHandshakeCode | undefined {
 	if (!isRecord(value)) return undefined;
 	const { webhookId, code } = value;
@@ -134,11 +127,9 @@ export function readMoyasarHandshakeCode(value: unknown): MoyasarHandshakeCode |
 		: undefined;
 }
 
-export interface MoyasarHandshakeOptions {
+interface MoyasarHandshakeOptions {
 	client: Pick<MoyasarClient, "verifyWebhookEndpoint">;
-	/** The code from this request's `verifyWebhook` result; never persisted. */
 	handshake: MoyasarHandshakeCode | undefined;
-	/** When false the event is still swallowed, but the code must be posted back by hand. */
 	autoVerify: boolean;
 	logger?: Pick<ProviderLogger, "info" | "warn">;
 }
@@ -189,7 +180,6 @@ export async function handleMoyasarWebhookHandshake(
 }
 
 export interface EnsureMoyasarWebhookOptions {
-	/** Public HTTPS URL of the engine's Moyasar webhook endpoint. */
 	url: string;
 	/** The shared secret Moyasar echoes in `X-Event-Secret`; the provider's `webhookSecret`. */
 	sharedSecret: string;
@@ -199,15 +189,12 @@ export interface EnsureMoyasarWebhookOptions {
 	recreate?: boolean;
 	/** How long a rotation waits for its webhook to verify before deleting (default 10 s). */
 	verificationTimeoutMs?: number;
-	/** Receives the duplicates a routine setup keeps, and a rotation that deletes nothing. */
 	logger?: Pick<ProviderLogger, "info" | "warn"> | undefined;
-	/** An existing client, or the options to build one. */
 	client?: MoyasarClient;
 	secretKey?: string;
 	baseUrl?: string;
 	fetch?: ProviderFetch;
 	timeoutMs?: number;
-	/** Test hooks. `now` is also the clock of the verification deadline. */
 	now?: () => Date;
 	sleep?: (ms: number) => Promise<void>;
 }
@@ -215,11 +202,8 @@ export interface EnsureMoyasarWebhookOptions {
 export interface EnsureMoyasarWebhookResult {
 	webhook: MoyasarWebhook;
 	action: "reused" | "created" | "recreated";
-	/** A reused, still-unverified webhook was asked to send a new verification event. */
 	verificationResent: boolean;
-	/** Same-URL webhooks this call deleted. Always empty for a routine setup. */
 	deleted: string[];
-	/** Same-URL webhooks this call kept besides `webhook`. */
 	retained: string[];
 }
 
@@ -234,10 +218,7 @@ function createdAtMs(webhook: MoyasarWebhook): number {
 	return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
 }
 
-/**
- * Registers the engine's webhook URL, safely under concurrent boots and rotations. A routine setup
- * never deletes; a rotation deletes old same-URL webhooks only after its new one verifies.
- */
+/** A routine setup never deletes; a rotation deletes old same-URL webhooks only after its new one verifies. */
 export async function ensureMoyasarWebhook(
 	options: EnsureMoyasarWebhookOptions,
 ): Promise<EnsureMoyasarWebhookResult> {
@@ -285,7 +266,6 @@ export async function ensureMoyasarWebhook(
 				await client.deleteWebhook(webhook.id);
 				deleted.push(webhook.id);
 			} catch (error) {
-				// A concurrent rotation already deleted it (404), so it is not kept.
 				if (isWebhookNotFound(error)) {
 					logger?.info(`moyasar: webhook ${webhook.id} was already deleted`);
 					deleted.push(webhook.id);
@@ -351,15 +331,7 @@ export async function ensureMoyasarWebhook(
 	}
 
 	const created = await create();
-	if (existing.length === 0) {
-		return {
-			webhook: created,
-			action: "created",
-			verificationResent: false,
-			deleted: [],
-			retained: [],
-		};
-	}
+	if (existing.length === 0) return kept(created, "created", false);
 	const deadline = now().getTime() + verificationTimeoutMs;
 	const polled =
 		created.verified === true
@@ -448,7 +420,6 @@ function isLastingReadFailure(error: unknown): boolean {
 	);
 }
 
-/** The first read comes before the first sleep, so any positive timeout checks at least once. */
 async function waitForVerification(
 	client: Pick<MoyasarClient, "getWebhook">,
 	webhookId: string,

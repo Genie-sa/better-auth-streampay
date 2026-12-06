@@ -1,8 +1,6 @@
 import { z } from "zod";
 import { tapCurrencyDecimals, tapPlainDecimal } from "./webhook";
 
-// Response schemas pass unknown fields through: Tap adds fields often.
-
 const tapAmountSchema = z.union([
 	z.number().finite().nonnegative(),
 	z.string().regex(/^\d+(\.\d+)?$/),
@@ -163,10 +161,8 @@ const tapCustomerRequestSchema = z.union([
 	}),
 ]);
 
-/** Tap rejects metadata keys of 250+ characters and values of 1000+ (errors 1127 / 1128). */
 export const tapMetadataSchema = z.record(z.string().min(1).max(249), z.string().max(999));
 
-// Tap refunds take three decimals only in BHD, KWD and OMR; other currencies take at most two.
 const THREE_DECIMAL_REFUND_CURRENCIES: ReadonlySet<string> = new Set(["BHD", "KWD", "OMR"]);
 
 /** The decimal places a charge request amount may carry in `currency` (its ISO 4217 exponent). */
@@ -262,12 +258,10 @@ export const tapCreateRefundRequestSchema = z
 		charge_id: z.string().min(1),
 		amount: z.number().finite().positive(),
 		currency: z.string().regex(/^[A-Z]{3}$/),
-		/** Mandatory on Tap: missing → 1156, 250+ characters → 1157. */
 		reason: z.string().min(1).max(249),
 		description: z.string().max(999).optional(),
 		reference: z
 			.object({
-				/** Sandbox-verified: more than 50 characters fails with an opaque 9999. */
 				merchant: z.string().min(1).max(50).optional(),
 				idempotent: z.string().min(1).optional(),
 			})
@@ -279,7 +273,6 @@ export const tapCreateRefundRequestSchema = z
 
 export const tapListRequestSchema = z
 	.object({
-		/** Unix milliseconds, at most 31 days apart (Tap error 1174). */
 		period: z
 			.object({
 				date: z.object({ from: z.number().int(), to: z.number().int() }),

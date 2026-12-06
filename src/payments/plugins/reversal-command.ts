@@ -19,13 +19,7 @@ import type {
 } from "../core/types";
 import type { PaymentEngine } from "../plugin-types";
 import type { AdminCancelResponse, AdminVoidResponse } from "./admin";
-import {
-	blockingDiscrepancies,
-	commitBlock,
-	type EvidencePlan,
-	evidencePatch,
-	evidencePlan,
-} from "./commit";
+import { type EvidenceWriter, openEvidence } from "./commit";
 import {
 	assertConsistent,
 	providerDiscrepancy,
@@ -37,16 +31,15 @@ import {
 	completedResult,
 	type MoneyCommand,
 	type OutcomeUnknownCode,
-	reportsAlreadyCanceled,
-	reportsAlreadyVoided,
 	type Settlement,
 } from "./money-command";
-import { applyObservedOrder, factsPatch, observedPatch, snapshotDiscovery } from "./observation";
+import { snapshotDiscovery } from "./observation";
 import { type OrderFact, type OrderRecord, orderById, orderMoney } from "./order";
 import { ORDER_MODEL } from "./order-store";
-import { reconcileOrder, snapshotFacts } from "./reconcile";
+import { reconcileOrder } from "./reconcile";
 import { needsReconcile } from "./schedule";
 import { badRequest } from "./shared";
+import { snapshotFacts } from "./snapshot";
 import { isDiscrepancy, voidAmountProblem } from "./validate";
 
 interface ReversalDeps {
@@ -79,20 +72,17 @@ export function mapProviderFailure(
 ): never {
 	if (error instanceof APIError) throw error;
 	const outcomeUnknown = uncertainCode !== code;
-	if (outcomeUnknown && isDiscrepancy(error)) {
-		ctx.context.logger.warn(
-			`gcc-payments: the ${operation} met provider money that does not add up: ${error.message}`,
-		);
-		const released = releasedOnRejection && isDefinitiveRejection(error);
-		throw providerDiscrepancy(latest, {
-			reason: error.message,
-			commandId: released ? undefined : commandId,
-		});
-	}
 	if (isDiscrepancy(error)) {
 		ctx.context.logger.warn(
 			`gcc-payments: the ${operation} met provider money that does not add up: ${error.message}`,
 		);
+		if (outcomeUnknown) {
+			const released = releasedOnRejection && isDefinitiveRejection(error);
+			throw providerDiscrepancy(latest, {
+				reason: error.message,
+				commandId: released ? undefined : commandId,
+			});
+		}
 		throw uncertain(code, `${PAYMENT_ERROR_CODES[code].message}: ${error.message}`);
 	}
 	const detail = errorMessage(error);
@@ -134,13 +124,17 @@ export function mapProviderFailure(
 	});
 }
 
+function reportsAlready(states: readonly string[]) {
+	return (error: unknown): boolean =>
+		error instanceof PaymentProviderError && error.reportsAlready(states);
+}
+
 function logUnknownOutcome(ctx: GenericEndpointContext, operation: string, detail: string): void {
 	ctx.context.logger.warn(
 		`gcc-payments: the ${operation} outcome is unknown; the command stays pending until it is verified: ${detail}`,
 	);
 }
 
-/** The order as stored now, after writes this request made. */
 export async function reload(
 	ctx: GenericEndpointContext,
 	order: OrderRecord,
@@ -191,7 +185,6 @@ function voidFacts(
 ): OrderFact[] {
 	const facts = snapshotFacts(order, remote);
 	if (!voided || remote.operations?.some((operation) => operation.kind === "voided")) return facts;
-	// The snapshot reports the void only through its status: use the provider's own void ID and amount.
 	const synthetic = facts.findIndex((fact) => fact.kind === "voided");
 	if (synthetic >= 0) facts.splice(synthetic, 1);
 	facts.push({
@@ -210,20 +203,17 @@ interface Reply {
 
 interface Read {
 	remote: PaymentOrderState;
-	plan: EvidencePlan;
+	writer: EvidenceWriter;
 }
 
-/** What makes a void differ from a cancel: its request, its verification and its facts. */
 interface Reversal<Response, Result extends { order?: PaymentOrderState | undefined }> {
 	operation: "void" | "cancel";
 	failedCode: PaymentErrorCode;
 	unknownCode: OutcomeUnknownCode;
 	recoverable: (error: unknown) => boolean;
 	request: () => Promise<OptionalProviderResult<Result>>;
-	replied: (result: Result | undefined, replyPlan: EvidencePlan) => Promise<Reply> | Reply;
-	/** Settles the command from the reply alone, without a verifying read. */
-	direct?: (reply: Reply, replyPlan: EvidencePlan) => Promise<Response | undefined>;
-	/** Why the verifying read does not prove the reversal; undefined when it does. */
+	replied: (result: Result | undefined, writer: EvidenceWriter) => Promise<Reply> | Reply;
+	direct?: (reply: Reply, writer: EvidenceWriter) => Promise<Response | undefined>;
 	verify: (remote: PaymentOrderState, reply: Reply | undefined) => string | undefined;
 	settlement: (
 		read: Read,
@@ -239,12 +229,11 @@ export function runVoid(
 	providerOrderId: string,
 	request: () => Promise<OptionalProviderResult<PaymentVoidResult>>,
 ): Promise<AdminVoidResponse> {
-	const { engine, provider } = deps;
 	return runReversal(ctx, deps, command, row, providerOrderId, {
 		operation: "void",
 		failedCode: "VOID_FAILED",
 		unknownCode: "VOID_OUTCOME_UNKNOWN",
-		recoverable: reportsAlreadyVoided,
+		recoverable: reportsAlready(["voided", "reversed"]),
 		request,
 		replied: (result) => ({
 			observed: result?.order,
@@ -256,8 +245,7 @@ export function runVoid(
 					}
 				: undefined,
 		}),
-		async direct(reply, replyPlan) {
-			// A void the reply verified (its ID and an amount the payment can hold) completes without a further read.
+		async direct(reply, writer) {
 			const direct = reply.confirmed
 				? verifiedVoid(reply.voided, orderMoney(row).captured || row.amountMinor)
 				: undefined;
@@ -265,30 +253,20 @@ export function runVoid(
 			const response = await command.settle(() => ({
 				response: { providerOrderId, status: "voided" as const, voidId: direct.id },
 				record: (completed) =>
-					observedPatch(
-						ctx,
-						engine,
-						provider,
-						completed,
-						reply.observed,
-						[{ kind: "voided", ...direct }],
-						{ plan: replyPlan },
-					).patch,
+					writer.observed(completed, reply.observed, [{ kind: "voided", ...direct }]).patch,
 			}));
 			await followUp(ctx, deps, row, providerOrderId, "void", "is recorded");
 			return response;
 		},
 		verify(remote, reply) {
-			// A reversal of nothing, a negative one or one larger than the payment leaves the command unresolved.
 			const bound = Math.max(remote.capturedAmountMinor, orderMoney(row).captured);
 			const problem = voidAmountProblem(reply?.voided?.amountMinor, bound || row.amountMinor);
 			if (problem) return `the void's reply cannot be verified: ${problem}`;
-			// Releasing the command on a stale read would let another command race a void that is still landing.
 			if (remote.status !== "voided")
 				return "the provider does not report the payment as voided yet";
 			return undefined;
 		},
-		settlement({ remote, plan }, reply) {
+		settlement({ remote, writer }, reply) {
 			const voidId =
 				reply?.voided?.id ??
 				remote.operations?.find((operation) => operation.kind === "voided")?.id;
@@ -296,15 +274,7 @@ export function runVoid(
 			return () => ({
 				response: { providerOrderId, status: "voided" as const, ...(voidId ? { voidId } : {}) },
 				record: (completed) =>
-					factsPatch(
-						ctx,
-						engine,
-						provider,
-						completed,
-						voidFacts(completed, remote, reply?.voided),
-						discovery,
-						plan,
-					),
+					writer.facts(completed, voidFacts(completed, remote, reply?.voided), discovery),
 			});
 		},
 	});
@@ -318,55 +288,34 @@ export function runCancel(
 	providerOrderId: string,
 	request: () => Promise<OptionalProviderResult<PaymentCancelCheckoutResult>>,
 ): Promise<AdminCancelResponse> {
-	const { engine, provider } = deps;
 	return runReversal(ctx, deps, command, row, providerOrderId, {
 		operation: "cancel",
 		failedCode: "CANCEL_FAILED",
 		unknownCode: "CANCEL_OUTCOME_UNKNOWN",
-		recoverable: reportsAlreadyCanceled,
+		recoverable: reportsAlready(["canceled", "cancelled", "expired"]),
 		request,
-		async replied(result, replyPlan) {
+		async replied(result, writer) {
 			// Moyasar answers the cancel with the canceled invoice, which may already settle the command.
-			await applyObservedOrder(
-				ctx,
-				engine,
-				provider,
-				orderById(row.id),
-				result?.order,
-				false,
-				replyPlan,
-			);
+			await writer.apply(result?.order);
 			return {};
 		},
 		verify(remote) {
-			// A payment that won the race is a definite outcome too. A checkout still payable leaves the command unresolved.
 			return ["new", "approved", "updated"].includes(remote.status) &&
 				remote.capturedAmountMinor === 0
 				? "the provider still reports the checkout as payable"
 				: undefined;
 		},
-		settlement({ remote, plan }) {
+		settlement({ remote, writer }) {
 			const discovery = snapshotDiscovery(remote);
 			return (order) => {
-				const patch = evidencePatch(ctx, engine, provider, order, {
-					facts: snapshotFacts(order, remote),
-					plan,
-				});
+				const patch = writer.facts(order, snapshotFacts(order, remote));
 				const status = (
 					typeof patch?.status === "string" ? patch.status : order.status
 				) as CanonicalStatus;
 				return {
 					response: { providerOrderId, status },
 					record: (completed) =>
-						factsPatch(
-							ctx,
-							engine,
-							provider,
-							completed,
-							snapshotFacts(completed, remote),
-							discovery,
-							plan,
-						),
+						writer.facts(completed, snapshotFacts(completed, remote), discovery),
 				};
 			};
 		},
@@ -385,18 +334,17 @@ async function runReversal<
 	reversal: Reversal<Response, Result>,
 ): Promise<Response> {
 	const where = orderById(row.id);
-	const replyPlan = evidencePlan(row);
+	const replied = openEvidence(ctx, deps, where, row);
 	let reply: Reply | undefined;
 	if (!command.checked?.already) {
 		try {
-			// A reversal is safe to repeat: a pending one is sent again rather than guessed.
 			const result = await command.send(reversal.request, {
 				recoverable: reversal.recoverable,
 				idempotent: true,
 			});
 			if (result && result.providerOrderId !== providerOrderId)
 				throw new Error(`gcc-payments: ${reversal.operation} returned another provider order`);
-			reply = await reversal.replied(result || undefined, replyPlan);
+			reply = await reversal.replied(result || undefined, replied);
 		} catch (error) {
 			const done = await completedResult(ctx, where, command.entry, "id");
 			if (done) return done as Response;
@@ -414,18 +362,9 @@ async function runReversal<
 		}
 	}
 	const commandId = command.entry.id;
-	const direct = reply && (await reversal.direct?.(reply, replyPlan));
+	const direct = reply && (await reversal.direct?.(reply, replied));
 	if (direct) return direct;
-	await applyObservedOrder(
-		ctx,
-		deps.engine,
-		deps.provider,
-		where,
-		reply?.observed,
-		false,
-		replyPlan,
-	);
-	// A failed follow-up read is logged and never turns the settled outcome into an unknown one.
+	await replied.apply(reply?.observed);
 	const settled = await completedResult(ctx, where, command.entry, "id");
 	if (settled) {
 		await followUp(
@@ -448,7 +387,7 @@ async function runReversal<
 			commandId,
 		});
 	const settlement = reversal.settlement(read, reply);
-	return settleVerified(ctx, deps, row, commandId, read, () => command.settle(settlement));
+	return settleVerified(ctx, row, commandId, read, () => command.settle(settlement));
 }
 
 async function followUp(
@@ -477,28 +416,22 @@ async function readAfter(
 	reversal: Pick<Reversal<unknown, object>, "operation" | "unknownCode">,
 	entry: PendingCommand,
 ): Promise<Read | { settled: Record<string, unknown> }> {
-	const { engine, provider } = deps;
 	const commandId = entry.id;
 	const where = orderById(row.id);
-	// Taken before the verifying read, so a capture confirmed or decided while it is in flight is not restored.
-	const plan = evidencePlan(await reload(ctx, row));
+	const writer = openEvidence(ctx, deps, where, await reload(ctx, row));
 	try {
 		return {
-			remote: await provider.fetchOrder(providerOrderId, { logger: ctx.context.logger }),
-			plan,
+			remote: await deps.provider.fetchOrder(providerOrderId, { logger: ctx.context.logger }),
+			writer,
 		};
 	} catch (error) {
 		const attached = observedOrderOf(error);
-		if (isDiscrepancy(error)) {
-			await commitBlock(ctx, deps, where, error, {}, plan);
-			if (attached) await applyObservedOrder(ctx, engine, provider, where, attached, false, plan);
-			const done = await completedResult(ctx, where, entry, "id");
-			if (done) return { settled: done };
-			throw providerDiscrepancy(await reload(ctx, row), { reason: error.message, commandId });
-		}
-		if (attached) await applyObservedOrder(ctx, engine, provider, where, attached, false, plan);
+		if (isDiscrepancy(error)) await writer.block(error);
+		if (attached) await writer.apply(attached);
 		const done = await completedResult(ctx, where, entry, "id");
 		if (done) return { settled: done };
+		if (isDiscrepancy(error))
+			throw providerDiscrepancy(await reload(ctx, row), { reason: error.message, commandId });
 		logUnknownOutcome(
 			ctx,
 			reversal.operation,
@@ -516,16 +449,15 @@ async function readAfter(
 
 async function settleVerified<Response>(
 	ctx: GenericEndpointContext,
-	deps: ReversalDeps,
 	row: OrderRecord,
 	commandId: string,
 	read: Read,
 	settle: () => Promise<Response>,
 ): Promise<Response> {
-	const { remote, plan } = read;
+	const { remote, writer } = read;
 	const evidence = snapshotEvidence(row, remote, snapshotDiscovery(remote).incompleteRead);
 	try {
-		return await blockingDiscrepancies(ctx, deps, orderById(row.id), plan, settle, evidence);
+		return await writer.guard(settle, evidence);
 	} catch (error) {
 		if (isDiscrepancy(error))
 			throw providerDiscrepancy(await reload(ctx, row), { reason: error.message, commandId });
@@ -543,7 +475,7 @@ async function unresolvedAfterRead(
 ): Promise<never> {
 	try {
 		await reconcileOrder(ctx, deps.engine, deps.provider, row, providerOrderId, {
-			remote: { snapshot: read.remote, plan: read.plan },
+			remote: { snapshot: read.remote, plan: read.writer.plan },
 		});
 	} catch (error) {
 		ctx.context.logger.warn(

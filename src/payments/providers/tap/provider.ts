@@ -36,6 +36,8 @@ import {
 	type FromTapChargeOptions,
 	fromTapCharge,
 	fromTapRefund,
+	isFinalRefundState,
+	largestSuccess,
 	minorToTapAmount,
 	normalizeTapStatus,
 	parseTapRequestMoney,
@@ -50,13 +52,12 @@ import {
 	TAP_UNSUPPORTED_DEFAULT_SOURCES,
 	type TapCurrency,
 	type TapSourceMethod,
-	tapAmountToMinor,
 	tapCreatedAt,
-	tapCredibleEntry,
 	tapEmbeddedRefundConflict,
 	tapEmbeddedRefundContradiction,
 	tapEntryKeysAgree,
 	tapMethodOfSource,
+	tapMinorOrNull,
 	tapRefundIdPreview,
 	tapRefundRaw,
 	tapRefundState,
@@ -153,18 +154,14 @@ const UNSHOWN_SUCCESS =
 	"an earlier read of the charge showed it succeeded, the charge read last and the list do not show it, and no own read books it: the success is held as unexplained money";
 const OUTGROWN_SUCCESS =
 	"an earlier read of the charge showed it succeeded with more money than the charge read last, the list and its own read show: its copies contradict each other";
-/** Tap's largest list page. */
 const LIST_PAGE_SIZE = 50;
 // Tap's cursor restarts at the newest refund, so a longer history is read to this bound each call.
 const MAX_REFUND_LIST_PAGES = 20;
-// A checkout search reads every page of its period or fails as incomplete.
 const MAX_CHARGE_LIST_PAGES = 10;
 /** Tap lists at most 31 days at a time (1174); the reporting guide says 30, which is used. */
 const CHARGE_LIST_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-// Clock skew and in-flight slack; Tap's sandbox accepts a future `to`.
 const CHARGE_SEARCH_SKEW_MS = 60 * 60 * 1000;
 
-/** The `period.date` range of a checkout search, anchored on the first create request. */
 export function chargeSearchPeriod(
 	firstRequestedAt: string | undefined,
 	now: number,
@@ -183,7 +180,6 @@ export function chargeSearchPeriod(
 export const TAP_CAPABILITIES = {
 	partialRefund: true,
 	multipleRefunds: true,
-	// Same-amount partial refunds succeed (sandbox-verified); 1202 is handled inside `refund`.
 	manualCapture: false,
 	partialCapture: false,
 	void: false,
@@ -192,8 +188,7 @@ export const TAP_CAPABILITIES = {
 	refundNotificationUrl: true,
 	// `charge.refunds.refund[]` has no `reference.merchant`; only full refund objects carry it.
 	operationReferences: false,
-	// Tap echoes `reference.idempotent` on full refund reads (observed, not documented). A read
-	// without it leaves the lookup inconclusive; merchant references attribute nothing.
+	// Tap echoes `reference.idempotent` on full refund reads (observed, not documented).
 	refundsCarryRequestKey: true,
 	replayableCreateWindowMs: TAP_REPLAY_WINDOW_MS,
 	replayableRefundWindowMs: TAP_REPLAY_WINDOW_MS,
@@ -210,7 +205,6 @@ function isClientRefusal(error: unknown): error is PaymentProviderError {
 	);
 }
 
-// Unknown-object codes: 9997 with HTTP 400 (sandbox); 1113, 1115, 1143, 1144, 1159, 1160 (docs).
 const TAP_NOT_FOUND_CODES: ReadonlySet<string> = new Set([
 	"9997",
 	"1113",
@@ -227,7 +221,6 @@ function isNotFound(error: unknown): boolean {
 	return TAP_NOT_FOUND_CODES.has(error.providerCode);
 }
 
-// Tap answers an unknown refund ID with 9997 and HTTP 400, never a 404.
 const TAP_REFUND_NOT_FOUND_CODES: ReadonlySet<string> = new Set(["9997", "1159", "1160"]);
 
 function isUnknownRefund(error: unknown): boolean {
@@ -266,19 +259,10 @@ function nextCursor(
 	return { cursor: last };
 }
 
-function minorOrNull(amount: number | string, currency: PaymentRefundLookupRequest["currency"]) {
-	try {
-		return tapAmountToMinor(amount, currency);
-	} catch {
-		return null;
-	}
-}
-
 function isCapturedCharge(charge: TapCharge): boolean {
 	return normalizeTapStatus(charge.status) === "CAPTURED" && tapSignedObject(charge) === "charge";
 }
 
-// A mismatch is never credited: the caller throws a non-rejected identity error.
 function isTapObject(response: { id: string; object?: unknown }, id: string): boolean {
 	return response.id === id && tapSignedObject(response) === tapObjectFromId(id);
 }
@@ -289,12 +273,10 @@ function isRefundOf(refund: TapRefund, id: string, chargeId: string): boolean {
 	);
 }
 
-/** `unstated`: a merchant is configured and the object reports none. */
 type TapOwnership = "own" | "foreign" | "unstated";
 
 const ROTATION_MEMORY = 1000;
 
-// Rotates known-refund reads per charge. Freshness only: no proof rests on it.
 class KnownRefundRotation {
 	private readonly cursors = new Map<string, string>();
 
@@ -316,8 +298,6 @@ class KnownRefundRotation {
 	}
 }
 
-// Tap replays a reused `reference.idempotent` with the original charge whatever the new body says,
-// so a mada-only request can come back with an earlier `src_all` charge.
 function hostedSourceConflict(charge: TapCharge, requested: string): string | undefined {
 	if (requested === TAP_DEFAULT_SOURCE_ID) return undefined;
 	const tokenMethod = tapTokenMethod(charge);
@@ -337,26 +317,17 @@ type DetailRead =
 	| { kind: "body"; body: TapRefund; foreign?: string }
 	| { kind: "failed"; reason: string; notFound: boolean };
 
-// One read of a charge's refunds: each refund is read at most once per pass, failures included.
 interface RefundPass {
-	/** The charge read last: balances, the mapping and the final currency come from it alone. */
 	charge: TapCharge;
-	/** Every read of the charge: a key an earlier read stated stays a claim. */
 	charges: TapCharge[];
 	listing: RefundListing;
 	reads: Map<string, DetailRead>;
 	used: number;
-	/** Why the search cannot vouch for every refund; any one blocks completing a command. */
 	scanGaps: string[];
 }
 
 function newPass(charge: TapCharge, listing: RefundListing): RefundPass {
 	return { charge, charges: [charge], listing, reads: new Map(), used: 0, scanGaps: [] };
-}
-
-function rereadInto(pass: RefundPass, charge: TapCharge): void {
-	pass.charge = charge;
-	if (!pass.charges.includes(charge)) pass.charges.push(charge);
 }
 
 function passEntries(pass: RefundPass): TapEmbeddedRefund[] {
@@ -373,20 +344,15 @@ function withAttribution(
 	confirmed: ReadonlyMap<string, string>,
 ): PaymentOrderState {
 	if (order.operations === undefined) return order;
-	return { ...order, operations: order.operations.map((op) => attributed(op, confirmed)) };
+	const attributed = (op: PaymentMoneyOperation): PaymentMoneyOperation => {
+		if (op.kind !== "refunded" || op.requestKey === undefined) return op;
+		if (confirmed.get(op.id) === op.requestKey && op.disputed !== true)
+			return { ...op, requestKeyAttribution: "confirmed" };
+		return { ...op, requestKeyAttribution: "observed" };
+	};
+	return { ...order, operations: order.operations.map(attributed) };
 }
 
-function attributed(
-	operation: PaymentMoneyOperation,
-	confirmed: ReadonlyMap<string, string> = new Map(),
-): PaymentMoneyOperation {
-	if (operation.kind !== "refunded" || operation.requestKey === undefined) return operation;
-	if (confirmed.get(operation.id) === operation.requestKey && operation.disputed !== true)
-		return { ...operation, requestKeyAttribution: "confirmed" };
-	return { ...operation, requestKeyAttribution: "observed" };
-}
-
-// The public mappers mark every key observed; only verified boundaries call this.
 function confirmedOperation(operation: PaymentMoneyOperation): PaymentMoneyOperation {
 	if (operation.kind !== "refunded" || operation.requestKey === undefined) return operation;
 	return { ...operation, requestKeyAttribution: "confirmed" };
@@ -395,7 +361,6 @@ function confirmedOperation(operation: PaymentMoneyOperation): PaymentMoneyOpera
 interface FirstPage {
 	rows: readonly TapRefund[];
 	more: boolean;
-	/** `has_more` as sent: absent and explicit null compare as different. */
 	rawMore: boolean | null | undefined;
 }
 
@@ -405,20 +370,17 @@ interface RefundListing {
 	gap?: IncompleteNote;
 }
 
-// A search looks for one key, so its order stays incomplete and the plugin reads it itself.
 const SEARCH_ORDER_INCOMPLETE: IncompleteNote = {
 	reason: "read by a refund search for one request: the order's own read confirms the rest",
 	kind: "scope",
 };
 
-// A create response embeds the charge's refunds, but not those only the refund list shows.
 const CREATE_ORDER_INCOMPLETE: IncompleteNote = {
 	reason:
 		"read from the checkout's create response: refunds only the refund list shows are not in it",
 	kind: "scope",
 };
 
-// The state comes from the order's choice among every checked copy; all else stays `operation`'s.
 function withSelectedState(
 	operation: PaymentMoneyOperation,
 	order: PaymentOrderState | undefined,
@@ -450,8 +412,6 @@ function entriesOf(copies: readonly SourcedCopy[]): TapEmbeddedRefund[] {
 	return copies.flatMap((entry) => (entry.source === "entry" ? [entry.copy] : []));
 }
 
-// Key attribution: every copy that states a key is collected (`keyStatements`), then one pure
-// function decides each key (`decideKey`). No path filters copies on its own.
 type KeySource =
 	| "list"
 	| "list-repeat"
@@ -484,8 +444,6 @@ function statedKey(copy: TapRefund | TapEmbeddedRefund): string | undefined {
 	return key.trim();
 }
 
-// A copy that states a key makes its refund a claimant. Two usable claimants contest the key; a
-// doubtful one leaves it unresolved; only a single sound claimant owns it.
 function decideKey(statements: readonly KeyStatement[], key: string): KeyDecision {
 	const stating = statements.filter((statement) => statement.key === key);
 	const ids = [...new Set(stating.map((statement) => statement.id))].sort();
@@ -558,7 +516,6 @@ function decisionReason(
 	}
 }
 
-// Only the state may differ from the order's booking; anything else is inconclusive.
 function keyedConflict(
 	operation: PaymentMoneyOperation,
 	order: PaymentOrderState | undefined,
@@ -579,12 +536,11 @@ function keyedConflict(
 		return `refund ${operation.id} carries this request's key, but the order's copies of it show another amount`;
 	if (operation.requestKey !== undefined && booked.requestKey !== operation.requestKey)
 		return `refund ${operation.id} carries this request's key, but the order's copies of it dispute the key`;
-	// One command cannot have two outcomes, so another refund with the same key makes neither one.
 	const key = operation.requestKey;
 	const others =
 		key === undefined
 			? []
-			: (order?.operations ?? []).filter(
+			: (order.operations ?? []).filter(
 					(other) =>
 						other.kind === "refunded" && other.id !== operation.id && other.requestKey === key,
 				);
@@ -603,17 +559,13 @@ function movedForward(
 	return (
 		(before === "pending" || before === "unknown") &&
 		(after === "succeeded" || after === "failed") &&
-		minorOrNull(earlier.amount, currency) === minorOrNull(later.amount, currency)
+		tapMinorOrNull(earlier.amount, currency) === tapMinorOrNull(later.amount, currency)
 	);
-}
-
-function isTerminalRefundState(state: string): boolean {
-	return state === "succeeded" || state === "failed";
 }
 
 // States only move forward, so a final copy outranks pending ones; split finals settle nothing.
 function settledCopy<T extends { status: string }>(copies: readonly T[]): T | undefined {
-	const final = copies.filter((copy) => isTerminalRefundState(tapRefundState(copy.status)));
+	const final = copies.filter((copy) => isFinalRefundState(tapRefundState(copy.status)));
 	const [first] = final;
 	if (first === undefined) return undefined;
 	const state = tapRefundState(first.status);
@@ -626,38 +578,17 @@ function oppositeFinals(
 	currency: PaymentRefundLookupRequest["currency"],
 ): { copy: TapRefund | TapEmbeddedRefund; minor: number } | undefined {
 	if (!copies.some((copy) => tapRefundState(copy.status) === "failed")) return undefined;
-	let claimed: { copy: TapRefund | TapEmbeddedRefund; minor: number } | undefined;
-	for (const copy of copies) {
-		if (tapRefundState(copy.status) !== "succeeded") continue;
-		const minor = minorOrNull(copy.amount, currency);
-		if (minor === null) continue;
-		if (claimed === undefined || minor > claimed.minor) claimed = { copy, minor };
-	}
-	return claimed;
-}
-
-function largestSuccess(
-	copies: ReadonlyArray<TapRefund | TapEmbeddedRefund>,
-	currency: PaymentRefundLookupRequest["currency"],
-): number | undefined {
-	let largest: number | undefined;
-	for (const copy of copies) {
-		if (tapRefundState(copy.status) !== "succeeded") continue;
-		const minor = minorOrNull(copy.amount, currency);
-		if (minor !== null && (largest === undefined || minor > largest)) largest = minor;
-	}
-	return largest;
+	return largestSuccess(copies, currency);
 }
 
 function opposedBody(body: TapRefund, claimed: { copy: { amount: number | string } }): TapRefund {
 	return { ...body, status: "PENDING", amount: claimed.copy.amount };
 }
 
-// Copies that disagree on keys keep none: the reservation answers no command on a disputed key.
 function claimedBody(
 	rows: readonly TapRefund[],
 	claimed: { copy: TapRefund | TapEmbeddedRefund; minor: number },
-	entries: readonly TapEmbeddedRefund[] = [],
+	entries: readonly TapEmbeddedRefund[],
 ): TapRefund {
 	const own = rows.find((row) => row === claimed.copy) ?? rows[0];
 	if (own === undefined) throw new Error("tap: a claimed success needs a listed copy");
@@ -670,59 +601,32 @@ function claimedBody(
 function stateOnlyCopy(
 	rows: readonly TapRefund[],
 	currency: PaymentRefundLookupRequest["currency"],
-	entries?: readonly TapEmbeddedRefund[],
-	credible?: { rows: readonly TapRefund[]; entries: readonly TapEmbeddedRefund[] },
-	withMerchant = false,
-): { body: TapRefund; opposedMinor?: number } | undefined {
+	withMerchant: boolean,
+): { body: TapRefund } | undefined {
 	const [first] = rows;
 	if (first === undefined) return undefined;
-	// Opposite finals among credible copies reserve the largest success, whatever else differs.
-	if (credible !== undefined) {
-		const claim = oppositeFinals([...credible.rows, ...credible.entries], currency);
-		if (claim !== undefined)
-			return {
-				body: claimedBody(credible.rows, claim, credible.entries),
-				opposedMinor: claim.minor,
-			};
-	}
 	const stateless = (row: TapRefund) =>
 		refundCopySignature({ ...row, status: "" }, currency, withMerchant);
 	const signature = stateless(first);
 	if (!rows.every((row) => stateless(row) === signature)) return undefined;
-	const listedMinor = minorOrNull(first.amount, currency);
-	if (entries?.some((entry) => minorOrNull(entry.amount, currency) !== listedMinor))
-		return undefined;
-	const opposed = oppositeFinals([...rows, ...(entries ?? [])], currency);
-	if (opposed !== undefined) {
-		const body = opposedBody(first, opposed);
-		return {
-			body: (entries ?? []).every((entry) => tapEntryKeysAgree(entry, body))
-				? body
-				: withoutKeys(body),
-			opposedMinor: opposed.minor,
-		};
-	}
-	if (entries !== undefined) return undefined;
 	const settled = settledCopy(rows);
 	return settled === undefined ? undefined : { body: settled };
 }
 
-// The refund list and the charge's entries both lag a new refund, so finding nothing proves
-// nothing. Replaying the same `reference.idempotent` within 24 hours settles it.
 const UNMATCHED_REASON =
 	"no refund carries this request's key yet, and Tap's refund lists can lag a new refund";
 
 function refundCopySignature(
 	refund: TapRefund,
 	currency: PaymentRefundLookupRequest["currency"],
-	withMerchant = false,
+	withMerchant: boolean,
 ) {
 	return JSON.stringify([
 		refund.object ?? null,
 		refund.live_mode ?? null,
 		refund.charge_id,
 		refund.currency,
-		minorOrNull(refund.amount, currency),
+		tapMinorOrNull(refund.amount, currency),
 		normalizeTapStatus(refund.status),
 		refund.reference?.idempotent?.trim() ?? null,
 		refund.reference?.merchant?.trim() ?? null,
@@ -738,6 +642,13 @@ function keysAgree(rows: ReadonlyArray<Pick<TapRefund, "reference">>): boolean {
 		]);
 	const [first] = rows;
 	return first === undefined || rows.every((row) => keys(row) === keys(first));
+}
+
+function keysHold(copies: readonly SourcedCopy[], body: TapRefund): boolean {
+	return (
+		keysAgree([...listedOf(copies), body]) &&
+		entriesOf(copies).every((entry) => tapEntryKeysAgree(entry, body))
+	);
 }
 
 function withoutKeys(body: TapRefund): TapRefund {
@@ -827,14 +738,12 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		if (reported === undefined) return "unstated";
 		return reported === expectedMerchant ? "own" : "foreign";
 	};
-	// Discovery and the refund search share this test, so no path counts a row another ignores.
-	const credibleRowOf = (charge: TapCharge, row: TapRefund): boolean =>
-		tapSignedObject(row) === "refund" &&
-		row.charge_id === charge.id &&
-		row.currency === charge.currency &&
-		ownership(row) !== "foreign";
+	const entryConflict = (charge: TapCharge, entry: TapEmbeddedRefund): string | undefined =>
+		tapEmbeddedRefundConflict(entry, charge, client.liveMode) ??
+		tapEmbeddedRefundContradiction(entry, charge.currency) ??
+		(ownership(entry) === "foreign" ? "it reports another merchant" : undefined);
 	const credibleEntryOf = (charge: TapCharge, entry: TapEmbeddedRefund): boolean =>
-		tapCredibleEntry(entry, charge, client.liveMode, expectedMerchant);
+		entryConflict(charge, entry) === undefined;
 	const rowDoubt = (charge: TapCharge, row: TapRefund): string | undefined => {
 		if (row.charge_id !== charge.id) return "a list row that names another charge";
 		if (!isTapNativeId(row.id, "refund")) return "a list row whose ID is not a Tap refund ID";
@@ -843,12 +752,10 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		if (ownership(row) === "foreign") return "a list row that reports another merchant";
 		return undefined;
 	};
+
 	const entryDoubt = (charge: TapCharge, entry: TapEmbeddedRefund): string | undefined => {
 		if (!isTapNativeId(entry.id, "refund")) return "a charge entry whose ID is not a Tap refund ID";
-		const conflict =
-			tapEmbeddedRefundConflict(entry, charge, client.liveMode) ??
-			tapEmbeddedRefundContradiction(entry, charge.currency) ??
-			(ownership(entry) === "foreign" ? "it reports another merchant" : undefined);
+		const conflict = entryConflict(charge, entry);
 		return conflict === undefined ? undefined : `a charge entry that is not credible (${conflict})`;
 	};
 	const detailDoubt = (
@@ -859,7 +766,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		if (read.body.currency !== charge.currency) return "its own read, which is in another currency";
 		return undefined;
 	};
-	// Collected before anything is decided, so every path sees the same statements.
 	const keyStatements = (pass: RefundPass): KeyStatement[] => {
 		const { charge, listing } = pass;
 		const statements: KeyStatement[] = [];
@@ -893,13 +799,12 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		}
 		return statements;
 	};
-	// States may differ (they only move forward); everything a booking's identity rests on may not.
 	const copyContradiction = (pass: RefundPass, id: string): string | undefined => {
 		const { charge, listing } = pass;
 		const currency = charge.currency as PaymentRefundLookupRequest["currency"];
 		const amounts = new Set<number>();
 		const note = (amount: number | string) => {
-			const minor = minorOrNull(amount, currency);
+			const minor = tapMinorOrNull(amount, currency);
 			if (minor !== null) amounts.add(minor);
 		};
 		for (const row of [...listing.refunds, ...(listing.repeat ?? [])]) {
@@ -926,7 +831,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		}
 		return amounts.size > 1 ? "its copies show different amounts" : undefined;
 	};
-	// The lookup, a lost create's recovery and `applyKeyDecisions` all use this one verdict.
 	const completionVerdict = (
 		pass: RefundPass,
 		request: PaymentRefundLookupRequest,
@@ -977,7 +881,7 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			};
 		if (
 			detail.currency !== request.currency ||
-			minorOrNull(detail.amount, request.currency) !== request.amountMinor
+			tapMinorOrNull(detail.amount, request.currency) !== request.amountMinor
 		)
 			return {
 				ok: false,
@@ -993,7 +897,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		if (read?.kind !== "body" || detailDoubt(pass.charge, read) !== undefined) return false;
 		return statedKey(read.body) === key;
 	};
-	// A plain refresh reads no refund when indexes agree: it books money but confirms no key.
 	const confirmedKeys = (
 		pass: RefundPass,
 		bodies: readonly TapRefund[],
@@ -1010,7 +913,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		}
 		return confirmed;
 	};
-	// Runs on every path that books bodies, before any order or evidence is built.
 	const applyKeyDecisions = (
 		pass: RefundPass,
 		bodies: ReadonlyArray<Map<string, TapRefund>>,
@@ -1056,7 +958,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		}
 		return notes;
 	};
-	// At most once per pass: an attempted ID, failure included, answers from the pass.
 	const readDetail = async (pass: RefundPass, id: string): Promise<DetailRead | undefined> => {
 		const known = pass.reads.get(id);
 		if (known !== undefined) return known;
@@ -1084,56 +985,23 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 	const stateOf = (
 		charge: TapCharge,
 		discovered: readonly TapRefund[] = [],
-		extra: Pick<
-			FromTapChargeOptions,
-			| "requestedExpiryMinutes"
-			| "verifiedRefundIds"
-			| "withheldRefundIds"
-			| "attributableRefundIds"
-			| "undatedRefundIds"
-			| "opposedRefundClaims"
-			| "unidentifiedRefundClaims"
-			| "incomplete"
-			| "historyLimit"
-		> & {
+		extra: Omit<FromTapChargeOptions, "now" | "liveMode" | "merchantId"> & {
 			confirmedKeys?: ReadonlyMap<string, string>;
 		} = {},
-	) =>
-		withAttribution(
+	) => {
+		const { confirmedKeys = new Map(), ...options } = extra;
+		return withAttribution(
 			fromTapCharge(charge, discovered, {
-				...(expectedMerchant === undefined ? {} : { merchantId: expectedMerchant }),
-				...(extra.historyLimit === undefined ? {} : { historyLimit: extra.historyLimit }),
-				...(seams.now ? { now: seams.now } : {}),
+				...options,
+				merchantId: expectedMerchant,
 				liveMode: client.liveMode,
-				...(extra.requestedExpiryMinutes === undefined
-					? {}
-					: { requestedExpiryMinutes: extra.requestedExpiryMinutes }),
-				...(extra.verifiedRefundIds === undefined
-					? {}
-					: { verifiedRefundIds: extra.verifiedRefundIds }),
-				...(extra.withheldRefundIds === undefined
-					? {}
-					: { withheldRefundIds: extra.withheldRefundIds }),
-				...(extra.attributableRefundIds === undefined
-					? {}
-					: { attributableRefundIds: extra.attributableRefundIds }),
-				...(extra.opposedRefundClaims === undefined || extra.opposedRefundClaims.size === 0
-					? {}
-					: { opposedRefundClaims: extra.opposedRefundClaims }),
-				...(extra.unidentifiedRefundClaims === undefined ||
-				extra.unidentifiedRefundClaims.size === 0
-					? {}
-					: { unidentifiedRefundClaims: extra.unidentifiedRefundClaims }),
-				...(extra.undatedRefundIds === undefined
-					? {}
-					: { undatedRefundIds: extra.undatedRefundIds }),
-				...(extra.incomplete === undefined ? {} : { incomplete: extra.incomplete }),
+				...(seams.now ? { now: seams.now } : {}),
 			}),
-			extra.confirmedKeys ?? new Map(),
+			confirmedKeys,
 		);
+	};
 
 	async function readCharge(chargeId: string): Promise<TapCharge> {
-		// Refused locally and never quoted: the caller's value can be anything.
 		if (!isTapNativeId(chargeId, "charge") && !isTapNativeId(chargeId, "authorize"))
 			throw errors.rejected(
 				"INVALID_RESOURCE_ID",
@@ -1160,8 +1028,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		return charge;
 	}
 
-	// Pages share no snapshot, so a multi-page list rereads its first page (`rereadHead`); any change
-	// is a `gap`, which outranks the bound's `limit`.
 	async function listChargeRefunds(chargeId: string): Promise<RefundListing> {
 		const refunds: TapRefund[] = [];
 		const used = new Set<string>();
@@ -1221,7 +1087,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		};
 	}
 
-	// Unchanged: the same rows, order and `has_more` as sent; a truncated head is not confirmed.
 	async function rereadHead(
 		chargeId: string,
 		refunds: TapRefund[],
@@ -1289,45 +1154,29 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		if (entries === undefined) return undefined;
 		const conflict = embeddedConflict(entries, charge);
 		if (conflict !== undefined) return conflict;
-		const listedMinor = minorOrNull(first.amount, currency);
-		return entries.every((entry) => minorOrNull(entry.amount, currency) === listedMinor)
+		const listedMinor = tapMinorOrNull(first.amount, currency);
+		return entries.every((entry) => tapMinorOrNull(entry.amount, currency) === listedMinor)
 			? undefined
 			: "the charge lists it, but its listed copy has another amount";
 	}
 
-	// All copies of an ID are judged together, so the answer does not depend on their order.
 	function embeddedConflict(
 		entries: readonly TapEmbeddedRefund[],
 		charge: TapCharge,
 	): string | undefined {
 		for (const entry of entries) {
-			const conflict =
-				tapEmbeddedRefundConflict(entry, charge, client.liveMode) ??
-				tapEmbeddedRefundContradiction(entry, charge.currency) ??
-				(ownership(entry) === "foreign" ? "it reports another merchant" : undefined);
+			const conflict = entryConflict(charge, entry);
 			if (conflict !== undefined) return `the charge lists it, but ${conflict}`;
 		}
 		return undefined;
 	}
 
-	// A list-only row is booked only from its own read, unless the engine already books it in that
-	// state and amount. Contested copies settle through the refund's own read, or are withheld.
+	// A list-only row is booked only from its own read, unless the engine books it as listed.
 	async function discoverRefunds(
 		pass: RefundPass,
 		ctx: ProviderContext,
 		request?: PaymentRefundLookupRequest,
-	): Promise<{
-		refunds: TapRefund[];
-		verified: Set<string>;
-		withheld: Set<string>;
-		attributable: Set<string>;
-		undated: Set<string>;
-		opposed: Map<string, number>;
-		unidentified: Map<string, number>;
-		gaps: IncompleteNote[];
-		confirmed: Map<string, string>;
-		historyLimit?: string;
-	}> {
+	) {
 		const { charge } = pass;
 		const embedded = new Map<string, TapEmbeddedRefund[]>();
 		for (const entry of charge.refunds?.refund ?? []) {
@@ -1342,6 +1191,14 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		const gaps: IncompleteNote[] = [];
 		let historyLimit: string | undefined;
 		const warn = (message: string) => ctx.logger.warn(scrubDiagnosticText(message));
+		const note = (
+			reason: string,
+			kind: IncompleteNote["kind"] = "gap",
+			logged = `tap: ${reason}`,
+		) => {
+			warn(logged);
+			gaps.push({ reason, kind });
+		};
 		const leftOut = new Map<string, string[]>();
 		const leaveOut = (id: string, why: string): void => {
 			const ids = leftOut.get(why);
@@ -1358,11 +1215,10 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		const unidentified = new Map<string, number>();
 		const later = new Map<string, TapRefund[]>();
 		const superseded = new Map<string, TapRefund[]>();
-		const credibleRow = (row: TapRefund): boolean => credibleRowOf(charge, row);
+		// Only rows with a Tap refund ID reach this test.
+		const credibleRow = (row: TapRefund): boolean => rowDoubt(charge, row) === undefined;
 		const credibleEntry = (entry: TapEmbeddedRefund): boolean => credibleEntryOf(charge, entry);
-		// A foreign or wrong-currency entry names nothing, so it never names a list-only claim.
 		const identifiedByEntry = (id: string): boolean => (embedded.get(id) ?? []).some(credibleEntry);
-		// An earlier read's entry counts, so a reread never erases an earlier final state.
 		const comparableCopies = (id: string): SourcedCopy[] => [
 			...[...(copies.get(id) ?? []), ...(later.get(id) ?? []), ...(superseded.get(id) ?? [])]
 				.filter(credibleRow)
@@ -1386,28 +1242,19 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			}
 			return verifiedBodies.get(id) ?? adopt(id, outcome.body);
 		};
-		// A pending read beside a checked final copy lags it; opposite finals book pending.
 		const adopt = (id: string, fresh: TapRefund): TapRefund | undefined => {
 			if (fresh.currency !== charge.currency) {
 				warn(`tap: re-reading refund ${id} answered in another currency`);
 				return undefined;
 			}
 			const freshState = tapRefundState(fresh.status);
-			const freshMinor = minorOrNull(fresh.amount, currency);
+			const freshMinor = tapMinorOrNull(fresh.amount, currency);
 			const sourced = comparableCopies(id);
 			const comparable = sourced.map((entry) => entry.copy);
 			const contested = oppositeFinals([...comparable, fresh], currency);
 			if (contested !== undefined) {
-				// Keys only where every listed copy and the read agree; another key on an entry disputes
-				// them.
-				const listedCopies = listedOf(sourced);
-				const entryCopies = entriesOf(sourced);
 				const opposedRead = opposedBody(fresh, contested);
-				const body =
-					keysAgree([...listedCopies, fresh]) &&
-					entryCopies.every((entry) => tapEntryKeysAgree(entry, fresh))
-						? opposedRead
-						: withoutKeys(opposedRead);
+				const body = keysHold(sourced, fresh) ? opposedRead : withoutKeys(opposedRead);
 				verifiedBodies.set(id, body);
 				opposed.set(id, contested.minor);
 				return body;
@@ -1415,34 +1262,26 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			const contradicts = comparable.some(
 				(copy) =>
 					(tapRefundState(copy.status) !== freshState ||
-						minorOrNull(copy.amount, currency) !== freshMinor) &&
+						tapMinorOrNull(copy.amount, currency) !== freshMinor) &&
 					!movedForward(copy, fresh, currency),
 			);
 			const sameAmountSourced = sourced.filter(
-				(entry) => minorOrNull(entry.copy.amount, currency) === freshMinor,
+				(entry) => tapMinorOrNull(entry.copy.amount, currency) === freshMinor,
 			);
 			const sameAmount = sameAmountSourced.map((entry) => entry.copy);
-			const settled = isTerminalRefundState(freshState) ? undefined : settledCopy(sameAmount);
+			const settled = isFinalRefundState(freshState) ? undefined : settledCopy(sameAmount);
 			const selected = settled === undefined ? freshState : tapRefundState(settled.status);
-			const terminalSourced = isTerminalRefundState(selected)
+			const terminalSourced = isFinalRefundState(selected)
 				? sameAmountSourced.filter((entry) => tapRefundState(entry.copy.status) === selected)
 				: [];
-			const terminalSources = terminalSourced.map((entry) => entry.copy);
-			// Sorted by the source each copy came from, never by whether it carries `charge_id`.
-			const listedSources = listedOf(terminalSourced);
-			const entriesAgree = entriesOf(terminalSourced).every((entry) =>
-				tapEntryKeysAgree(entry, fresh),
-			);
-			// A read that supplies its own final state keeps its keys unless a same-state copy disputes
-			// them.
-			const keysHold =
+			const keep =
 				settled === undefined
-					? terminalSources.every((copy) => tapEntryKeysAgree(copy, fresh))
-					: keysAgree([...listedSources, fresh]) && entriesAgree;
+					? terminalSourced.every((entry) => tapEntryKeysAgree(entry.copy, fresh))
+					: keysHold(terminalSourced, fresh);
 			const stated = settled === undefined ? fresh : { ...fresh, status: settled.status };
-			const body = keysHold ? stated : withoutKeys(stated);
+			const body = keep ? stated : withoutKeys(stated);
 			verifiedBodies.set(id, body);
-			if (contradicts || !keysHold) changed.push(id);
+			if (contradicts || !keep) changed.push(id);
 			return body;
 		};
 		let plan: string[] = [];
@@ -1451,7 +1290,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		const mayRead = (id: string): boolean =>
 			pass.reads.has(id) ||
 			(pass.used < MAX_REFUND_READS && (granted.has(id) || !plan.includes(id)));
-		// Recorded before the read: every attempt moves the cursor, a failed one included.
 		const readTurn = (id: string) => {
 			const at = plan.indexOf(id);
 			if (at > cursor) {
@@ -1460,7 +1298,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			}
 			return read(id);
 		};
-		// A required read that failed is a scan gap: nothing confirmed may rest on the pass.
 		const unexamined = (id: string, denied: boolean): void =>
 			scanGap(
 				pass,
@@ -1479,28 +1316,21 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 				return;
 			} else unexamined(id, false);
 			// Only for an identified refund: a list-only ID's claim is held as unexplained money.
-			if (
-				settled?.opposedMinor !== undefined &&
-				!identifiedByEntry(id) &&
-				!ctx.knownRefunds?.has(id)
-			) {
-				leaveOut(id, `${reason}; ${UNIDENTIFIED_OPPOSED}`);
-				unidentified.set(id, Math.max(unidentified.get(id) ?? 0, settled.opposedMinor));
-				return;
-			}
 			if (settled?.opposedMinor !== undefined) {
-				listedBodies.set(id, settled.body);
-				opposed.set(id, settled.opposedMinor);
-				return;
-			}
-			// A settled state the pass does not corroborate is never booked from the list alone.
-			if (settled !== undefined && !identifiedByEntry(id) && !corroborated(settled.body)) {
-				leaveOut(id, reason);
+				if (!identifiedByEntry(id) && !ctx.knownRefunds?.has(id)) {
+					leaveOut(id, `${reason}; ${UNIDENTIFIED_OPPOSED}`);
+					unidentified.set(id, Math.max(unidentified.get(id) ?? 0, settled.opposedMinor));
+				} else {
+					listedBodies.set(id, settled.body);
+					opposed.set(id, settled.opposedMinor);
+				}
 				return;
 			}
 			if (settled !== undefined && !identifiedByEntry(id)) {
-				listedBodies.set(id, settled.body);
-				disputedStates.push(id);
+				if (corroborated(settled.body)) {
+					listedBodies.set(id, settled.body);
+					disputedStates.push(id);
+				} else leaveOut(id, reason);
 				return;
 			}
 			if (embedded.has(id)) {
@@ -1528,7 +1358,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			if (rows) rows.push(refund);
 			else copies.set(refund.id, [refund]);
 		}
-		// A copy that only moved its state forward stands for the row; any other change contests it.
 		for (const refund of listed.repeat ?? []) {
 			if (!isTapNativeId(refund.id, "refund")) {
 				if (unreadableRows.some((row) => row.id === refund.id)) unreadableRows.push(refund);
@@ -1555,18 +1384,14 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		for (const [id, outcome] of pass.reads)
 			if (isTapNativeId(id, "refund") && outcome.kind === "body" && outcome.foreign === undefined)
 				adopt(id, outcome.body);
-		const known = (row: TapRefund | undefined): boolean => {
-			const hint = row === undefined ? undefined : ctx.knownRefunds?.get(row.id);
+		const corroborated = (row: TapRefund): boolean => {
+			const hint = ctx.knownRefunds?.get(row.id);
 			return (
 				hint !== undefined &&
-				row !== undefined &&
 				hint.state === tapRefundState(row.status) &&
-				hint.amountMinor === minorOrNull(row.amount, currency)
+				hint.amountMinor === tapMinorOrNull(row.amount, currency)
 			);
 		};
-		// A refund total proves an amount, never which refund carries it: list-only rows need a read.
-		const corroborated = (row: TapRefund): boolean => known(row);
-		// One read plan per pass: every needed GET shares the budget in one rotation per charge.
 		const wantsRead = (id: string, rows: readonly TapRefund[]): boolean => {
 			if (verifiedBodies.has(id) || pass.reads.has(id)) return false;
 			const entries = embedded.get(id);
@@ -1636,31 +1461,23 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			}
 			const conflict = listedRefundConflict(rows, entries, charge);
 			if (conflict !== undefined) {
-				const credible = {
-					rows: rows.filter(credibleRow),
-					entries: (entries ?? []).filter(credibleEntry),
-				};
-				const credibleClaim =
-					credible.rows.length > 0
-						? oppositeFinals([...credible.rows, ...credible.entries], currency)
+				const credibleRows = rows.filter(credibleRow);
+				const credibleEntries = (entries ?? []).filter(credibleEntry);
+				const claim =
+					credibleRows.length > 0
+						? oppositeFinals([...credibleRows, ...credibleEntries], currency)
 						: undefined;
 				await resolve(
 					id,
 					conflict,
-					credibleClaim !== undefined
+					claim !== undefined
 						? {
-								body: claimedBody(credible.rows, credibleClaim, credible.entries),
-								opposedMinor: credibleClaim.minor,
+								body: claimedBody(credibleRows, claim, credibleEntries),
+								opposedMinor: claim.minor,
 							}
-						: entries === undefined
-							? rows.every(credibleRow)
-								? stateOnlyCopy(rows, currency, undefined, credible, owned)
-								: credible.rows.length > 0
-									? stateOnlyCopy(credible.rows, currency, [], credible, owned)
-									: undefined
-							: embeddedConflict(entries, charge) === undefined && rows.every(credibleRow)
-								? stateOnlyCopy(rows, currency, entries, credible, owned)
-								: undefined,
+						: entries === undefined && rows.every(credibleRow)
+							? stateOnlyCopy(rows, currency, owned)
+							: undefined,
 				);
 				continue;
 			}
@@ -1675,17 +1492,9 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 					else if (await readTurn(id)) continue;
 					else unexamined(id, false);
 				}
-				const claim = differs
-					? oppositeFinals(
-							[...rows.filter(credibleRow), ...entries.filter(credibleEntry)],
-							currency,
-						)
-					: undefined;
+				const claim = differs ? oppositeFinals([...rows, ...entries], currency) : undefined;
 				if (claim !== undefined) {
-					listedBodies.set(
-						id,
-						claimedBody(rows.filter(credibleRow), claim, entries.filter(credibleEntry)),
-					);
+					listedBodies.set(id, claimedBody(rows, claim, entries));
 					opposed.set(id, claim.minor);
 					continue;
 				}
@@ -1704,8 +1513,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			const conflict = embeddedConflict(entries, charge);
 			if (conflict !== undefined) await resolve(id, conflict);
 		}
-		// A known refund the indexes omit is read on its own: a newer refund can reach them first. An
-		// unread one is a `limit`; a failed read is a `gap`.
 		const unreadKnown: string[] = [];
 		const notFoundKnown: string[] = [];
 		if (listed.gap === undefined) {
@@ -1717,8 +1524,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 					continue;
 				}
 				if (await readTurn(id)) continue;
-				// Tap's indexes and record agree it does not exist: complete, and the engine holds the
-				// order.
 				if (missing.has(id)) notFoundKnown.push(id);
 				else leaveOut(id, "a refund already recorded that the list omits could not be read");
 			}
@@ -1727,26 +1532,23 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			warn(
 				`tap: ${tapRefundIdPreview(notFoundKnown)} already recorded ${notFoundKnown.length === 1 ? "is" : "are"} unknown to Tap: the charge's refunds no longer show ${notFoundKnown.length === 1 ? "it" : "them"}`,
 			);
-		if (changed.length > 0) {
-			const gap = `${tapRefundIdPreview(changed)} changed between reads: ${changed.length === 1 ? "its" : "their"} own read contradicts the listed or embedded copy`;
-			warn(`tap: ${gap}`);
-			gaps.push({ reason: gap, kind: "gap" });
-		}
-		if (disputedStates.length > 0) {
-			const gap = `${tapRefundIdPreview(disputedStates)} booked in the final state a listed copy shows: the listed copies disagree on the state, and no individual read settled it`;
-			warn(`tap: ${gap}`);
-			gaps.push({ reason: gap, kind: "gap" });
-		}
+		if (changed.length > 0)
+			note(
+				`${tapRefundIdPreview(changed)} changed between reads: ${changed.length === 1 ? "its" : "their"} own read contradicts the listed or embedded copy`,
+			);
+		if (disputedStates.length > 0)
+			note(
+				`${tapRefundIdPreview(disputedStates)} booked in the final state a listed copy shows: the listed copies disagree on the state, and no individual read settled it`,
+			);
 		for (const [why, ids] of leftOut) {
 			const gap = `${tapRefundIdPreview(ids)} ${ids.length === 1 ? "was" : "were"} left out: ${why}`;
-			warn(`tap: ignoring discovered ${gap}`);
-			gaps.push({ reason: gap, kind: "gap" });
+			note(gap, "gap", `tap: ignoring discovered ${gap}`);
 		}
-		if (unreadKnown.length > 0) {
-			const bound = `${tapRefundIdPreview(unreadKnown)} already recorded that the list omits ${unreadKnown.length === 1 ? "was" : "were"} not read: the read budget of ${MAX_REFUND_READS} refund reads ran out`;
-			warn(`tap: ${bound}`);
-			gaps.push({ reason: bound, kind: "limit" });
-		}
+		if (unreadKnown.length > 0)
+			note(
+				`${tapRefundIdPreview(unreadKnown)} already recorded that the list omits ${unreadKnown.length === 1 ? "was" : "were"} not read: the read budget of ${MAX_REFUND_READS} refund reads ran out`,
+				"limit",
+			);
 		// Recorded before any key is decided: an unread refund may carry any key.
 		if (listed.gap !== undefined) scanGap(pass, listed.gap.reason);
 		for (const [why, ids] of leftOut)
@@ -1775,8 +1577,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 				pass,
 				`${tapRefundIdPreview([...unlistedUnread].sort())} on the charge but not on the list ${unlistedUnread.size === 1 ? "was" : "were"} not read on ${unlistedUnread.size === 1 ? "its" : "their"} own`,
 			);
-		// Opposite finals across every ID the pass saw, booked once, pending and disputed at the
-		// largest success; with no read booking it, the claim is held as unexplained money.
 		const seenIds = new Set<string>([
 			...verifiedBodies.keys(),
 			...listedBodies.keys(),
@@ -1809,13 +1609,12 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 						? largestSuccess(
 								sourced.map((entry) => entry.copy),
 								currency,
-							)
+							)?.minor
 						: undefined;
 				if (success !== undefined && !opposed.has(id) && !unidentified.has(id)) {
 					unidentified.set(id, success);
 					unshown.push(id);
 				} else if (success === undefined && !opposed.has(id) && !unidentified.has(id)) {
-					// An earlier larger success than every later copy shows is a contradiction: a `gap`.
 					const shown = largestSuccess(
 						[
 							...sourced.filter((entry) => entry.source === "list").map((entry) => entry.copy),
@@ -1823,11 +1622,11 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 							...(body === undefined ? [] : [body]),
 						],
 						currency,
-					);
+					)?.minor;
 					const earlier = largestSuccess(
 						sourced.map((entry) => entry.copy),
 						currency,
-					);
+					)?.minor;
 					if (earlier !== undefined && earlier > (shown ?? 0)) outgrown.push(id);
 				}
 				continue;
@@ -1838,10 +1637,7 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			else if (unidentified.has(id)) raise(unidentified);
 			else if (bodies !== undefined && body !== undefined) {
 				const disputed = opposedBody(body, claim);
-				const keysHold =
-					keysAgree([...listedOf(sourced), body]) &&
-					entriesOf(sourced).every((entry) => tapEntryKeysAgree(entry, body));
-				bodies.set(id, keysHold ? disputed : withoutKeys(disputed));
+				bodies.set(id, keysHold(sourced, body) ? disputed : withoutKeys(disputed));
 				opposed.set(id, claim.minor);
 			} else if (embedded.has(id)) {
 				opposed.set(id, claim.minor);
@@ -1851,27 +1647,23 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			}
 		}
 		if (unbooked.length > 0) {
-			const gap = `${tapRefundIdPreview(unbooked)} ${unbooked.length === 1 ? "was" : "were"} left out: ${UNSHOWN_OPPOSED}`;
-			warn(`tap: ${gap}`);
-			gaps.push({ reason: gap, kind: "gap" });
+			note(
+				`${tapRefundIdPreview(unbooked)} ${unbooked.length === 1 ? "was" : "were"} left out: ${UNSHOWN_OPPOSED}`,
+			);
 			scanGap(pass, `${tapRefundIdPreview(unbooked)} could not be examined: ${UNSHOWN_OPPOSED}`);
 		}
 		if (unshown.length > 0) {
-			const gap = `${tapRefundIdPreview(unshown)} ${unshown.length === 1 ? "was" : "were"} left out: ${UNSHOWN_SUCCESS}`;
-			warn(`tap: ${gap}`);
-			gaps.push({ reason: gap, kind: "gap" });
+			note(
+				`${tapRefundIdPreview(unshown)} ${unshown.length === 1 ? "was" : "were"} left out: ${UNSHOWN_SUCCESS}`,
+			);
 			scanGap(pass, `${tapRefundIdPreview(unshown)} could not be examined: ${UNSHOWN_SUCCESS}`);
 		}
 		if (outgrown.length > 0) {
-			const gap = `${tapRefundIdPreview(outgrown)}: ${OUTGROWN_SUCCESS}`;
-			warn(`tap: ${gap}`);
-			gaps.push({ reason: gap, kind: "gap" });
+			note(`${tapRefundIdPreview(outgrown)}: ${OUTGROWN_SUCCESS}`);
 			scanGap(pass, `${tapRefundIdPreview(outgrown)} could not be examined: ${OUTGROWN_SUCCESS}`);
 		}
-		for (const note of applyKeyDecisions(pass, [listedBodies, verifiedBodies], request)) {
-			warn(`tap: ${note.reason}`);
-			gaps.push(note);
-		}
+		for (const decided of applyKeyDecisions(pass, [listedBodies, verifiedBodies], request))
+			note(decided.reason, decided.kind);
 		const refunds = [
 			...[...listedBodies].filter(([id]) => !verifiedBodies.has(id)).map(([, refund]) => refund),
 			...verifiedBodies.values(),
@@ -1889,20 +1681,18 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		}
 		return {
 			refunds,
-			verified: new Set(verifiedBodies.keys()),
-			withheld,
-			attributable,
-			undated,
-			opposed,
-			unidentified,
 			gaps,
-			confirmed,
-			...(historyLimit !== undefined ? { historyLimit } : {}),
+			confirmedKeys: confirmed,
+			verifiedRefundIds: new Set(verifiedBodies.keys()),
+			withheldRefundIds: withheld,
+			attributableRefundIds: attributable,
+			undatedRefundIds: undated,
+			opposedRefundClaims: opposed,
+			unidentifiedRefundClaims: unidentified,
+			historyLimit,
 		};
 	}
 
-	// The search's pass goes through the same discovery as an order read. An uncaptured charge with
-	// listed refunds is read again: the first read may lag the capture.
 	async function searchedOrder(
 		pass: RefundPass,
 		request: PaymentRefundLookupRequest,
@@ -1919,7 +1709,9 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 						],
 					});
 				try {
-					rereadInto(pass, await readCharge(pass.charge.id));
+					const charge = await readCharge(pass.charge.id);
+					pass.charge = charge;
+					if (!pass.charges.includes(charge)) pass.charges.push(charge);
 				} catch (error) {
 					ctx.logger.warn(
 						scrubDiagnosticText(
@@ -1928,17 +1720,10 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 					);
 				}
 			}
-			const found = await discoverRefunds(pass, ctx, request);
-			return stateOf(pass.charge, found.refunds, {
-				confirmedKeys: found.confirmed,
-				verifiedRefundIds: found.verified,
-				withheldRefundIds: found.withheld,
-				attributableRefundIds: found.attributable,
-				undatedRefundIds: found.undated,
-				opposedRefundClaims: found.opposed,
-				unidentifiedRefundClaims: found.unidentified,
-				incomplete: [SEARCH_ORDER_INCOMPLETE, ...found.gaps],
-				...(found.historyLimit !== undefined ? { historyLimit: found.historyLimit } : {}),
+			const { refunds, gaps, ...found } = await discoverRefunds(pass, ctx, request);
+			return stateOf(pass.charge, refunds, {
+				...found,
+				incomplete: [SEARCH_ORDER_INCOMPLETE, ...gaps],
 			});
 		} catch (error) {
 			if (error instanceof PaymentProviderError && error.discrepancy) throw error;
@@ -1955,22 +1740,10 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		const charge = await readCharge(chargeId);
 		if (!isCapturedCharge(charge)) return stateOf(charge);
 		const pass = newPass(charge, await listChargeRefunds(chargeId));
-		const found = await discoverRefunds(pass, ctx);
-		return stateOf(pass.charge, found.refunds, {
-			confirmedKeys: found.confirmed,
-			verifiedRefundIds: found.verified,
-			withheldRefundIds: found.withheld,
-			attributableRefundIds: found.attributable,
-			undatedRefundIds: found.undated,
-			opposedRefundClaims: found.opposed,
-			unidentifiedRefundClaims: found.unidentified,
-			...(found.gaps.length > 0 ? { incomplete: found.gaps } : {}),
-			...(found.historyLimit !== undefined ? { historyLimit: found.historyLimit } : {}),
-		});
+		const { refunds, gaps, ...found } = await discoverRefunds(pass, ctx);
+		return stateOf(pass.charge, refunds, { ...found, incomplete: gaps });
 	}
 
-	// Embedded entries state no key, so each one the list lacks is read on its own: either index can
-	// lag. A merchant reference never decides; the answer comes from the pass.
 	async function searchRefund(
 		chargeId: string,
 		request: PaymentRefundLookupRequest,
@@ -1991,9 +1764,7 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			};
 		}
 		const pass = newPass(charge, listing);
-		const gap = (reason: string): void => {
-			if (!pass.scanGaps.includes(reason)) pass.scanGaps.push(reason);
-		};
+		const gap = (reason: string): void => scanGap(pass, reason);
 		if (listing.gap !== undefined) gap(listing.gap.reason);
 		const nominated = new Set<string>();
 		const merchantRefundId = request.merchantRefundId?.trim();
@@ -2011,7 +1782,7 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 				!refund.reference?.idempotent?.trim() &&
 				refund.reference?.merchant?.trim() === merchantRefundId &&
 				refund.currency === request.currency &&
-				minorOrNull(refund.amount, request.currency) === request.amountMinor
+				tapMinorOrNull(refund.amount, request.currency) === request.amountMinor
 			) {
 				nominated.add(refund.id);
 			}
@@ -2055,12 +1826,9 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		}
 		for (const entry of unlisted.slice(0, MAX_REFUND_READS)) await readForKey(entry.id);
 		const decision = () => decideKey(keyStatements(pass), request.idempotencyKey);
-		// Only while no copy states the key: once one does, such rows are other operations.
 		if (decision().kind === "none") for (const id of nominated) await readForKey(id);
-		// The owner's own read, which positive identity rests on; skipped once the search cannot vouch.
 		const selected = decision();
 		if (selected.kind === "owner" && pass.scanGaps.length === 0) {
-			// An owner read that fails leaves the owner unexamined, so no sibling key is confirmed.
 			const doubt = readDoubt(selected.id, await readDetail(pass, selected.id));
 			if (doubt !== undefined)
 				scanGap(
@@ -2145,8 +1913,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		return undefined;
 	}
 
-	// Uncertain codes (9999, 1151, 2101, 1202) and timeouts may hide a refund made with our key, so
-	// the charge's refunds are searched. Rate limits and refusals are rethrown.
 	async function recoverRefund(
 		error: unknown,
 		providerOrderId: string,
@@ -2170,7 +1936,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		if (answer.status === "found")
 			return refundResult(answer.refund, providerOrderId, request, order);
 		const { reason } = answer;
-		// The same wording as Moyasar's: a warning that the outcome is unknown, not a failure.
 		ctx.logger.warn(
 			scrubDiagnosticText(`tap: refund on ${providerOrderId} has an unknown outcome: ${reason}`),
 		);
@@ -2221,7 +1986,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 				`refund reason must be at most ${MAX_REFUND_REASON_LENGTH} characters`,
 			);
 		}
-		// Tap trims `reference.idempotent`, so an untrimmed key could never match its own echo.
 		if (!args.idempotencyKey?.trim() || args.idempotencyKey !== args.idempotencyKey.trim()) {
 			throw errors.rejected("REFUND_FAILED", "idempotencyKey is required and must be trimmed");
 		}
@@ -2237,7 +2001,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		}
 	}
 
-	// The message never quotes the caller's order reference, which can be anything.
 	function incompleteSearch(why: string): PaymentProviderError {
 		return new PaymentProviderError(
 			TAP_PROVIDER_ID,
@@ -2245,7 +2008,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		);
 	}
 
-	// A clamped `to` leaves part of the period unsearched, so the search is incomplete.
 	async function firstChargePage(period: { from: number; to: number }, now: number) {
 		const read = (to: number) =>
 			client.listCharges({ period: { date: { from: period.from, to } }, limit: LIST_PAGE_SIZE });
@@ -2260,8 +2022,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 		}
 	}
 
-	// A keyed search reads every page: Tap's 24-hour deduplication does not bound a key's use. The
-	// list lags new charges, so it only nominates IDs, each confirmed with its own read.
 	async function listChargeCandidates(
 		orderReferenceId: string,
 		idempotencyKey: string | undefined,
@@ -2340,15 +2100,13 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 				!charge.id.startsWith("chg_") ||
 				tapSignedObject(charge) !== "charge" ||
 				charge.currency !== input.totalAmount.currency ||
-				minorOrNull(charge.amount, input.totalAmount.currency) !== expectedMinor ||
+				tapMinorOrNull(charge.amount, input.totalAmount.currency) !== expectedMinor ||
 				charge.reference?.order !== input.orderReferenceId ||
 				charge.reference?.idempotent !== input.idempotencyKey ||
 				ownership(charge) === "foreign"
 			) {
 				throw errors.identity("checkout response identity mismatch", charge);
 			}
-			// The requested lifetime caps but never lengthens the recorded one. A replayed captured
-			// charge omits list-only refunds, so its observation is a `scope`.
 			const state = stateOf(charge, [], {
 				requestedExpiryMinutes: tapRequestedExpiryMinutes(input),
 				...(isCapturedCharge(charge) ? { incomplete: [CREATE_ORDER_INCOMPLETE] } : {}),
@@ -2362,7 +2120,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 					charge,
 				);
 			}
-			// A charge still processing can come back without a page; it is returned so its ID is kept.
 			if (!state.checkoutUrl) {
 				ctx.logger.info(
 					scrubDiagnosticText(
@@ -2435,13 +2192,12 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			} catch (error) {
 				return recoverRefund(error, providerOrderId, request, ctx);
 			}
-			// A reused key returns the earlier refund; its ID must be well-formed before a success.
 			if (
 				!isTapNativeId(refund.id, "refund") ||
 				tapSignedObject(refund) !== "refund" ||
 				refund.charge_id !== providerOrderId ||
 				refund.currency !== currency ||
-				minorOrNull(refund.amount, currency) !== expectedMinor ||
+				tapMinorOrNull(refund.amount, currency) !== expectedMinor ||
 				refund.reference?.idempotent !== args.idempotencyKey ||
 				ownership(refund) === "foreign"
 			) {
@@ -2487,8 +2243,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 				refund = await client.retrieveRefund(refundId);
 			} catch (error) {
 				if (isNotFound(error)) {
-					// Tap answers an ID it never issued with HTTP 400, never a 404: the cause is
-					// `refundNotFound`.
 					throw new PaymentPluginError(
 						"ORDER_NOT_FOUND",
 						"tap: the refund was not found",
@@ -2502,7 +2256,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			if (!isRefundOf(refund, refundId, providerOrderId)) {
 				throw errors.identity("retrieved refund identity mismatch", refund);
 			}
-			// A refund that states no merchant is proven through its verified parent charge.
 			const owner = ownership(refund);
 			if (owner === "foreign")
 				throw errors.identity("the retrieved refund belongs to another merchant", refund);
@@ -2518,7 +2271,7 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 				}
 			}
 			// A refund read alone cannot rule out another claimant of its key, so the key stays observed.
-			return attributed(fromTapRefund(refund));
+			return fromTapRefund(refund);
 		},
 
 		async findCheckoutsByReference(
@@ -2572,7 +2325,6 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			if (!isTapObject(refund, id) || !isTapNativeId(refund.charge_id, "charge")) {
 				throw errors.identity("retrieved refund identity mismatch", refund);
 			}
-			// Another merchant's refund still routes to the charge it names, without the refund.
 			const owner = ownership(refund);
 			if (owner !== "own") {
 				ctx.logger.warn(
@@ -2586,7 +2338,7 @@ export function createTapProvider(options: TapOptions, seams: TapProviderSeams =
 			}
 			let operation: PaymentMoneyOperation | undefined;
 			try {
-				operation = attributed(fromTapRefund(refund));
+				operation = fromTapRefund(refund);
 			} catch (error) {
 				ctx.logger.warn(
 					scrubDiagnosticText(

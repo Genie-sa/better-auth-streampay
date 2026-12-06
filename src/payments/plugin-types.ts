@@ -24,14 +24,13 @@ export interface PaymentOptions<
 	out Subs extends readonly PaymentSubPlugin[] = readonly PaymentSubPlugin[],
 > {
 	providers: Providers;
-	/** Builds the payer details sent to the provider. Defaults to the user's name and email. */
+	/** Defaults to the user's name and email. */
 	mapUserToCustomer?: MapUserToCustomer;
 	/** Where providers send notifications. Defaults to `${baseURL}/gcc-payments/webhooks/:provider`. */
 	notificationUrlBuilder?: (provider: string, baseURL: string) => string;
 	use: Subs;
 }
 
-/** State the sub-plugins share at runtime, such as the merchant callbacks `webhooks()` registers. */
 export interface PaymentEngine {
 	callbacks: PaymentCallbacks | undefined;
 	onPayload?: (ctx: WebhookPayloadContext) => Promise<void> | void;

@@ -47,7 +47,6 @@ export interface TapClientConfig {
 	baseUrl?: string | undefined;
 	fetch?: ProviderFetch | undefined;
 	timeoutMs?: number | undefined;
-	/** Test hook for the retry backoff. */
 	sleep?: SleepFn | undefined;
 }
 
@@ -56,14 +55,10 @@ export interface TapRequestOptions {
 	language?: TapLanguage | undefined;
 }
 
-// Tap sends most errors as HTTP 400. These codes say Tap or its gateway failed, so the request may
-// have applied; 1225 and 1202 are sandbox-verified and missing from Tap's published list.
+// Tap sends most errors as HTTP 400. These codes mean the request may have applied.
 
-/** Tap's rate-limit code, sent with HTTP 400 (sandbox-verified). */
 export const TAP_RATE_LIMIT_CODE = "1225";
-/** Tap's "Duplicate Request": a transient conflict, not a refusal (sandbox-verified). */
 export const TAP_DUPLICATE_REQUEST_CODE = "1202";
-/** Tap's "Internal server error", sent with HTTP 400: the request may have applied. */
 export const TAP_INTERNAL_ERROR_CODE = "9999";
 const TAP_GATEWAY_TIMEOUT_CODE = "1151";
 const TAP_SERVER_UNAVAILABLE_CODE = "2101";
@@ -92,7 +87,6 @@ export function assertTapResourceId(id: string, what: string): string {
 	return encodeURIComponent(id);
 }
 
-// An uncertain code anywhere in `errors` decides and is reported; 1225 anywhere is a rate limit.
 function tapErrorClass(body: unknown): ProviderErrorClass | undefined {
 	const codes = extractProviderErrorCodes(body);
 	const [first] = codes;
@@ -133,7 +127,6 @@ export class TapClient {
 		this.sleep = config.sleep;
 	}
 
-	/** True for `sk_live_…` keys. */
 	get liveMode(): boolean {
 		return tapKeyLiveMode(this.secretKey) === true;
 	}
@@ -153,7 +146,6 @@ export class TapClient {
 		body?: TBodySchema extends z.ZodTypeAny ? z.input<TBodySchema> : unknown;
 		bodySchema?: TBodySchema;
 		options?: TapRequestOptions | undefined;
-		/** A read sent as POST (Tap's list endpoints): safe to repeat after a rate limit. */
 		read?: boolean;
 	}): Promise<z.infer<TResponseSchema>> {
 		const headers: Record<string, string> = {
@@ -204,8 +196,7 @@ export class TapClient {
 		return response;
 	}
 
-	// Tap rate-limits with HTTP 400 and 1225, which the shared helper does not retry, so reads get
-	// two short retries within `timeoutMs`. A GET's 429 was already retried there.
+	// Tap rate-limits with HTTP 400 and 1225, which the shared helper does not retry.
 	private async retryRateLimitedRead<T>(
 		send: (timeoutMs: number | undefined) => Promise<T>,
 		method: ProviderHttpMethod,
@@ -232,7 +223,7 @@ export class TapClient {
 		}
 	}
 
-	/** `POST /v2/charges`. A reused key replays the charge for 24 hours without comparing bodies. */
+	/** `POST /v2/charges`; a reused key replays the charge for 24 hours without comparing bodies. */
 	async createCharge(
 		body: TapCreateChargeRequest,
 		options?: TapRequestOptions,
@@ -258,7 +249,7 @@ export class TapClient {
 		});
 	}
 
-	/** `POST /v2/charges/list`. New charges take 10+ seconds to appear: use it to find IDs only. */
+	/** `POST /v2/charges/list`; new charges take 10+ seconds to appear, so use it to find IDs. */
 	async listCharges(body: TapListRequest): Promise<TapChargeList> {
 		const page = () =>
 			this.request({
@@ -273,7 +264,7 @@ export class TapClient {
 		return orEmptyList(TAP_NO_CHARGES_CODE, { charges: [], has_more: false }, page);
 	}
 
-	/** `POST /v2/refunds`. A replayed `reference.idempotent` returns the original refund. */
+	/** `POST /v2/refunds`; a replayed `reference.idempotent` returns the original refund. */
 	async createRefund(body: TapCreateRefundRequest): Promise<TapRefund> {
 		return this.request({
 			method: "POST",
@@ -285,7 +276,7 @@ export class TapClient {
 		});
 	}
 
-	/** `GET /v2/refunds/:id`. Unlike `charge.refunds.refund[]`, it includes `reference.merchant`. */
+	/** `GET /v2/refunds/:id`; unlike `charge.refunds.refund[]`, it has `reference.merchant`. */
 	async retrieveRefund(refundId: string): Promise<TapRefund> {
 		return this.request({
 			method: "GET",
@@ -375,7 +366,6 @@ export class TapClient {
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-/** True for `localhost`, `127.0.0.1` and `[::1]`, which Tap can never reach. */
 export function isLoopbackUrl(url: string): boolean {
 	try {
 		return LOOPBACK_HOSTS.has(new URL(url).hostname);
@@ -389,9 +379,7 @@ function tapBaseUrl(configured: string | undefined): string {
 	let parsed: URL | undefined;
 	try {
 		parsed = new URL(baseUrl);
-	} catch {
-		parsed = undefined;
-	}
+	} catch {}
 	const allowed =
 		parsed?.protocol === "https:" || (parsed?.protocol === "http:" && isLoopbackUrl(baseUrl));
 	if (!allowed) {
@@ -418,7 +406,6 @@ function isEmptyListEnvelope(body: unknown, code: string): boolean {
 	});
 }
 
-// Any other code next to the empty-list code means the list was not read.
 async function orEmptyList<T>(code: string, empty: T, list: () => Promise<T>): Promise<T> {
 	try {
 		return await list();

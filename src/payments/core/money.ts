@@ -60,80 +60,36 @@ export class PaymentMoneyParseError extends Error {
 	}
 }
 recogniseBrand(PaymentMoneyParseError, MONEY_PARSE_ERROR_BRAND);
+function parseError(code: PaymentMoneyParseErrorCode, input: unknown): PaymentMoneyParseError {
+	return new PaymentMoneyParseError(code, moneyParseMessage(code), input);
+}
 export const isPaymentCurrency = (currency: string): currency is PaymentCurrency =>
 	Object.hasOwn(CURRENCY_MINOR_UNIT_EXPONENT, currency);
 export function parseAmount(money: { amount: number | string; currency: string }): number {
-	if (!isPaymentCurrency(money.currency)) {
-		throw new PaymentMoneyParseError(
-			"UNKNOWN_CURRENCY",
-			moneyParseMessage("UNKNOWN_CURRENCY"),
-			money.currency,
-		);
-	}
+	if (!isPaymentCurrency(money.currency)) throw parseError("UNKNOWN_CURRENCY", money.currency);
 	const exponent = CURRENCY_MINOR_UNIT_EXPONENT[money.currency];
 	const multiplier = 10 ** exponent;
 	if (typeof money.amount === "number") {
-		if (!Number.isFinite(money.amount) || money.amount < 0) {
-			throw new PaymentMoneyParseError(
-				"INVALID_FORMAT",
-				moneyParseMessage("INVALID_FORMAT"),
-				money.amount,
-			);
-		}
+		if (!Number.isFinite(money.amount) || money.amount < 0)
+			throw parseError("INVALID_FORMAT", money.amount);
 		const minor = Math.round(money.amount * multiplier);
-		if (!Number.isSafeInteger(minor)) {
-			throw new PaymentMoneyParseError(
-				"AMOUNT_TOO_LARGE",
-				moneyParseMessage("AMOUNT_TOO_LARGE"),
-				money.amount,
-			);
-		}
-		const roundTrip = minor / multiplier;
-		if (Math.abs(roundTrip - money.amount) > 1e-9) {
-			throw new PaymentMoneyParseError(
-				"TOO_MANY_DECIMALS",
-				moneyParseMessage("TOO_MANY_DECIMALS"),
-				money.amount,
-			);
-		}
+		if (!Number.isSafeInteger(minor)) throw parseError("AMOUNT_TOO_LARGE", money.amount);
+		if (Math.abs(minor / multiplier - money.amount) > 1e-9)
+			throw parseError("TOO_MANY_DECIMALS", money.amount);
 		return minor;
 	}
-	if (typeof money.amount !== "string" || !DECIMAL_PATTERN.test(money.amount)) {
-		throw new PaymentMoneyParseError(
-			"INVALID_FORMAT",
-			moneyParseMessage("INVALID_FORMAT"),
-			money.amount,
-		);
-	}
-	const [wholeStr, fraction = ""] = money.amount.split(".");
-	const whole = wholeStr ?? "0";
-	if (fraction.length > exponent) {
-		throw new PaymentMoneyParseError(
-			"TOO_MANY_DECIMALS",
-			moneyParseMessage("TOO_MANY_DECIMALS"),
-			money.amount,
-		);
-	}
+	if (typeof money.amount !== "string" || !DECIMAL_PATTERN.test(money.amount))
+		throw parseError("INVALID_FORMAT", money.amount);
+	const [whole = "0", fraction = ""] = money.amount.split(".");
+	if (fraction.length > exponent) throw parseError("TOO_MANY_DECIMALS", money.amount);
 	const paddedFraction = fraction.padEnd(exponent, "0");
 	const minor =
 		Number.parseInt(whole, 10) * multiplier + Number.parseInt(paddedFraction || "0", 10);
-	if (!Number.isSafeInteger(minor)) {
-		throw new PaymentMoneyParseError(
-			"AMOUNT_TOO_LARGE",
-			moneyParseMessage("AMOUNT_TOO_LARGE"),
-			money.amount,
-		);
-	}
+	if (!Number.isSafeInteger(minor)) throw parseError("AMOUNT_TOO_LARGE", money.amount);
 	return minor;
 }
 export function formatAmount(minor: number, currency: string): PaymentMoney {
-	if (!isPaymentCurrency(currency)) {
-		throw new PaymentMoneyParseError(
-			"UNKNOWN_CURRENCY",
-			moneyParseMessage("UNKNOWN_CURRENCY"),
-			currency,
-		);
-	}
+	if (!isPaymentCurrency(currency)) throw parseError("UNKNOWN_CURRENCY", currency);
 	if (!Number.isInteger(minor) || minor < 0) {
 		throw new PaymentMoneyParseError(
 			"INVALID_FORMAT",
@@ -180,7 +136,6 @@ export function extractMinorAmount(
 		return null;
 	}
 	const amount = value.amount;
-	if (amount === undefined) return null;
 	if (typeof amount !== "string" && typeof amount !== "number") return null;
 	try {
 		return parseAmount({ amount, currency });

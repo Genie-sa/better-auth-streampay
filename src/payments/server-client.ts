@@ -1,4 +1,4 @@
-/** Direct provider calls for scripts. It imports nothing from Better Auth, so it works without it. */
+// Imports nothing from Better Auth, so scripts can use it without Better Auth installed.
 import { PaymentPluginError } from "./core/errors";
 import type { PaymentProvider, ProviderContext, ProviderLogger } from "./core/provider";
 import { assertProviderMap } from "./core/provider-map";
@@ -132,7 +132,6 @@ type DeclaredResult<Provider extends PaymentProvider, K extends OptionalOperatio
 	? Result
 	: ReturnType<PaymentOptionalOperations[K]>;
 
-/** Keeps the provider's own result type, so Moyasar's void result is not widened. */
 type DeclaredOperation<Provider extends PaymentProvider, K extends OptionalOperation> = (
 	...args: Parameters<PaymentOptionalOperations[K]>
 ) => DeclaredResult<Provider, K>;
@@ -212,7 +211,6 @@ const OPERATIONS = [
 	"findCheckoutsByReference",
 ] as const satisfies readonly (keyof AllOperations)[];
 
-/** Builds direct provider calls from the same provider map the plugin takes. */
 export function createPaymentClient<Providers extends Record<string, PaymentProvider>>(
 	opts: CreatePaymentClientOptions<Providers>,
 ): PaymentServerClient<Providers>;

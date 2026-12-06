@@ -50,7 +50,7 @@ export interface TapTransaction {
 	[key: string]: unknown;
 }
 
-/** One entry of `charge.refunds.refund[]`. It carries no merchant reference. */
+/** One entry of `charge.refunds.refund[]`; it carries no merchant reference. */
 export interface TapEmbeddedRefund {
 	id: string;
 	amount: TapAmount;
@@ -179,7 +179,6 @@ export interface TapCreateRefundRequest {
 	charge_id: string;
 	amount: number;
 	currency: string;
-	/** Mandatory on Tap: missing → 1156, 250+ characters → 1157. */
 	reason: string;
 	description?: string;
 	reference?: { merchant?: string; idempotent?: string };

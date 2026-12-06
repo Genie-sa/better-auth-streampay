@@ -49,11 +49,10 @@ export const gccPaymentsSchema = {
 				returned: false,
 			},
 			redirectUrls: { type: "string", required: false, input: false, returned: false },
-			/** Allowlisted support summary of the last provider snapshot. Never a raw provider object. */
 			providerSummary: { type: "string", required: false, input: false, returned: false },
 			checkoutAttempt: { type: "string", required: false, input: false, returned: false },
 			moneyCommands: { type: "string", required: false, input: false, returned: false },
-			/** The money ledger by native operation ID. The balance and status columns derive from it. */
+			/** The money ledger by native operation ID; balance and status columns derive from it. */
 			appliedOperations: { type: "string", required: false, input: false, returned: false },
 			callbacks: { type: "string", required: false, input: false, returned: false },
 			callbacksDueAt: { type: "date", required: false, input: false, index: true },

@@ -3,7 +3,6 @@ import { isAbsoluteUrl } from "../../core/url";
 
 export const MOYASAR_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Only an ID of this shape is stored: a malformed response can put anything in `id`. */
 export function isMoyasarId(id: unknown): id is string {
 	return typeof id === "string" && MOYASAR_ID_PATTERN.test(id);
 }
@@ -28,7 +27,6 @@ export const MOYASAR_PAYMENT_STATUSES = [
 ] as const;
 export type MoyasarPaymentStatus = (typeof MOYASAR_PAYMENT_STATUSES)[number];
 
-/** `on_hold` also covers 3DS; a manually captured payment leaves its invoice `initiated`. */
 export const MOYASAR_INVOICE_STATUSES = [
 	"initiated",
 	"on_hold",
@@ -41,7 +39,7 @@ export const MOYASAR_INVOICE_STATUSES = [
 ] as const;
 export type MoyasarInvoiceStatus = (typeof MOYASAR_INVOICE_STATUSES)[number];
 
-export const moyasarPaymentSourceSchema = z.object({
+const moyasarPaymentSourceSchema = z.object({
 	type: z.string().min(1),
 	company: nullableString,
 	name: nullableString,
@@ -88,7 +86,6 @@ export const moyasarInvoiceSchema = z.object({
 	created_at: z.string().min(1),
 	updated_at: nullableString,
 	metadata: metadataSchema,
-	/** Present on create, fetch and cancel; absent on list items. */
 	payments: z.array(moyasarPaymentSchema).optional(),
 });
 
@@ -96,7 +93,7 @@ export const moyasarCreatedInvoiceSchema = moyasarInvoiceSchema.extend({
 	id: z.string().regex(MOYASAR_ID_PATTERN),
 });
 
-export const moyasarPaginationMetaSchema = z.object({
+const moyasarPaginationMetaSchema = z.object({
 	current_page: z.number().int(),
 	next_page: z.number().int().nullable(),
 	prev_page: z.number().int().nullable().optional(),
@@ -135,12 +132,6 @@ export const moyasarAvailableEventsSchema = z.object({
 
 export const moyasarMessageSchema = z.object({ message: z.string().optional() });
 
-const metadataKey = z.string().min(1).max(40);
-const metadataValue = z.string().max(500);
-export const moyasarMetadataRequestSchema = z
-	.record(metadataKey, metadataValue)
-	.refine((value) => Object.keys(value).length <= 30, "Moyasar allows at most 30 metadata keys");
-
 const absoluteUrl = z
 	.string()
 	.refine((value) => isAbsoluteUrl(value), "Expected an absolute HTTP(S) URL");
@@ -157,7 +148,10 @@ export const moyasarCreateInvoiceRequestSchema = z
 			.string()
 			.refine((value) => Number.isFinite(Date.parse(value)), "Expected an ISO-8601 timestamp")
 			.optional(),
-		metadata: moyasarMetadataRequestSchema.optional(),
+		metadata: z
+			.record(z.string().min(1).max(40), z.string().max(500))
+			.refine((value) => Object.keys(value).length <= 30, "Moyasar allows at most 30 metadata keys")
+			.optional(),
 	})
 	.strict();
 
@@ -167,7 +161,6 @@ export const moyasarAmountRequestSchema = z
 	})
 	.strict();
 
-/** Moyasar refuses refunds below 100 minor units with a validation error (sandbox-verified). */
 export const moyasarRefundRequestSchema = z
 	.object({
 		amount: z.number().int().min(100).optional(),
@@ -179,12 +172,10 @@ export const moyasarCreateWebhookRequestSchema = z
 		http_method: z.enum(["post", "put", "patch"]),
 		url: absoluteUrl,
 		shared_secret: z.string().min(1),
-		/** Omit or send `[]` for a global webhook that gets every event. */
 		events: z.array(z.string().min(1)).optional(),
 	})
 	.strict();
 
-/** Moyasar owns the code format and never resends it, so only length is checked. */
 const verificationCodeSchema = z.string().min(1).max(64);
 
 export const moyasarVerifyWebhookRequestSchema = z

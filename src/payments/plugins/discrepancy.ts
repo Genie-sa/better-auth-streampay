@@ -1,13 +1,9 @@
-// The discrepancy block (money rule P8). A pass clears it only when it planned from a row carrying the
-// block's generation, verified every required ID against the retained money, and its guarded write
-// still finds that generation. No read clears unexplained money: only the operator lift does.
 import { randomUUID } from "node:crypto";
 import { APIError } from "better-auth/api";
 import {
 	type CaptureConflict,
 	captureConflictRange,
 	discrepancyObservation,
-	joinUnexplained,
 	PAYMENT_ERROR_CODES,
 } from "../core/errors";
 import { ledgerKey } from "../core/ledger";
@@ -45,14 +41,12 @@ export function standingDiscrepancy(order: {
 	return readLedger(order.appliedOperations).discrepancy;
 }
 
-export interface DiscrepancyRefusal {
+interface DiscrepancyRefusal {
 	reason?: string | undefined;
 	commandId?: string | undefined;
 	note?: string | undefined;
 }
 
-// Every 409 `PROVIDER_DISCREPANCY` is built here, from the freshest row the caller holds. A source test
-// keeps every construction of the code in this function.
 export function providerDiscrepancy(
 	latest: { appliedOperations?: string | null } | undefined,
 	refusal: DiscrepancyRefusal = {},
@@ -82,29 +76,25 @@ export function isDiscrepancyBlock(error: unknown): error is APIError {
 	);
 }
 
-export interface DisputedRefundRef {
+interface DisputedRefundRef {
 	refundId: string;
 	generation: string;
 }
 
-export interface OrderBlock {
+interface OrderBlock {
 	reason: string;
 	disputedRefunds?: readonly DisputedRefundRef[] | undefined;
 }
 
-export function disputedRefundsOf(ledger: Ledger): DisputedRefundRef[] {
-	return Object.values(ledger.entries)
+export function orderBlock(order: { appliedOperations?: string | null }): OrderBlock | undefined {
+	const ledger = readLedger(order.appliedOperations);
+	const disputed = Object.values(ledger.entries)
 		.flatMap((entry): DisputedRefundRef[] =>
 			entry.kind === "refunded" && entry.money?.disputed
 				? [{ refundId: entry.id, generation: entry.money.generation }]
 				: [],
 		)
 		.sort((a, b) => (a.refundId < b.refundId ? -1 : a.refundId > b.refundId ? 1 : 0));
-}
-
-export function orderBlock(order: { appliedOperations?: string | null }): OrderBlock | undefined {
-	const ledger = readLedger(order.appliedOperations);
-	const disputed = disputedRefundsOf(ledger);
 	const named = disputed.length > 0 ? { disputedRefunds: disputed } : {};
 	if (ledger.discrepancy) return { reason: ledger.discrepancy.reason, ...named };
 	if (disputed.length === 0) return undefined;
@@ -123,13 +113,9 @@ export interface DiscrepancyEvidence {
 	voidIds?: readonly string[] | undefined;
 	refundEvidence?: Readonly<Record<string, RetainedRefundEvidence>> | undefined;
 	voidEvidence?: Readonly<Record<string, number>> | undefined;
-	// Money a rejected read reported stays held although the write that would have recorded it failed.
 	unexplained?: ObservedUnexplained | undefined;
-	// Withdraws an earlier confirmation, so a later complete read cannot end discovery before it is confirmed.
 	incompleteRead?: IncompleteReport | undefined;
 	captures?: readonly CaptureConflict[] | undefined;
-	// A conflict for a capture whose revision moved on since is dropped and the next read replans.
-	// Absent: every conflict joins.
 	capturePlan?: ReadonlyMap<string, number> | undefined;
 }
 
@@ -146,7 +132,7 @@ export function snapshotEvidence(
 	};
 }
 
-export interface ObservedRefund {
+interface ObservedRefund {
 	operation: PaymentMoneyOperation;
 	source: RefundSource;
 }
@@ -185,8 +171,7 @@ function joinMoney(
 	return { state: "succeeded", amountMinor: settled, ...(open ? { open } : {}) };
 }
 
-// An operator's block-held final decision is not evidence: the first side's stands.
-export function mergeRefundEvidence(
+function mergeRefundEvidence(
 	a: Readonly<Record<string, RetainedRefundEvidence>> | undefined,
 	b: Readonly<Record<string, RetainedRefundEvidence>> | undefined,
 ): Record<string, RetainedRefundEvidence> {
@@ -202,20 +187,20 @@ export function mergeRefundEvidence(
 				? {
 						finalSettled: decided.finalSettled,
 						finalSettledRequestedMinor: decided.finalSettledRequestedMinor ?? 0,
+						...(decided.supersededFinalSettled
+							? { supersededFinalSettled: [...decided.supersededFinalSettled] }
+							: {}),
+						...(decided.finalSettledScope !== undefined
+							? { finalSettledScope: decided.finalSettledScope }
+							: {}),
 					}
-				: {}),
-			...(decided?.finalSettled !== undefined && decided.supersededFinalSettled
-				? { supersededFinalSettled: [...decided.supersededFinalSettled] }
-				: {}),
-			...(decided?.finalSettled !== undefined && decided.finalSettledScope !== undefined
-				? { finalSettledScope: decided.finalSettledScope }
 				: {}),
 		};
 	}
 	return merged;
 }
 
-export function retainedRefundEntry(id: string, retained: RetainedRefundEvidence): RefundEntry {
+function retainedRefundEntry(id: string, retained: RetainedRefundEvidence): RefundEntry {
 	const open = joinOpen(openPart(retained.detail), openPart(retained.list));
 	const successes = [retained.detail, retained.list].flatMap((money) =>
 		money?.state === "succeeded" ? [money.amountMinor] : [],
@@ -237,7 +222,6 @@ export function retainedRefundEntry(id: string, retained: RetainedRefundEvidence
 							settledMinor: retained.finalSettled,
 							coveredMinor: retained.finalSettledRequestedMinor ?? 0,
 							basis: "partial" as const,
-							// So an exact retry is recognized.
 							generation: retained.finalSettledScope ?? "retained",
 							...(retained.supersededFinalSettled
 								? { superseded: [...retained.supersededFinalSettled] }
@@ -249,7 +233,6 @@ export function retainedRefundEntry(id: string, retained: RetainedRefundEvidence
 	};
 }
 
-// The ledger's own decision wins. The block's applies when the ledger has none.
 export function joinedRefundEntry(
 	id: string,
 	recorded: RefundEntry | undefined,
@@ -280,7 +263,7 @@ export function joinedRefundEntry(
 	};
 }
 
-export function mergeVoidEvidence(
+function mergeVoidEvidence(
 	...sides: Array<Readonly<Record<string, number>> | undefined>
 ): Record<string, number> {
 	const merged: Record<string, number> = {};
@@ -319,32 +302,18 @@ function joinObservedUnexplained(
 ): ObservedUnexplained | undefined {
 	const present = reports.filter((report): report is ObservedUnexplained => report !== undefined);
 	if (present.length === 0) return undefined;
-	const joined = joinUnexplained(
-		...present.map((report) => ({
-			refundMinor: report.refundedMinor,
-			voidMinor: report.voidedMinor,
-		})),
-	);
 	return {
-		refundedMinor: joined.refundMinor ?? 0,
-		voidedMinor: joined.voidMinor ?? 0,
+		refundedMinor: Math.max(0, ...present.map((report) => report.refundedMinor)) || 0,
+		voidedMinor: Math.max(0, ...present.map((report) => report.voidedMinor)) || 0,
 		reason: [...new Set(present.map((report) => report.reason))].join("; "),
 		listed: present.flatMap((report) => report.listed),
 	};
 }
 
-function liveMoney(operation: PaymentMoneyOperation): RetainedRefundMoney | undefined {
-	const state = operation.state ?? "succeeded";
-	if (state === "failed" || operation.amountMinor <= 0) return undefined;
-	return { state, amountMinor: operation.amountMinor };
-}
-
-// A failure is left out: forgetting one keeps money reserved, never releases it.
 export function observationEvidence(
 	remote: Pick<PaymentOrderState, "operations"> | undefined,
 	reads: readonly ObservedRefund[] = [],
 	typedRefundIds: readonly string[] = [],
-	// An operation in another currency adds no amount, but its ID is still required.
 	currency?: string,
 ): DiscrepancyEvidence {
 	const refundIds = new Set(typedRefundIds);
@@ -356,25 +325,22 @@ export function observationEvidence(
 		...reads,
 	];
 	for (const { operation, source } of observed) {
-		const foreign = currency !== undefined && operation.currency !== currency;
-		if (foreign) {
-			if (operation.kind === "voided") voidIds.add(operation.id);
-			if (operation.kind === "refunded") refundIds.add(operation.id);
+		const { id, kind, amountMinor } = operation;
+		if (currency !== undefined && operation.currency !== currency) {
+			if (kind === "voided") voidIds.add(id);
+			if (kind === "refunded") refundIds.add(id);
 			continue;
 		}
-		if (operation.kind === "voided") {
-			voidIds.add(operation.id);
-			if (operation.amountMinor > 0)
-				voidEvidence[operation.id] = Math.max(
-					voidEvidence[operation.id] ?? 0,
-					operation.amountMinor,
-				);
+		if (kind === "voided") {
+			voidIds.add(id);
+			if (amountMinor > 0) voidEvidence[id] = Math.max(voidEvidence[id] ?? 0, amountMinor);
 		}
-		if (operation.kind !== "refunded") continue;
-		const money = liveMoney(operation);
-		if (!money) continue;
-		refundIds.add(operation.id);
-		refundEvidence = mergeRefundEvidence(refundEvidence, { [operation.id]: { [source]: money } });
+		const state = operation.state ?? "succeeded";
+		if (kind !== "refunded" || state === "failed" || amountMinor <= 0) continue;
+		refundIds.add(id);
+		refundEvidence = mergeRefundEvidence(refundEvidence, {
+			[id]: { [source]: { state, amountMinor } },
+		});
 	}
 	return { refundIds: [...refundIds], voidIds: [...voidIds], refundEvidence, voidEvidence };
 }
@@ -388,8 +354,6 @@ export function typedEvidence(error: unknown, currency?: string): DiscrepancyEvi
 		...observed,
 		voidIds: [...new Set([...(observed.voidIds ?? []), ...typed.voidIds])],
 		...(typed.captures.length > 0 ? { captures: typed.captures } : {}),
-		// The operations it did establish count as listed, so they are booked in the requirement, not
-		// mistaken for it.
 		...(refundedMinor > 0 || voidedMinor > 0
 			? {
 					unexplained: {
@@ -406,21 +370,15 @@ export function typedEvidence(error: unknown, currency?: string): DiscrepancyEvi
 }
 
 export interface PassCoverage {
-	// An identity lookup (`findRefund`) is not one: it may answer from a collection.
 	details: ReadonlyMap<string, PaymentMoneyOperation>;
 	snapshot?: Pick<PaymentOrderState, "operations" | "corroboratedCaptures"> | undefined;
 	readsRefunds: boolean;
 	capturedMinor?: number | undefined;
 	booked?: ReadonlyMap<string, number> | undefined;
 	captures?: ReadonlyMap<string, number> | undefined;
-	// A capped booking never hides a disagreement: every observation must show the proven amount.
 	observedCaptures?: ReadonlyMap<string, ReadonlySet<number>> | undefined;
 }
 
-// Money never regresses. A retained success is accounted for only by a success at least as large
-// (capped at `capacity`); retained open money by live money at least as large, a smaller success or a
-// failure. A failure accounts for a retained success only for a list entry, and only when it settles
-// the request on its own (0 or the whole request).
 function accountsFor(
 	read: PaymentMoneyOperation,
 	retained: RetainedRefundMoney | undefined,
@@ -443,7 +401,6 @@ function accountsFor(
 	return read.amountMinor >= retained.amountMinor || state === "succeeded";
 }
 
-// A readable `unknown` or `pending` of 0 says nothing about the refund.
 export function readCoversRefund(
 	read: PaymentMoneyOperation,
 	retained: RetainedRefundEvidence | undefined,
@@ -457,16 +414,6 @@ export function readCoversRefund(
 	);
 }
 
-function settledMoney(operation: PaymentMoneyOperation): number {
-	return operation.kind === "refunded" && (operation.state ?? "succeeded") === "succeeded"
-		? operation.amountMinor
-		: 0;
-}
-
-// The capture the write books, less every other refund's settled money as the write books it. Only
-// booked spending counts: the reducer books a reversal only from what remains after refunds. A retained
-// success above this is an amount no consistent read can repeat, so coverage asks for the capacity
-// instead. Infinite when the pass carries no capture.
 export function refundCapacity(pass: PassCoverage, id: string): number {
 	if (pass.capturedMinor === undefined) return Number.POSITIVE_INFINITY;
 	let spent = 0;
@@ -480,21 +427,19 @@ export function countedMoney(
 ): number {
 	const amounts = new Map<string, number>();
 	for (const operation of operations) {
-		const money =
+		const counts =
 			kind === "refunds"
-				? settledMoney(operation)
-				: operation.kind === "voided"
-					? operation.amountMinor
-					: 0;
-		if (money <= 0) continue;
-		amounts.set(operation.id, Math.max(amounts.get(operation.id) ?? 0, money));
+				? operation.kind === "refunded" && (operation.state ?? "succeeded") === "succeeded"
+				: operation.kind === "voided";
+		if (!counts || operation.amountMinor <= 0) continue;
+		amounts.set(operation.id, Math.max(amounts.get(operation.id) ?? 0, operation.amountMinor));
 	}
 	let total = 0;
 	for (const amount of amounts.values()) total += amount;
 	return total;
 }
 
-export function unexplainedComparison(
+function unexplainedComparison(
 	held: UnexplainedMoney | undefined,
 	pass: Pick<PassCoverage, "snapshot">,
 ): { refunds?: UnexplainedShortfall; voids?: UnexplainedShortfall } {
@@ -510,8 +455,7 @@ export function unexplainedComparison(
 	return compared;
 }
 
-// A list may lag in membership, state or amount, so the refund's own read covers it whenever the
-// provider can read refunds individually.
+// A list may lag in membership, state or amount: the refund's own read covers it when the provider has one.
 function coveringRead(pass: PassCoverage, id: string): PaymentMoneyOperation | undefined {
 	if (pass.readsRefunds) return pass.details.get(id);
 	return pass.snapshot?.operations?.find(
@@ -590,8 +534,7 @@ export function passVerdict(blocked: Discrepancy, pass: PassCoverage): PassVerdi
 		if (listed.amountMinor < retainedMinor)
 			verdict.voids.push({ id, retainedMinor, readMinor: listed.amountMinor });
 	}
-	// A disputed capture is covered only when both provider sources corroborate it at exactly the proven
-	// amount and the write books exactly that. Two sources agreeing on more still need an operator.
+	// Covered only when both sources corroborate exactly the proven amount and the write books exactly that.
 	const corroborated = new Set(pass.snapshot?.corroboratedCaptures ?? []);
 	const uncovered = Object.entries(blocked.captures ?? {})
 		.filter(([id, range]) => {
@@ -612,7 +555,7 @@ export function passVerdict(blocked: Discrepancy, pass: PassCoverage): PassVerdi
 	return verdict;
 }
 
-export interface RetainedFacts {
+interface RetainedFacts {
 	operations: PaymentMoneyOperation[];
 	finals: Array<{
 		id: string;
@@ -623,8 +566,6 @@ export interface RetainedFacts {
 	}>;
 }
 
-// The largest open request retained for each covered refund is recorded beside its read, so the
-// rejected observations count as if accepted. A retained success needs no fact.
 export function retainedRequestFacts(blocked: Discrepancy, pass: PassCoverage): RetainedFacts {
 	const facts: RetainedFacts = { operations: [], finals: [] };
 	for (const id of blocked.refundIds ?? []) {
@@ -654,18 +595,15 @@ export function retainedRequestFacts(blocked: Discrepancy, pass: PassCoverage): 
 	return facts;
 }
 
-// Returns false, with the ledger unchanged, when the rejection carries only capture conflicts and
-// every one of them is consumed.
-export function raiseDiscrepancy(
+export function blockPatch(
 	row: OrderRecord,
-	ledger: Ledger,
 	error: Error,
 	evidence: DiscrepancyEvidence,
-	now: Date,
 	generation: string,
 	reason: string = error.message,
-): boolean {
-	// Only money in the order's currency is evidence.
+): { appliedOperations: string | null; raised: boolean; now: Date } {
+	const ledger = readLedger(row.appliedOperations);
+	const now = new Date();
 	const typed = typedEvidence(error, row.currency);
 	const current = ledger.discrepancy;
 	const union = (...lists: Array<readonly string[] | undefined>) => [
@@ -677,27 +615,16 @@ export function raiseDiscrepancy(
 		mergeRefundEvidence(current?.refundEvidence, evidence.refundEvidence),
 		typed.refundEvidence,
 	);
-	// Reversal amounts, so a later sighting of the ID must explain the money too.
 	const voidEvidence = mergeVoidEvidence(
 		current?.voidEvidence,
 		evidence.voidEvidence,
 		typed.voidEvidence,
 	);
-	// Only ranges in the order's currency are kept. A range that widens gets a new generation, so a
-	// decision on the narrower one is stale.
 	const captures: Record<string, DisputedCapture> = { ...current?.captures };
-	const provider = { id: row.provider };
-	const conflicts = [
-		...discrepancyObservation(error).captures,
-		...(evidence.captures ?? []),
-	].filter((conflict) => conflict.currency === row.currency);
-	const fresh = conflicts.filter((conflict) => {
-		const key = ledgerKey(provider, { kind: "captured", id: conflict.id });
-		return (
-			!evidence.capturePlan ||
-			(evidence.capturePlan.get(conflict.id) ?? 0) === captureRevision(ledger.entries[key])
-		);
-	});
+	const captureKey = (id: string) => ledgerKey({ id: row.provider }, { kind: "captured", id });
+	const conflicts = [...(typed.captures ?? []), ...(evidence.captures ?? [])].filter(
+		(conflict) => conflict.currency === row.currency,
+	);
 	const carriesMore =
 		[typed, evidence].some(
 			(side) =>
@@ -709,24 +636,24 @@ export function raiseDiscrepancy(
 		) || evidence.incompleteRead !== undefined;
 	const values = (conflict: (typeof conflicts)[number]) =>
 		conflict.observations.map((observation) => observation.capturedMinor);
-	const material = fresh.filter((conflict) => {
-		const key = ledgerKey(provider, { kind: "captured", id: conflict.id });
-		const entry = ledger.entries[key];
+	const material = conflicts.filter((conflict) => {
+		const entry = ledger.entries[captureKey(conflict.id)];
+		const planned = evidence.capturePlan?.get(conflict.id) ?? 0;
+		if (evidence.capturePlan && planned !== captureRevision(entry)) return false;
 		const decided = entry?.kind === "captured" ? entry.decision : undefined;
-		// A decision covers what it reviewed. A rejection lineage covers exactly the values it rejected and
-		// the current booking.
 		return (
 			captures[conflict.id] !== undefined ||
 			!decided ||
-			!decisionCoversConflict(decided, decided.rejectedMinor, values(conflict))
+			!decisionCoversConflict(decided, values(conflict))
 		);
 	});
-	if (conflicts.length > 0 && material.length === 0 && !carriesMore) return false;
+	if (conflicts.length > 0 && material.length === 0 && !carriesMore)
+		return { appliedOperations: writeLedger(ledger), raised: false, now };
 	for (const conflict of material) {
 		const { provenMinor, claimedMinor } = captureConflictRange(conflict);
 		transitionCapture(
 			{ entries: ledger.entries, captures },
-			ledgerKey(provider, { kind: "captured", id: conflict.id }),
+			captureKey(conflict.id),
 			conflict.id,
 			{ kind: "conflict", provenMinor, claimedMinor, generation, observed: values(conflict) },
 			{ now, mint: randomUUID },
@@ -741,12 +668,9 @@ export function raiseDiscrepancy(
 		...(Object.keys(refundEvidence).length > 0 ? { refundEvidence } : {}),
 		...(Object.keys(voidEvidence).length > 0 ? { voidEvidence } : {}),
 		...(current?.unexplained ? { unexplained: current.unexplained } : {}),
-		// A standing unshown-refund hold survives a new raise, like unexplained money.
 		...(current?.unshown ? { unshown: current.unshown } : {}),
 		...(Object.keys(captures).length > 0 ? { captures } : {}),
 	};
-	// The requirement is what the ledger would book with the reads' listed operations, plus the
-	// unexplained part.
 	for (const report of [evidence.unexplained, typed.unexplained])
 		if (report)
 			raiseUnexplained(
@@ -764,24 +688,9 @@ export function raiseDiscrepancy(
 			evidence.incompleteRead,
 			now,
 		);
-	return true;
+	return { appliedOperations: writeLedger(ledger), raised: true, now };
 }
 
-// Only the guarded commit (`commitEvidence`) applies it.
-export function blockPatch(
-	row: OrderRecord,
-	error: Error,
-	evidence: DiscrepancyEvidence,
-	generation: string,
-	reason?: string,
-): { appliedOperations: string | null; raised: boolean; now: Date } {
-	const ledger = readLedger(row.appliedOperations);
-	const now = new Date();
-	const raised = raiseDiscrepancy(row, ledger, error, evidence, now, generation, reason);
-	return { appliedOperations: writeLedger(ledger), raised, now };
-}
-
-// The ledger joins reports, so an operation it already knows counts once, at its largest amount.
 function projectedBooking(
 	row: OrderRecord,
 	ledger: Ledger,
@@ -790,24 +699,15 @@ function projectedBooking(
 	const projected = cloneLedger(ledger);
 	const provider = { id: row.provider };
 	for (const operation of report.listed) {
-		if (!Number.isSafeInteger(operation.amountMinor) || operation.amountMinor < 0) continue;
-		if (operation.kind === "captured")
-			recordFact(projected, ledgerKey(provider, operation), {
-				kind: "captured",
-				id: operation.id,
-				amountMinor: operation.amountMinor,
-			});
-		else if (operation.kind === "voided")
-			recordFact(projected, ledgerKey(provider, operation), {
-				kind: "voided",
-				id: operation.id,
-				amountMinor: operation.amountMinor,
-			});
-		else if (operation.kind === "refunded" && operation.amountMinor > 0)
+		const { kind, id, amountMinor } = operation;
+		if (!Number.isSafeInteger(amountMinor) || amountMinor < 0) continue;
+		if (kind === "captured" || kind === "voided")
+			recordFact(projected, ledgerKey(provider, operation), { kind, id, amountMinor });
+		else if (kind === "refunded" && amountMinor > 0)
 			recordFact(projected, ledgerKey(provider, operation), {
 				kind: "refund",
-				id: operation.id,
-				amountMinor: operation.amountMinor,
+				id,
+				amountMinor,
 				state: operation.state ?? "succeeded",
 			});
 	}

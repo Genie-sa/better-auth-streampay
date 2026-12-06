@@ -12,6 +12,7 @@ import {
 	type ClaimMatch,
 	commandRefundRequest,
 	disownedFor,
+	heldRefundIds,
 	liveCarrier,
 	matchClaim,
 	matchOperations,
@@ -106,7 +107,6 @@ export interface OrderRecord {
 	providerSummary?: string | null;
 	checkoutAttempt?: string | null;
 	moneyCommands?: string | null;
-	/** The money ledger (`ledger.ts`): every provider operation's latest known state. */
 	appliedOperations?: string | null;
 	callbacks?: string | null;
 	callbacksDueAt?: Date | string | null;
@@ -143,11 +143,9 @@ export type OrderFact =
 			state: PaymentRefundState;
 			reference?: string;
 			requestKey?: string;
-			/** The read only observed `requestKey`: it books the money but never completes a command. */
 			keyObserved?: true;
 			request?: RefundRequest;
 			dispute?: "raise";
-			/** A clearing block's retained open request: it takes no part in whether the copies agree on a dispute. */
 			retained?: true;
 	  }
 	| { kind: "voided"; id: string; amountMinor?: number }
@@ -181,7 +179,7 @@ export type OrderFact =
 			expiresAt?: string;
 	  };
 
-export interface Balances {
+interface Balances {
 	captured: number;
 	refunded: number;
 	pendingRefund: number;
@@ -198,9 +196,8 @@ export function balances(order: OrderRecord): Balances {
 	return { captured, refunded, pendingRefund, voided, canceled };
 }
 
-// A fixed amount: money booked later never shrinks it, so a refund booked while the block stands may count
-// twice until the block clears.
-export function heldUnexplained(ledger: Pick<Ledger, "discrepancy">): {
+// A fixed amount: a refund booked while the block stands may count twice until the block clears.
+function heldUnexplained(ledger: Pick<Ledger, "discrepancy">): {
 	refunds: number;
 	voids: number;
 } {
@@ -221,7 +218,6 @@ export function refundableMinor(order: OrderRecord): number {
 	return Math.max(
 		0,
 		money.captured -
-			// Booked above what a standing capture dispute proves: not refundable meanwhile.
 			money.unprovenCaptured -
 			refundReservedMinor(ledger, money) -
 			money.voided -
@@ -245,7 +241,6 @@ export function refundAllowanceUsed(order: OrderRecord): boolean {
 		money.refunded > 0 ||
 		money.pendingRefund > 0 ||
 		money.claimed > 0 ||
-		// A provider read reported refunded money the ledger cannot book yet: the one refund is spent.
 		heldUnexplained(ledger).refunds > 0 ||
 		Object.values(ledger.entries).some(
 			(entry) => entry.kind === "refunded" && refundView(entry).state !== "failed",
@@ -263,14 +258,13 @@ const PAID_STATUSES: ReadonlySet<string> = new Set([
 	"fully_refunded",
 ]);
 
-export function isPaidStatus(status: string): boolean {
+function isPaidStatus(status: string): boolean {
 	return PAID_STATUSES.has(status);
 }
 
 export function isSettledStatus(status: string): boolean {
 	return (
-		isPaidStatus(status) ||
-		["declined", "expired", "canceled", "voided", "closed", "fully_refunded"].includes(status)
+		isPaidStatus(status) || ["declined", "expired", "canceled", "voided", "closed"].includes(status)
 	);
 }
 
@@ -280,7 +274,6 @@ export function isDeadCheckout(order: OrderRecord): boolean {
 	return DEAD_STATUSES.has(order.status) && balances(order).captured === 0;
 }
 
-// A fully voided payment is not paid; refunds do not reduce it.
 export function isPaidOrder(order: OrderRecord): boolean {
 	const { captured, voided } = balances(order);
 	return captured - voided > 0 || order.status === "authorised";
@@ -290,13 +283,11 @@ export interface ReduceOptions {
 	owes: (type: CallbackType) => boolean;
 	logger: { warn: (msg: string) => void };
 	now?: Date;
-	/** The block generation this observation answers: the write clears the block only while it still stands. */
 	clearsDiscrepancy?: string;
 	resolution?: DiscrepancyResolution;
 	coveredCaptures?: ReadonlySet<string>;
 	loweredCaptures?: ReadonlyMap<string, number>;
 	incompleteRead?: IncompleteReport;
-	/** Cleared only by a read that started `DISCOVERY_CONFIRM_MS` after the confirmation; commit time does not matter. */
 	clearsIncompleteRead?: PlannedDiscovery;
 }
 
@@ -304,7 +295,7 @@ export interface IncompleteReport {
 	generation: string;
 }
 
-export interface PlannedDiscovery {
+interface PlannedDiscovery {
 	generation: string;
 	confirmedAt?: string | undefined;
 	startedAt: number;
@@ -312,10 +303,8 @@ export interface PlannedDiscovery {
 
 export type DiscoveryOptions = Pick<ReduceOptions, "incompleteRead" | "clearsIncompleteRead">;
 
-/** A list that recovered from an outage gets one more look, at the sweeper's first backoff step. */
 export const DISCOVERY_CONFIRM_MS = 5 * 60_000;
 
-// Unchanged while one stands unconfirmed, so repeated incomplete reads write nothing and the sweeper backs off.
 export function raiseIncompleteRead(
 	current: IncompleteRead | undefined,
 	report: IncompleteReport,
@@ -325,7 +314,6 @@ export function raiseIncompleteRead(
 	return { generation: report.generation, observedAt: current?.observedAt ?? now.toISOString() };
 }
 
-// A read that planned before the confirmation (a stale list arriving late) neither confirms nor clears it.
 function completeRead(
 	current: IncompleteRead | undefined,
 	planned: PlannedDiscovery,
@@ -380,7 +368,6 @@ export function isBalanceFailure(error: unknown): error is Error {
 	return typeof error === "object" && error !== null && BALANCE_FAILURES.has(error);
 }
 
-// Voids need no check: they book only what the payment still holds.
 function assertBalances(order: OrderRecord, money: Money): void {
 	const fail = (error: Error): never => {
 		const marked = discrepancy(error);
@@ -398,7 +385,6 @@ function assertBalances(order: OrderRecord, money: Money): void {
 		fail(new Error(`gcc-payments: refunds would exceed the money captured on order ${order.id}`));
 }
 
-// A later report never extends payability: a replay or a lagging read can omit a shorter lifetime.
 export function earlierExpiry(
 	stored: Date | string | null | undefined,
 	reported: Date | string | null | undefined,
@@ -430,13 +416,10 @@ function bindingOf(claim: RefundClaim): RefundBinding | undefined {
 	};
 }
 
-// On a single-refund provider a unique reference proves the refund. With several refunds it can carry an
-// independent refund while the command's own request still lands.
 function referenceProves(rules: AttributionRules): boolean {
 	return rules.singleRefund === true;
 }
 
-// A provisional completion keeps them: its own request may still be on the wire, so decisions wait out the lease.
 function dispatchFields(
 	entry: Pick<JournalEntry, "key"> & { token?: string; leaseUntil?: number; reservedAt?: number },
 ): { token?: string; leaseUntil?: number; reservedAt?: number } {
@@ -477,15 +460,6 @@ export function sameIds(a: readonly string[], b: readonly string[]): boolean {
 	return left.size === new Set(b).size && b.every((id) => left.has(id));
 }
 
-function heldIds(hold: {
-	refundId?: string | undefined;
-	refundIds?: string[] | undefined;
-}): string[] {
-	return [...(hold.refundId !== undefined ? [hold.refundId] : []), ...(hold.refundIds ?? [])];
-}
-
-// Attribution is derived on every write: a reference-only match keeps a `binding` checked again from the whole
-// ledger, so a later candidate under the same reference reserves the amount again.
 function settleClaims(
 	order: OrderRecord,
 	ledger: Ledger,
@@ -527,7 +501,6 @@ function settleClaims(
 		}
 		return matchOperations(match, order.currency);
 	};
-	// Refunds disowned for an earlier command with this key predate the new dispatch: only an operator assigns them.
 	const DISOWNED = "\u0000disowned";
 	const automatic = (key: string | undefined): Map<string, string> => {
 		const disowned = disownedFor(journal, key);
@@ -566,7 +539,6 @@ function settleClaims(
 					binding,
 					rules,
 				);
-				// A read that completes the command while its dispatch may be active keeps the dispatch fields.
 				return binding || dispatchMayBeActive(entry, now)
 					? { ...completed, ...dispatchFields(entry) }
 					: completed;
@@ -586,10 +558,7 @@ function settleClaims(
 			return entry;
 		}
 		if (entry.state !== "completed") return entry;
-		// A reference-only result is checked below first, so the command's own key can still supersede it.
 		if (!entry.awaiting && entry.failedTarget && !entry.binding) {
-			// A failure saved under the confirmed key proved the request failed only while no part moved money.
-			// A live carrier its result does not name reopens it as a hold.
 			const target = entry.failedTarget;
 			if (!targets(target)) return entry;
 			const named = new Set(resultRefundIds(entry.result));
@@ -605,7 +574,6 @@ function settleClaims(
 		}
 		if (!entry.awaiting) {
 			if (!entry.binding) return entry;
-			// P-B: a reference-only attribution holds only while the reference still singles out the command's operations.
 			const { binding, unproven: _unproven, ...rest } = entry;
 			const match = matchClaim(
 				binding,
@@ -648,7 +616,7 @@ function settleClaims(
 		const { awaiting: hold, ...rest } = entry;
 		if (hold.operation === "refund") {
 			const disowned = [...disownedFor(journal, hold.requestKey)].filter(
-				(id) => !heldIds(hold).includes(id),
+				(id) => !heldRefundIds(hold).includes(id),
 			);
 			const match = bindHold(
 				disowned.length > 0
@@ -671,12 +639,10 @@ function settleClaims(
 				...(match.basis === "named"
 					? splitRefundResponse(providerOrderId, hold.amountMinor ?? 0, operations)
 					: refundResponse(providerOrderId, hold.amountMinor ?? 0, operations)),
-				// A hold the engine reopened is the operator's word only once they named or assigned its refunds.
 				...(hold.reopened !== true || match.basis === "named"
 					? { resolvedByOperator: true as const }
 					: {}),
 			};
-			// A hold that settles as a failure keeps its target, so a later live part reopens it again.
 			const failedTarget = binding
 				? undefined
 				: failedRefundTarget({ operation: "refund", ...hold }, result);
@@ -708,8 +674,6 @@ function principalVoid(ledger: Ledger, money: Money): string | undefined {
 	return entry?.id;
 }
 
-// A callback is owed once, whichever path learns the money first. Reversals are announced as one order total:
-// a `voided` callback carries the signed change of the booked void total.
 function announce(
 	order: OrderRecord,
 	provider: Pick<PaymentProvider, "id">,
@@ -722,7 +686,6 @@ function announce(
 		if (entry.kind === "captured") {
 			const before = entry.announced;
 			const booked = bookedCaptureMinor(entry);
-			// A decision below what was announced is a correction, numbered apart so its ID never collides with an increase.
 			if (before !== undefined && booked < before) {
 				const count = (entry.corrections ?? 0) + 1;
 				owe({
@@ -738,7 +701,6 @@ function announce(
 				continue;
 			}
 			if (booked <= (before ?? 0)) continue;
-			// After a correction a total can be announced again, so each increase carries its own number.
 			const numbered = (entry.corrections ?? 0) > 0;
 			const movement = (entry.movements ?? 0) + 1;
 			owe({
@@ -774,38 +736,25 @@ function announce(
 			});
 			told.pending = true;
 		}
-		if (view.state === "succeeded" && view.amountMinor > (told.succeeded ?? 0)) {
+		const settle = (state: "succeeded" | "failed", amountMinor: number) => {
+			if (amountMinor <= (told[state] ?? 0)) return;
 			owe({
 				id: operationCallbackId(
 					provider.id,
 					"refunded",
 					entry.id,
-					"succeeded",
-					told.succeeded === undefined ? undefined : view.amountMinor,
+					state,
+					told[state] === undefined ? undefined : amountMinor,
 				),
-				type: "refunded",
+				type: state === "succeeded" ? "refunded" : "refundFailed",
 				...payload,
-				amountMinor: view.amountMinor - (told.succeeded ?? 0),
-				state: "succeeded",
+				amountMinor: amountMinor - (told[state] ?? 0),
+				state,
 			});
-			told.succeeded = view.amountMinor;
-		}
-		if (view.releasedMinor > (told.failed ?? 0)) {
-			owe({
-				id: operationCallbackId(
-					provider.id,
-					"refunded",
-					entry.id,
-					"failed",
-					told.failed === undefined ? undefined : view.releasedMinor,
-				),
-				type: "refundFailed",
-				...payload,
-				amountMinor: view.releasedMinor - (told.failed ?? 0),
-				state: "failed",
-			});
-			told.failed = view.releasedMinor;
-		}
+			told[state] = amountMinor;
+		};
+		if (view.state === "succeeded") settle("succeeded", view.amountMinor);
+		settle("failed", view.releasedMinor);
 		if (told.pending || told.succeeded !== undefined || told.failed !== undefined)
 			entry.announced = told;
 	}
@@ -968,8 +917,7 @@ function applyUnshown(
 	else delete ledger.discrepancy;
 }
 
-// The same facts in any order give the same balances, status and callbacks, so any path may apply a snapshot
-// any number of times.
+// The same facts in any order give the same balances, status and callbacks.
 export function reduceFacts(
 	order: OrderRecord,
 	provider: ReducerProvider,
@@ -987,7 +935,7 @@ export function reduceFacts(
 	const shownReads: ShownRefunds[] = [];
 	const disputes = new Map<string, number>();
 	const contradictedCaptures = new Map<string, DisputedCapture>();
-	const copies = new Map<string, { states: Set<PaymentRefundState>; succeeded: Set<number> }>();
+	const copies = new Map<string, { states: Set<PaymentRefundState> }>();
 	const evidenced = new Set<string>();
 	const mint = () => randomUUID();
 	const currentStatus = () => deriveStatus(order, ledger, deriveMoney(order, ledger, journal));
@@ -997,8 +945,6 @@ export function reduceFacts(
 			case "captured": {
 				assertMoney(fact.amountMinor);
 				assertCurrency(order, fact.currency);
-				// A capture the block disputes books no more than every copy proved; one an operator decided books the
-				// decision, and a higher report disputes it again.
 				const contradicted = bookCapture(
 					ledger,
 					ledgerKey(provider, { kind: "captured", id: fact.id }),
@@ -1022,24 +968,21 @@ export function reduceFacts(
 				}
 				break;
 			}
-			case "refund":
+			case "refund": {
 				assertMoney(fact.amountMinor);
 				assertCurrency(order, fact.currency);
-				{
-					const key = ledgerKey(provider, { kind: "refunded", id: fact.id });
-					if (fact.dispute === "raise")
-						disputes.set(key, Math.max(disputes.get(key) ?? 0, fact.amountMinor));
-					if (!fact.retained) {
-						const copy = copies.get(key) ?? { states: new Set(), succeeded: new Set() };
-						copy.states.add(fact.state);
-						if (fact.state === "succeeded") copy.succeeded.add(fact.amountMinor);
-						copies.set(key, copy);
-					}
-					// A live refund of nothing carries no evidence; a failure of 0 still releases (Moyasar).
-					if (fact.amountMinor === 0 && fact.state !== "failed") break;
-					evidenced.add(key);
+				const key = ledgerKey(provider, { kind: "refunded", id: fact.id });
+				if (fact.dispute === "raise")
+					disputes.set(key, Math.max(disputes.get(key) ?? 0, fact.amountMinor));
+				if (!fact.retained) {
+					const copy = copies.get(key) ?? { states: new Set() };
+					copy.states.add(fact.state);
+					copies.set(key, copy);
 				}
-				recordFact(ledger, ledgerKey(provider, { kind: "refunded", id: fact.id }), {
+				// A live refund of nothing carries no evidence; a failure of 0 still releases (Moyasar).
+				if (fact.amountMinor === 0 && fact.state !== "failed") break;
+				evidenced.add(key);
+				recordFact(ledger, key, {
 					kind: "refund",
 					id: fact.id,
 					amountMinor: fact.amountMinor,
@@ -1050,6 +993,7 @@ export function reduceFacts(
 					...(fact.request !== undefined ? { request: fact.request } : {}),
 				});
 				break;
+			}
 			case "voided":
 				if (fact.amountMinor !== undefined) assertMoney(fact.amountMinor);
 				recordFact(ledger, ledgerKey(provider, { kind: "voided", id: fact.id }), {
@@ -1072,7 +1016,6 @@ export function reduceFacts(
 				break;
 			case "status": {
 				const target = fact.status;
-				// A provider close is a durable fact, not a transition, so the final status never depends on arrival order.
 				if (target === "closed") {
 					ledger.closed = true;
 					break;
@@ -1104,8 +1047,6 @@ export function reduceFacts(
 		}
 	}
 
-	// A block clears only in the write of the observation planned against its generation. Unexplained money, an
-	// unshown hold and an uncovered disputed capture keep it standing.
 	let acknowledged: UnshownHold | undefined;
 	if (
 		options.clearsDiscrepancy !== undefined &&
@@ -1161,7 +1102,6 @@ export function reduceFacts(
 			];
 		}
 	}
-	// Only a reconciliation pass complete as a whole marks an omission.
 	const whole = shownReads.filter((read) => read.whole);
 	const listed = new Set(whole.flatMap((read) => read.refunds.map((refund) => refund.id)));
 	const acknowledgedIds = new Set(acknowledged?.refundIds ?? []);
@@ -1212,12 +1152,10 @@ export function reduceFacts(
 				excessMinor: moved.unacknowledgedMinor,
 			});
 	}
-	// A refund booked after the read started was never expected of it.
 	const unshown = unshownRefunds(recorded, shownReads, acknowledgedIds);
 	if (unshown !== undefined) {
-		const clean = unshown.refundIds.length === 0 && unshown.shortfallMinor === 0;
 		const covers =
-			clean &&
+			isClean(unshown) &&
 			shownReads.every((read) => read.whole) &&
 			isClean(unshownRefunds(recorded, shownReads, acknowledgedIds, refundPlan(recorded)));
 		applyUnshown(ledger, unshown, covers, shownReads, now, options.logger, order);
@@ -1286,7 +1224,6 @@ export function reduceFacts(
 	};
 	announce(order, provider, ledger, money, owe);
 
-	// Status callbacks follow the final status: a dead status overruled by money owes nothing.
 	const nextVersion = (order.version ?? 0) + 1;
 	for (const fact of statusTargets) {
 		const target = fact.status;

@@ -1,8 +1,21 @@
-// Parsers for the JSON journals on `gccPaymentOrder`. Imports nothing from the engine, to avoid cycles.
 // Every reader throws on corruption: an unreadable journal must stop money, never read as empty.
 import { isRecord } from "../core/guards";
 import type { CanonicalStatus } from "../core/status";
 import type { PaymentOrderTotals, PaymentRefundState } from "../core/types";
+import {
+	finite,
+	flag,
+	int,
+	type Loose,
+	list,
+	oneOf,
+	opt,
+	part,
+	rec,
+	type Spec,
+	str,
+	text,
+} from "./field-spec";
 
 export type JournalOperation = "refund" | "void" | "cancel";
 
@@ -14,36 +27,25 @@ export interface CommandTarget {
 	amountMinor?: number;
 	currency?: string;
 	reason?: string;
-	// Anchors the provider's replay window and never moves.
 	reservedAt: number;
 }
 
 export interface PendingCommand extends Partial<CommandTarget> {
 	key: string;
 	hash: string;
-	// A released reference can name a new command, so an operator resolves by this ID, never by reference.
 	id: string;
-	// Every send first claims the token in a guarded write, so one worker sends and evidence read for an
-	// older dispatch never resolves a newer one.
 	token?: string;
-	// Renewed while the provider call is open. No other worker acts before it, or within the in-flight
-	// grace after it.
 	leaseUntil?: number;
 	state: "pending";
 }
 
-// While set, a refund's amount stays reserved and the order stays scheduled.
 export interface OperatorHold extends Partial<CommandTarget> {
 	refundId?: string;
-	// Together they must carry the held amount.
 	refundIds?: string[];
-	// Refunds the operator corrected away from. They never answer this hold.
 	rejectedRefundIds?: string[];
-	// The engine reopened a failed refund command after a live refund carried its confirmed key.
 	reopened?: true;
 }
 
-// A reference-only attribution rests on the reference staying unique, so every write checks it again.
 export interface RefundBinding {
 	providerOrderId?: string;
 	requestKey?: string;
@@ -60,20 +62,13 @@ export interface CompletedCommand {
 	result: Record<string, unknown>;
 	awaiting?: OperatorHold;
 	binding?: RefundBinding;
-	// Kept while the command's own request may still be on the wire, so operator decisions wait out the
-	// lease and in-flight grace.
 	token?: string;
 	leaseUntil?: number;
 	reservedAt?: number;
-	// Derived on every write: the binding does not single out the command's operations, so the command's
-	// amount is reserved again beside them.
 	unproven?: true;
-	// A failure under the confirmed key holds only while no part of the request moved money. A live refund
-	// carrying that key later reopens the command as a hold on this target.
 	failedTarget?: RefundBinding;
 }
 
-// Kept so that repeating the resolution answers from it, not from a newer command reusing the reference.
 export interface ReleasedCommand {
 	key: string;
 	hash: string;
@@ -81,7 +76,6 @@ export interface ReleasedCommand {
 	state: "released";
 	operation?: JournalOperation;
 	reference?: string;
-	// Audit only: the refunds stay booked under their native IDs.
 	disownedRefundIds?: string[];
 	requestKey?: string;
 	unshownRefundIds?: string[];
@@ -90,8 +84,6 @@ export interface ReleasedCommand {
 
 export type JournalEntry = PendingCommand | CompletedCommand | ReleasedCommand;
 
-// A dispatch's request may still be in flight after it ends. Within this grace nobody re-sends it or
-// resolves it from a lookup.
 export const IN_FLIGHT_GRACE_MS = 60_000;
 
 // Elapsed time only gates when a re-send or a lookup may act. It never settles money.
@@ -147,88 +139,65 @@ export function failedRefundTarget(
 
 const OPERATIONS: ReadonlySet<string> = new Set<JournalOperation>(["refund", "void", "cancel"]);
 const COMMAND_STATES: ReadonlySet<string> = new Set(["pending", "completed", "released"]);
+const optStr = opt(str);
+const TARGET: Spec<CommandTarget> = {
+	operation: opt(part((value) => OPERATIONS.has(String(value)))),
+	providerOrderId: optStr,
+	requestKey: optStr,
+	reference: optStr,
+	currency: optStr,
+	reason: optStr,
+	amountMinor: opt(int),
+	reservedAt: opt(finite),
+};
+const COMMAND = rec<PendingCommand>({
+	key: str,
+	hash: str,
+	id: text,
+	state: part((value) => COMMAND_STATES.has(String(value))),
+	token: optStr,
+	leaseUntil: opt(finite),
+	...TARGET,
+});
+const RELEASED = rec({
+	disownedRefundIds: opt(list(text, 1)),
+	unshownRefundIds: opt(list(text, 1)),
+	actor: optStr,
+});
+const BINDING = rec<RefundBinding>({
+	providerOrderId: optStr,
+	requestKey: optStr,
+	reference: str,
+	amountMinor: int,
+	currency: optStr,
+});
+const COMPLETED = rec({
+	result: part(isRecord),
+	awaiting: opt(
+		rec<OperatorHold>({
+			...TARGET,
+			refundId: optStr,
+			refundIds: opt(list(text, 1)),
+			rejectedRefundIds: opt(list(text)),
+			reopened: flag,
+		}),
+	),
+	binding: opt(BINDING),
+	unproven: part(
+		(value, entry) => value === undefined || (value === true && entry.binding !== undefined),
+	),
+	failedTarget: part(
+		(value, entry) =>
+			value === undefined ||
+			(BINDING.ok(value) && typeof value.requestKey === "string" && entry.awaiting === undefined),
+	),
+});
 
-function optionalString(value: unknown): boolean {
-	return value === undefined || typeof value === "string";
-}
-
-function optionalNumber(value: unknown): boolean {
-	return value === undefined || Number.isFinite(value);
-}
-
-function validTarget(entry: Record<string, unknown>): boolean {
-	return (
-		(entry.operation === undefined || OPERATIONS.has(String(entry.operation))) &&
-		optionalString(entry.providerOrderId) &&
-		optionalString(entry.requestKey) &&
-		optionalString(entry.reference) &&
-		optionalString(entry.currency) &&
-		optionalString(entry.reason) &&
-		(entry.amountMinor === undefined || Number.isSafeInteger(entry.amountMinor)) &&
-		optionalNumber(entry.reservedAt)
-	);
-}
-
-function validEntry(entry: unknown): boolean {
-	if (
-		!isRecord(entry) ||
-		typeof entry.key !== "string" ||
-		typeof entry.hash !== "string" ||
-		typeof entry.id !== "string" ||
-		entry.id.length === 0 ||
-		!COMMAND_STATES.has(String(entry.state)) ||
-		!optionalString(entry.token) ||
-		!optionalNumber(entry.leaseUntil) ||
-		!validTarget(entry)
-	)
-		return false;
-	if (entry.state === "released")
-		return (
-			[entry.disownedRefundIds, entry.unshownRefundIds].every(
-				(ids) =>
-					ids === undefined ||
-					(Array.isArray(ids) &&
-						ids.length > 0 &&
-						ids.every((id) => typeof id === "string" && id.length > 0)),
-			) && optionalString(entry.actor)
-		);
-	if (entry.state !== "completed") return true;
-	const { awaiting, binding } = entry;
-	return (
-		isRecord(entry.result) &&
-		(awaiting === undefined ||
-			(isRecord(awaiting) &&
-				validTarget(awaiting) &&
-				optionalString(awaiting.refundId) &&
-				(awaiting.refundIds === undefined ||
-					(Array.isArray(awaiting.refundIds) &&
-						awaiting.refundIds.length > 0 &&
-						awaiting.refundIds.every((id) => typeof id === "string" && id.length > 0))) &&
-				(awaiting.rejectedRefundIds === undefined ||
-					(Array.isArray(awaiting.rejectedRefundIds) &&
-						awaiting.rejectedRefundIds.every((id) => typeof id === "string" && id.length > 0))) &&
-				(awaiting.reopened === undefined || awaiting.reopened === true))) &&
-		validBinding(binding) &&
-		(entry.unproven === undefined || (entry.unproven === true && binding !== undefined)) &&
-		(entry.failedTarget === undefined ||
-			(validBinding(entry.failedTarget) &&
-				isRecord(entry.failedTarget) &&
-				typeof entry.failedTarget.requestKey === "string" &&
-				awaiting === undefined))
-	);
-}
-
-function validBinding(binding: unknown): boolean {
-	return (
-		binding === undefined ||
-		(isRecord(binding) &&
-			typeof binding.reference === "string" &&
-			Number.isSafeInteger(binding.amountMinor) &&
-			optionalString(binding.providerOrderId) &&
-			optionalString(binding.requestKey) &&
-			optionalString(binding.currency))
-	);
-}
+const validEntry = (entry: Loose) =>
+	COMMAND.ok(entry) &&
+	(entry.state === "released"
+		? RELEASED.ok(entry)
+		: entry.state !== "completed" || COMPLETED.ok(entry));
 
 export function readCommands(value?: string | null): JournalEntry[] {
 	if (!value) return [];
@@ -270,23 +239,9 @@ export type CallbackType =
 	| "declined"
 	| "statusChange";
 
-export const CALLBACK_TYPES: ReadonlySet<CallbackType> = new Set([
-	"authorized",
-	"captured",
-	"refunded",
-	"refundPending",
-	"refundFailed",
-	"voided",
-	"canceled",
-	"expired",
-	"declined",
-	"statusChange",
-]);
-
 export type CallbackTotals = PaymentOrderTotals;
 
 interface CallbackBase {
-	// Stable across redeliveries: merchants dedupe on it, since delivery is at-least-once.
 	id: string;
 	totals: CallbackTotals;
 }
@@ -309,16 +264,14 @@ export type OwedCallback =
 	  })
 	| (CallbackBase & {
 			type: "voided";
-			// Ties go to the lowest ledger key.
 			operationId: string;
-			// Informational: `totals.voidedAmountMinor` is authoritative.
 			amountMinor?: number;
 	  })
 	| (CallbackBase & { type: "authorized" | "canceled" | "expired" })
 	| (CallbackBase & { type: "declined"; reason?: string })
 	| (CallbackBase & { type: "statusChange"; from: CanonicalStatus; to: CanonicalStatus });
 
-export interface CallbackLease {
+interface CallbackLease {
 	token: string;
 	until: number;
 }
@@ -329,33 +282,37 @@ export interface CallbackOutbox {
 	failures?: number;
 }
 
+const OUTBOX = rec<CallbackOutbox>({
+	owed: list(
+		rec({
+			id: str,
+			type: oneOf(
+				"authorized",
+				"captured",
+				"refunded",
+				"refundPending",
+				"refundFailed",
+				"voided",
+				"canceled",
+				"expired",
+				"declined",
+				"statusChange",
+			),
+			totals: rec({ capturedAmountMinor: int, refundedAmountMinor: int, voidedAmountMinor: int }),
+		}),
+	),
+	lease: opt(rec<CallbackLease>({ token: str, until: finite })),
+	failures: opt(int),
+});
+
 export function readCallbacks(value?: string | null): CallbackOutbox {
 	if (!value) return { owed: [] };
 	const parsed: unknown = JSON.parse(value);
-	if (
-		!isRecord(parsed) ||
-		!Array.isArray(parsed.owed) ||
-		parsed.owed.some(
-			(entry) =>
-				!isRecord(entry) ||
-				typeof entry.id !== "string" ||
-				typeof entry.type !== "string" ||
-				!CALLBACK_TYPES.has(entry.type as CallbackType) ||
-				!isRecord(entry.totals) ||
-				!Number.isSafeInteger(entry.totals.capturedAmountMinor) ||
-				!Number.isSafeInteger(entry.totals.refundedAmountMinor) ||
-				!Number.isSafeInteger(entry.totals.voidedAmountMinor),
-		) ||
-		(parsed.lease !== undefined &&
-			(!isRecord(parsed.lease) ||
-				typeof parsed.lease.token !== "string" ||
-				!Number.isFinite(parsed.lease.until))) ||
-		(parsed.failures !== undefined && !Number.isSafeInteger(parsed.failures))
-	)
+	if (!OUTBOX.ok(parsed))
 		throw new Error(
 			"gcc-payments: invalid callback outbox (rows written by a pre-release build are not supported)",
 		);
-	return parsed as unknown as CallbackOutbox;
+	return parsed as CallbackOutbox;
 }
 
 export function writeCallbacks(outbox: CallbackOutbox): string | null {
@@ -388,8 +345,7 @@ const MONEY_CALLBACKS: ReadonlySet<OwedCallback["type"]> = new Set([
 	"voided",
 ]);
 
-// A money callback's ID names exactly one event. The same ID owed again for a different event fails
-// the write, since the merchant would deduplicate it away.
+// The same money callback ID owed for a different event fails: the merchant would dedupe it away.
 export function appendCallbacks(
 	value: string | null | undefined,
 	owed: OwedCallback[],
@@ -423,7 +379,6 @@ export interface SavedCheckoutResult {
 export interface CheckoutAttempt {
 	hash: string;
 	requestKey?: string;
-	// Seeds the return token, so a replayed create carries the same return URL.
 	tokenNonce?: string;
 	startedAt?: number;
 	result?: SavedCheckoutResult;
@@ -432,31 +387,28 @@ export interface CheckoutAttempt {
 	processingUntil?: number;
 }
 
-function isSavedResult(value: unknown): value is SavedCheckoutResult {
-	return (
-		isRecord(value) &&
-		typeof value.providerOrderId === "string" &&
-		typeof value.providerCheckoutId === "string" &&
-		typeof value.status === "string" &&
-		optionalString(value.expiresAt) &&
-		(value.recovered === undefined || value.recovered === true)
-	);
-}
+const ATTEMPT = rec<CheckoutAttempt>({
+	hash: str,
+	requestKey: optStr,
+	tokenNonce: optStr,
+	startedAt: opt(finite),
+	result: opt(
+		rec<SavedCheckoutResult>({
+			providerOrderId: str,
+			providerCheckoutId: str,
+			status: str,
+			expiresAt: optStr,
+			recovered: flag,
+		}),
+	),
+	hooked: opt(part((value) => typeof value === "boolean")),
+	processingToken: optStr,
+	processingUntil: opt(finite),
+});
 
 export function parseCheckoutAttempt(value: string | null | undefined): CheckoutAttempt | null {
 	if (!value) return null;
 	const attempt: unknown = JSON.parse(value);
-	if (
-		!isRecord(attempt) ||
-		typeof attempt.hash !== "string" ||
-		!optionalString(attempt.requestKey) ||
-		!optionalString(attempt.tokenNonce) ||
-		!optionalNumber(attempt.startedAt) ||
-		!optionalString(attempt.processingToken) ||
-		!optionalNumber(attempt.processingUntil) ||
-		(attempt.hooked !== undefined && typeof attempt.hooked !== "boolean") ||
-		(attempt.result !== undefined && !isSavedResult(attempt.result))
-	)
-		throw new Error("gcc-payments: invalid checkout attempt journal");
-	return attempt as unknown as CheckoutAttempt;
+	if (!ATTEMPT.ok(attempt)) throw new Error("gcc-payments: invalid checkout attempt journal");
+	return attempt as CheckoutAttempt;
 }

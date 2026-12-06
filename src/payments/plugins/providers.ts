@@ -16,7 +16,6 @@ export type PaymentProviderOptionCapabilities = Pick<
 	| "enforcesAllowedMethods"
 >;
 
-/** Why a provider cannot take the amount the request asked about. */
 export type PaymentProviderUnavailableReason = "currency_not_supported" | "amount_below_minimum";
 
 export interface PaymentProviderOption<Id extends string = string> {
@@ -24,7 +23,6 @@ export interface PaymentProviderOption<Id extends string = string> {
 	display: ProviderDisplay;
 	supportedCurrencies: PaymentCurrency[];
 	supportedMethods: PaymentMethod[];
-	/** Smallest chargeable amount per currency, in minor units. */
 	minimumAmountMinor: Partial<Record<PaymentCurrency, number>>;
 	capabilities: PaymentProviderOptionCapabilities;
 	/** Always true without an amount in the query; otherwise whether this provider can take it. */
@@ -36,7 +34,7 @@ export interface PaymentListProvidersResult<Id extends string = string> {
 	providers: PaymentProviderOption<Id>[];
 }
 
-/** An amount to check availability against, as a decimal string in major units. */
+/** `amount` is a decimal string in major units. */
 export interface PaymentListProvidersQuery {
 	amount?: string | undefined;
 	currency?: PaymentCurrency | undefined;
@@ -61,7 +59,7 @@ const listProvidersQuerySchema: PublicSchema<
 
 function providerOption(
 	provider: PaymentProvider,
-	query: PaymentListProvidersQuery = {},
+	query: PaymentListProvidersQuery,
 ): PaymentProviderOption {
 	const { capabilities } = provider;
 	const option: PaymentProviderOption = {
@@ -90,7 +88,6 @@ function providerOption(
 	return option;
 }
 
-/** Public, like the provider list a checkout page renders: it reveals no keys or account data. */
 export function listProvidersEndpoint(providers: Record<string, PaymentProvider>) {
 	return createAuthEndpoint(
 		"/gcc-payments/providers",

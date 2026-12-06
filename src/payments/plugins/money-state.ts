@@ -1,8 +1,6 @@
-// The one transition of every refund's and capture's money state. The first contradiction freezes the
-// money as a dispute that only an operator decision on the current generation resolves.
-import { randomUUID } from "node:crypto";
 import type { PaymentRefundState } from "../core/types";
 import {
+	bookedCaptureMinor,
 	type CaptureEntry,
 	captureGeneration,
 	type DisputedCapture,
@@ -25,53 +23,31 @@ import {
 	settledMinor,
 } from "./ledger";
 
-export interface RefundCopies {
-	states: ReadonlySet<PaymentRefundState>;
-	succeeded: ReadonlySet<number>;
+interface PartialDecision {
+	settledMinor: number;
+	coveredMinor: number;
+	superseded?: readonly number[];
+	scope?: string | undefined;
 }
 
 export type RefundOperatorDecision =
-	| {
-			basis: "dispute" | "omitted";
-			settledMinor: number;
-			coveredMinor: number;
-	  }
-	| {
-			// The provider treats a partial success as final. The evidence releases the rest.
-			basis: "partial";
-			settledMinor: number;
-			coveredMinor: number;
-			superseded?: readonly number[];
-			// Recorded as the decision's generation, so an exact retry is recognized.
-			scope?: string | undefined;
-	  };
+	| { basis: "dispute" | "omitted"; settledMinor: number; coveredMinor: number }
+	| ({ basis: "partial" } & PartialDecision);
 
 export interface RefundTransitionInput {
 	before?: RefundEntry | undefined;
-	copies?: RefundCopies | undefined;
+	copies?: { states: ReadonlySet<PaymentRefundState> } | undefined;
 	raise?: number | undefined;
 	evidenced?: boolean;
 	omittedBy?: PlannedRefund | undefined;
 	acknowledge?: { resolution: string; reviewedMinor?: number | undefined } | undefined;
-	heldPartial?: {
-		settledMinor: number;
-		coveredMinor: number;
-		superseded?: readonly number[];
-		scope?: string;
-	};
+	heldPartial?: PartialDecision;
 	decision?: RefundOperatorDecision | undefined;
 	now: Date;
 	mint: () => string;
 }
 
-export interface RefundTransitionResult {
-	changed: boolean;
-	disputed: boolean;
-	unacknowledgedMinor?: number;
-}
-
-// With nothing settled, a failure of 0 (the whole-failure sentinel) or exactly the claim is consistent.
-// Beside a settlement, a failure of 0 or exactly the unsettled rest is. Any other failure contradicts.
+// A failure of 0 is the whole-failure sentinel.
 function failureConsistent(
 	report: FailureReport,
 	settled: number,
@@ -89,12 +65,11 @@ function failureKey(report: FailureReport): string {
 }
 
 // Judged only on what changed in this write, so evidence an operator reviewed never contradicts again.
-export function contradictsEvidence(
+function contradictsEvidence(
 	entry: RefundEntry,
 	before: RefundEntry | undefined,
-	copies: RefundCopies | undefined,
+	copies: RefundTransitionInput["copies"],
 ): boolean {
-	const money = entry.money;
 	const succeeded = entry.succeeded?.amountMinor ?? 0;
 	const open = entry.open?.amountMinor ?? 0;
 	const grewSuccess = succeeded > (before?.succeeded?.amountMinor ?? 0);
@@ -105,25 +80,22 @@ export function contradictsEvidence(
 	const inWrite = copies?.states.has("succeeded") === true && copies.states.has("failed");
 	if (!grewSuccess && !grewOpen && fresh.length === 0 && !inWrite) return false;
 	const identity = liveIdentityOf(entry);
-	const floor = money?.floorMinor ?? 0;
-	const resolved = money?.resolvedMinor;
+	const floor = entry.money?.floorMinor ?? 0;
+	const resolved = entry.money?.resolvedMinor;
 	if (resolved !== undefined) {
 		const covered = Math.max(resolved, floor);
 		if (grewSuccess && succeeded > floor) return true;
 		if (grewOpen && open > covered) return true;
-		// The decision consumed the evidence it reviewed: only a failure report not recorded before is judged.
 		return fresh.some((report) => !failureConsistent(report, floor, covered, identity));
 	}
 	const settled = Math.max(succeeded, floor);
 	const claim = Math.max(succeeded, open, floor);
-	// A refund only failure reports describe asked for what they say.
 	if (claim === 0) return false;
 	const checked = grewSuccess || grewOpen || inWrite ? failures : fresh;
 	return checked.some((report) => !failureConsistent(report, settled, claim, identity));
 }
 
-// The floor stays what the row booked settled before this write. An earlier operator decision stays
-// decided: only money claimed above it is reserved.
+// The floor stays what the row booked settled before this write.
 function raiseDispute(
 	entry: RefundEntry,
 	before: RefundEntry | undefined,
@@ -148,7 +120,7 @@ function raiseDispute(
 	state.generation = mint();
 }
 
-function advance(state: RefundMoney, entry: RefundEntry, mint: () => string): boolean {
+function advance(state: RefundMoney, entry: RefundEntry, mint: () => string): void {
 	const succeeded = entry.succeeded?.amountMinor ?? 0;
 	let changed = false;
 	if (state.resolvedMinor === undefined && succeeded > state.floorMinor) {
@@ -161,10 +133,8 @@ function advance(state: RefundMoney, entry: RefundEntry, mint: () => string): bo
 		changed = true;
 	}
 	if (changed) state.generation = mint();
-	return changed;
 }
 
-// The provider may keep showing copies the operator reviewed. Those never dispute the refund again.
 function markedAgain(entry: RefundEntry, raise: number | undefined): boolean {
 	if (raise === undefined) return false;
 	const state = entry.money;
@@ -173,34 +143,35 @@ function markedAgain(entry: RefundEntry, raise: number | undefined): boolean {
 	return Math.max(raise, liveClaim(entry)) > covered;
 }
 
-// In order: an operator decision, then evidence, then omission, then a held `partial` decision, then
-// an operator's lift.
+function partialDecision(
+	partial: PartialDecision,
+	generation: string,
+): NonNullable<RefundMoney["decision"]> {
+	return {
+		settledMinor: partial.settledMinor,
+		coveredMinor: partial.coveredMinor,
+		basis: "partial",
+		generation: partial.scope ?? generation,
+		...(partial.superseded && partial.superseded.length > 0
+			? { superseded: [...partial.superseded] }
+			: {}),
+	};
+}
+
 export function transitionRefund(
 	entry: RefundEntry,
 	input: RefundTransitionInput,
-): RefundTransitionResult {
-	const { mint, now } = input;
-	const result: RefundTransitionResult = { changed: false, disputed: false };
-	const decision = input.decision;
+): { unacknowledgedMinor?: number } {
+	const { mint, decision } = input;
 	if (decision) {
 		const money = ensureRefundMoney(entry, mint);
-		const decidedOn = money.generation;
-		if (decision.basis === "partial") {
-			money.decision = {
-				settledMinor: decision.settledMinor,
-				coveredMinor: decision.coveredMinor,
-				basis: "partial",
-				generation: decision.scope ?? decidedOn,
-				...(decision.superseded && decision.superseded.length > 0
-					? { superseded: [...decision.superseded] }
-					: {}),
-			};
-		} else {
+		if (decision.basis === "partial") money.decision = partialDecision(decision, money.generation);
+		else {
 			money.decision = {
 				settledMinor: decision.settledMinor,
 				coveredMinor: decision.coveredMinor,
 				basis: decision.basis,
-				generation: decidedOn,
+				generation: money.generation,
 			};
 			money.floorMinor = Math.max(money.floorMinor, decision.settledMinor);
 			money.resolvedMinor = Math.max(money.resolvedMinor ?? 0, decision.coveredMinor);
@@ -209,32 +180,20 @@ export function transitionRefund(
 			delete money.omitted;
 			money.generation = mint();
 		}
-		result.changed = true;
 	}
-	const before = input.before;
 	if (entry.money?.disputed) {
-		// Frozen: a read may only raise the claim.
 		const claim = Math.max(liveClaim(entry), input.raise ?? 0);
 		if (claim > entry.money.claimMinor) {
 			entry.money.claimMinor = claim;
 			entry.money.generation = mint();
-			result.changed = true;
-			result.disputed = true;
 		}
 	} else if (
 		!decision &&
-		(markedAgain(entry, input.raise) || contradictsEvidence(entry, before, input.copies))
-	) {
-		raiseDispute(entry, before, input.raise ?? 0, mint);
-		result.changed = true;
-		result.disputed = true;
-	} else if (entry.money && !decision) {
-		if (advance(entry.money, entry, mint)) result.changed = true;
-	}
-	if (input.evidenced && entry.money?.omitted) {
-		delete entry.money.omitted;
-		result.changed = true;
-	}
+		(markedAgain(entry, input.raise) || contradictsEvidence(entry, input.before, input.copies))
+	)
+		raiseDispute(entry, input.before, input.raise ?? 0, mint);
+	else if (entry.money && !decision) advance(entry.money, entry, mint);
+	if (input.evidenced && entry.money?.omitted) delete entry.money.omitted;
 	const planned = input.omittedBy;
 	if (planned && !input.evidenced && !entry.money?.disputed && !entry.money?.omitted) {
 		const view = refundView(entry);
@@ -246,27 +205,18 @@ export function transitionRefund(
 		) {
 			const state = ensureRefundMoney(entry, mint);
 			state.omitted = {
-				observedAt: now.toISOString(),
+				observedAt: input.now.toISOString(),
 				claimMinor: view.requestedMinor,
 				generation: state.generation,
 			};
-			result.changed = true;
 		}
 	}
 	const held = input.heldPartial;
 	if (held && !entry.money?.decision) {
 		const state = ensureRefundMoney(entry, mint);
-		state.decision = {
-			settledMinor: held.settledMinor,
-			coveredMinor: held.coveredMinor,
-			basis: "partial",
-			generation: held.scope ?? state.generation,
-			...(held.superseded && held.superseded.length > 0
-				? { superseded: [...held.superseded] }
-				: {}),
-		};
-		result.changed = true;
+		state.decision = partialDecision(held, state.generation);
 	}
+	const result: { unacknowledgedMinor?: number } = {};
 	const acknowledge = input.acknowledge;
 	if (acknowledge) {
 		const settled = settledMinor(refundView(entry));
@@ -277,7 +227,6 @@ export function transitionRefund(
 			amountMinor,
 		};
 		if (settled > amountMinor) result.unacknowledgedMinor = settled - amountMinor;
-		result.changed = true;
 	}
 	pruneRefundMoney(entry);
 	return result;
@@ -303,29 +252,26 @@ export type CaptureEvent =
 	| {
 			kind: "decide";
 			amountMinor: number;
-			rejected?: readonly number[];
+			rejected?: readonly number[] | undefined;
 	  }
 	| {
 			kind: "amend";
 			amountMinor: number;
-			rejected?: readonly number[];
+			rejected?: readonly number[] | undefined;
 	  };
 
-export interface CaptureState {
+interface CaptureState {
 	entries: Ledger["entries"];
 	captures: Record<string, DisputedCapture>;
 }
 
-export interface CaptureTransitionResult {
+interface CaptureTransitionResult {
 	changed: boolean;
 	reopened?: { provenMinor: number; claimedMinor: number; observedMinor: number[] };
 	previousBookedMinor?: number;
-	ignored?: true;
 }
 
-// Every change to the range, decision or confirmation moves the capture's revision, so a read planned
-// before it cannot book or dispute on stale evidence. While disputed, nothing books more than the
-// larger of the proven amount and the existing booking.
+// Every range, decision or confirmation change bumps the revision, so a read planned before it goes stale.
 export function transitionCapture(
 	state: CaptureState,
 	key: string,
@@ -352,8 +298,6 @@ export function transitionCapture(
 		case "report": {
 			const booked = existing?.amountMinor ?? 0;
 			if (held) {
-				// A new value, a wider claim or a changed booking mints a new generation, so a decision prepared on
-				// earlier evidence is stale.
 				const observed = observedOf(held);
 				const fresh = !observed.includes(event.amountMinor);
 				const widened = event.amountMinor > held.claimedMinor;
@@ -374,9 +318,7 @@ export function transitionCapture(
 			}
 			const decided = existing?.decision;
 			if (decided) {
-				// A rejection lineage covers exactly the values it rejected and the current booking, never a historical high.
-				if (decisionCoversReport(decided, decided.rejectedMinor, event.amountMinor))
-					return { changed: false };
+				if (decisionCoversReport(decided, event.amountMinor)) return { changed: false };
 				return {
 					changed: false,
 					reopened: {
@@ -397,8 +339,7 @@ export function transitionCapture(
 		case "conflict": {
 			const decided = existing?.decision;
 			const values = event.observed ?? [event.provenMinor, event.claimedMinor];
-			if (!held && decided && decisionCoversConflict(decided, decided.rejectedMinor, values))
-				return { changed: false, ignored: true };
+			if (!held && decided && decisionCoversConflict(decided, values)) return { changed: false };
 			const proven = Math.min(event.provenMinor, held?.provenMinor ?? event.provenMinor);
 			const claimed = Math.max(event.claimedMinor, held?.claimedMinor ?? event.claimedMinor);
 			const before = held ? observedOf(held) : [];
@@ -450,11 +391,10 @@ export function transitionCapture(
 		}
 		case "decide": {
 			const target = entry();
-			const previous = target.decision ? target.decision.amountMinor : target.amountMinor;
+			const previous = bookedCaptureMinor(target);
 			target.amountMinor = Math.max(target.amountMinor, event.amountMinor);
 			const generation = held?.generation ?? target.decision?.generation ?? context.mint();
-			// A rejection covers the values it rejected and its own amount, never the range between them. A
-			// rejection on top of a rejection lineage carries the earlier values forward.
+			// A rejection covers the values it rejected and its own amount, never the range between them.
 			const carried = target.decision?.rejectedMinor;
 			target.decision =
 				event.rejected !== undefined
@@ -481,8 +421,6 @@ export function transitionCapture(
 			const previous = decided.amountMinor;
 			existing.amountMinor = Math.max(existing.amountMinor, event.amountMinor);
 			const rejected = event.rejected ?? decided.rejectedMinor;
-			// A decision on evidence keeps the range it reviewed, widened to the new amount, so reports inside it
-			// stay final.
 			existing.decision =
 				rejected !== undefined
 					? {
@@ -512,20 +450,16 @@ export function amendCaptureState(
 	key: string,
 	id: string,
 	amountMinor: number,
-	context: { now: Date; mint: () => string } = { now: new Date(), mint: randomUUID },
+	context: { now: Date; mint: () => string },
 	rejected?: readonly number[],
 ): number | undefined {
-	const result = transitionCapture(
-		{
-			entries: ledger.entries,
-			captures: ledger.discrepancy?.captures ?? {},
-		},
+	return transitionCapture(
+		{ entries: ledger.entries, captures: ledger.discrepancy?.captures ?? {} },
 		key,
 		id,
-		{ kind: "amend", amountMinor, ...(rejected !== undefined ? { rejected } : {}) },
+		{ kind: "amend", amountMinor, rejected },
 		context,
-	);
-	return result.changed ? result.previousBookedMinor : undefined;
+	).previousBookedMinor;
 }
 
 export function bookCapture(
@@ -533,19 +467,15 @@ export function bookCapture(
 	key: string,
 	id: string,
 	amountMinor: number,
-	context: { now: Date; mint: () => string } = { now: new Date(), mint: randomUUID },
+	context: { now: Date; mint: () => string },
 ): DisputedCapture | undefined {
-	const result = transitionCapture(
-		{
-			entries: ledger.entries,
-			captures: ledger.discrepancy?.captures ?? {},
-		},
+	return transitionCapture(
+		{ entries: ledger.entries, captures: ledger.discrepancy?.captures ?? {} },
 		key,
 		id,
 		{ kind: "report", amountMinor },
 		context,
-	);
-	return result.reopened;
+	).reopened;
 }
 
 export function decideCaptureState(
@@ -554,7 +484,7 @@ export function decideCaptureState(
 	id: string,
 	amountMinor: number,
 	disputed: DisputedCapture,
-	context: { now: Date; mint: () => string } = { now: new Date(), mint: randomUUID },
+	context: { now: Date; mint: () => string },
 	rejected?: readonly number[],
 ): number {
 	const block = ledger.discrepancy;
@@ -567,7 +497,7 @@ export function decideCaptureState(
 		{ entries: ledger.entries, captures },
 		key,
 		id,
-		{ kind: "decide", amountMinor, ...(rejected !== undefined ? { rejected } : {}) },
+		{ kind: "decide", amountMinor, rejected },
 		context,
 	);
 	if (block) {
@@ -578,7 +508,7 @@ export function decideCaptureState(
 	return result.previousBookedMinor ?? 0;
 }
 
-export function blockHoldsAnything(block: NonNullable<Ledger["discrepancy"]>): boolean {
+function blockHoldsAnything(block: NonNullable<Ledger["discrepancy"]>): boolean {
 	return (
 		(block.refundIds?.length ?? 0) > 0 ||
 		(block.voidIds?.length ?? 0) > 0 ||

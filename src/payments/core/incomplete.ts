@@ -1,6 +1,8 @@
 import type { PaymentIncompleteKind, PaymentOrderState } from "./types";
 
 const STRENGTH: Readonly<Record<PaymentIncompleteKind, number>> = { scope: 0, limit: 1, gap: 2 };
+const isKind = (kind: unknown): kind is PaymentIncompleteKind =>
+	kind === "scope" || kind === "limit" || kind === "gap";
 
 export interface IncompleteNote {
 	reason: string;
@@ -33,7 +35,6 @@ export function incompleteFields(
 	};
 }
 
-/** Every contributing kind, so a `"scope"` beside a stronger `"limit"` is not lost. */
 export function incompleteKindsOf(
 	remote: Pick<PaymentOrderState, "incomplete" | "incompleteKind" | "incompleteKinds">,
 ): ReadonlySet<PaymentIncompleteKind> {
@@ -41,8 +42,7 @@ export function incompleteKindsOf(
 	if (strongest === undefined) return new Set();
 	const kinds = new Set<PaymentIncompleteKind>([strongest]);
 	if (Array.isArray(remote.incompleteKinds))
-		for (const kind of remote.incompleteKinds)
-			if (kind === "scope" || kind === "limit" || kind === "gap") kinds.add(kind);
+		for (const kind of remote.incompleteKinds) if (isKind(kind)) kinds.add(kind);
 	return kinds;
 }
 
@@ -51,9 +51,5 @@ export function incompleteKindOf(
 	remote: Pick<PaymentOrderState, "incomplete" | "incompleteKind">,
 ): PaymentIncompleteKind | undefined {
 	if (remote.incomplete === undefined) return undefined;
-	return remote.incompleteKind === "scope" ||
-		remote.incompleteKind === "limit" ||
-		remote.incompleteKind === "gap"
-		? remote.incompleteKind
-		: "gap";
+	return isKind(remote.incompleteKind) ? remote.incompleteKind : "gap";
 }

@@ -79,8 +79,7 @@ export const gccPayments = <
 				max: 30,
 				pathMatcher: (path: string) => path.startsWith("/gcc-payments/admin/"),
 			},
-			// Webhooks are authenticated and come from a few provider IPs, so a per-IP limit would only
-			// drop bursts.
+			// Webhooks are authenticated and come from a few provider IPs: a per-IP limit only drops bursts.
 			{
 				window: 60,
 				max: Number.MAX_SAFE_INTEGER,

@@ -8,7 +8,6 @@ import {
 } from "better-auth/api";
 import { z } from "zod";
 import { errorMessage, PAYMENT_ERROR_CODES, PaymentPluginError } from "../core/errors";
-import { ledgerKey } from "../core/ledger";
 import { parseAmount } from "../core/money";
 import type { PaymentProvider } from "../core/provider";
 import type { PublicSchema } from "../core/schema";
@@ -33,6 +32,7 @@ import type { PaymentEngine, PaymentOptions } from "../plugin-types";
 import { heldRefundIds, MAX_NAMED_REFUNDS, refundResponse } from "./attribution";
 import {
 	amendCaptureDecision,
+	bookedCapture,
 	captureCeiling,
 	captureFixedFloor,
 	captureRefundFloor,
@@ -40,7 +40,7 @@ import {
 	resolveCapture,
 } from "./capture-command";
 import { commandInputHash, deriveIdempotencyKey } from "./command-input";
-import { commitBlock, evidencePlan, rederivePatch } from "./commit";
+import { openEvidence, rederivePatch } from "./commit";
 import { providerDiscrepancy, standingDiscrepancy } from "./discrepancy";
 import {
 	awaitingCommands,
@@ -49,7 +49,6 @@ import {
 	readCommands,
 } from "./journals";
 import {
-	bookedCaptureMinor,
 	type CaptureDecision,
 	captureGeneration,
 	type DiscrepancyResolution,
@@ -73,10 +72,9 @@ import {
 	resolveRefundOwner,
 	runMoneyCommand,
 } from "./money-command";
-import { observedPatch } from "./observation";
 import { isBalanceFailure, type OrderRecord, orderById } from "./order";
 import { ORDER_MODEL, WEBHOOK_EVENT_MODEL } from "./order-store";
-import { refreshOrder } from "./orders";
+import { findOrder, notFound, refreshOrder, syncOrder } from "./orders";
 import { adminRemote, publicOrder } from "./public-order";
 import {
 	deliverCallbacksQuietly,
@@ -89,7 +87,6 @@ import {
 import {
 	type AdminRefundResponse,
 	checkRefund,
-	confirmObservedCommands,
 	dispatchRefund,
 	partialExtensionToken,
 	type RefundDeps,
@@ -124,6 +121,7 @@ import {
 	type PaginationQueryInput,
 	paginationQuery,
 	refreshQuerySchema,
+	requireProvider,
 } from "./shared";
 import { isDiscrepancy } from "./validate";
 import type { StoredWebhookEvent } from "./webhook-events";
@@ -140,7 +138,6 @@ export interface AdminRefundBody {
 	reason?: string | undefined;
 }
 
-/** The refund amount as sent: a decimal string, or a number the plugin turns into one. */
 export interface AdminRefundBodyInput extends Omit<AdminRefundBody, "totalAmount"> {
 	totalAmount: { amount: string | number; currency: PaymentMoney["currency"] };
 }
@@ -251,6 +248,14 @@ export type AdminResolveCommandBody =
 	  });
 
 const commandIdSchema = z.string().min(1).max(64);
+const refundIdsSchema = z
+	.array(z.string().min(1).max(255))
+	.min(1)
+	.max(MAX_NAMED_REFUNDS)
+	.optional();
+// Declared so that sending one is refused, not silently stripped.
+const refused = (message: string) =>
+	z.custom<undefined>((value) => value === undefined, { message }).optional();
 const resolveCommandBodySchema: PublicSchema<AdminResolveCommandBody> = z.discriminatedUnion(
 	"outcome",
 	[
@@ -258,29 +263,15 @@ const resolveCommandBodySchema: PublicSchema<AdminResolveCommandBody> = z.discri
 			commandId: commandIdSchema,
 			outcome: z.literal("applied"),
 			refundId: z.string().min(1).max(255).optional(),
-			refundIds: z.array(z.string().min(1).max(255)).min(1).max(MAX_NAMED_REFUNDS).optional(),
-			// Declared so that sending one is refused, not silently stripped.
-			disownRefundIds: z
-				.custom<undefined>((value) => value === undefined, {
-					message: 'disownRefundIds applies only to outcome "not_applied"',
-				})
-				.optional(),
+			refundIds: refundIdsSchema,
+			disownRefundIds: refused('disownRefundIds applies only to outcome "not_applied"'),
 		}),
 		z.object({
 			commandId: commandIdSchema,
 			outcome: z.literal("not_applied"),
-			disownRefundIds: z.array(z.string().min(1).max(255)).min(1).max(MAX_NAMED_REFUNDS).optional(),
-			// Declared so that sending one is refused, not silently stripped.
-			refundId: z
-				.custom<undefined>((value) => value === undefined, {
-					message: 'refundId applies only to outcome "applied"',
-				})
-				.optional(),
-			refundIds: z
-				.custom<undefined>((value) => value === undefined, {
-					message: 'refundIds applies only to outcome "applied"',
-				})
-				.optional(),
+			disownRefundIds: refundIdsSchema,
+			refundId: refused('refundId applies only to outcome "applied"'),
+			refundIds: refused('refundIds applies only to outcome "applied"'),
 		}),
 	],
 );
@@ -288,7 +279,6 @@ const resolveCommandBodySchema: PublicSchema<AdminResolveCommandBody> = z.discri
 /** What the operator verified on the provider dashboard about a refund the provider settled only in part. */
 export interface AdminResolveRefundBody {
 	refundId: string;
-	/** What the provider settled for the refund, in the order's currency. */
 	settledAmount: PaymentMoney;
 	/** The generation the operator reviewed (`openRefunds[].generation`). A newer one answers 409 `DECISION_STALE`. */
 	generation?: string | undefined;
@@ -296,7 +286,6 @@ export interface AdminResolveRefundBody {
 	disputeGeneration?: string | undefined;
 }
 
-/** The settled amount as sent: a decimal string, or a number the plugin turns into one. */
 export interface AdminResolveRefundBodyInput extends Omit<AdminResolveRefundBody, "settledAmount"> {
 	settledAmount: { amount: string | number; currency: PaymentMoney["currency"] };
 }
@@ -313,7 +302,6 @@ export interface AdminResolveRefundResponse {
 	resolved: true;
 	refundId: string;
 	settledAmountMinor: number;
-	/** What the order released for this refund when the call answered. */
 	releasedAmountMinor: number;
 	/** What the order still reserves for this refund until a read reports `settledAmountMinor` settled. */
 	pendingReleaseAmountMinor: number;
@@ -321,7 +309,6 @@ export interface AdminResolveRefundResponse {
 	refund: "updated" | "corrected" | "unchanged";
 	/** What the decision rested on: a final partial settlement, a dispute, or a refund the latest read omits. */
 	basis: "partial" | "dispute" | "omitted";
-	/** The earlier final amount a `corrected` decision replaced. */
 	previousSettledAmountMinor?: number;
 	order: PaymentAdminOrder;
 }
@@ -331,13 +318,10 @@ export interface AdminResolveCaptureBody {
 	captureId: string;
 	/** The gross capture, within `discrepancy.captures[id].decidable` or its `rejectable` range. */
 	capturedAmount: PaymentMoney;
-	/** The dispute's generation you reviewed (`discrepancy.captures[id].generation`). */
 	generation: string;
-	/** Why you decided so, recorded in `order.captureDecisions`. */
 	reason?: string | undefined;
 }
 
-/** The capture amount as sent: a decimal string, or a number the plugin turns into one. */
 export interface AdminResolveCaptureBodyInput
 	extends Omit<AdminResolveCaptureBody, "capturedAmount"> {
 	capturedAmount: { amount: string | number; currency: PaymentMoney["currency"] };
@@ -355,7 +339,6 @@ const resolveCaptureBodySchema: PublicSchema<
 
 /** An operator's audited correction of their own earlier capture decision. */
 export interface AdminAmendCaptureBody {
-	/** The provider's capture (payment) ID, as `order.captureDecisions[].captureId` names it. */
 	captureId: string;
 	/** The latest decision for the capture you reviewed (`order.captureDecisions[].id`). */
 	decisionId: string;
@@ -363,7 +346,6 @@ export interface AdminAmendCaptureBody {
 	reason: string;
 }
 
-/** The amendment as sent: the amount as a decimal string, or a number the plugin turns into one. */
 export interface AdminAmendCaptureBodyInput extends Omit<AdminAmendCaptureBody, "capturedAmount"> {
 	capturedAmount: { amount: string | number; currency: PaymentMoney["currency"] };
 }
@@ -381,7 +363,6 @@ export interface AdminAmendCaptureResponse {
 	captureId: string;
 	capturedAmountMinor: number;
 	previousCapturedAmountMinor: number;
-	/** `updated` when this call recorded the amendment; `unchanged` on a retry or the same amount. */
 	capture: "updated" | "unchanged";
 	/** The amendment booked less than before: the capture callback carries `correction: true`. */
 	correction: boolean;
@@ -394,7 +375,6 @@ export interface AdminResolveCaptureResponse {
 	captureId: string;
 	capturedAmountMinor: number;
 	previousCapturedAmountMinor: number;
-	/** `updated` when this call recorded the decision; `unchanged` on a retry of the same one. */
 	capture: "updated" | "unchanged";
 	/** The decision booked less than before: the capture callback carries `correction: true`. */
 	correction: boolean;
@@ -407,7 +387,6 @@ export interface AdminResolveCommandResponse {
 	operation: JournalOperation;
 	reference: string;
 	outcome: OperatorOutcome;
-	/** `unchanged` when the journal already said this: the endpoint is idempotent. */
 	command: OperatorResolution;
 	/** The observed-only refunds the release disowned; a repeat of the release answers them again. */
 	disownedRefundIds?: string[];
@@ -428,7 +407,7 @@ export interface AdminResolveRefundOwnerBody {
 const resolveRefundOwnerBodySchema: PublicSchema<AdminResolveRefundOwnerBody> = z
 	.object({
 		refundId: z.string().min(1).max(255).optional(),
-		refundIds: z.array(z.string().min(1).max(255)).min(1).max(MAX_NAMED_REFUNDS).optional(),
+		refundIds: refundIdsSchema,
 		commandId: commandIdSchema.nullable(),
 		reason: z.string().trim().min(1).max(500),
 	})
@@ -485,7 +464,7 @@ export interface AdminVerifyRefundsResponse {
 	order: PaymentAdminOrder;
 }
 
-export async function assertAdmin(
+async function assertAdmin(
 	isAuthorized: AdminAuthorizer,
 	ctx: GenericEndpointContext,
 ): Promise<{ user: User; session: Session }> {
@@ -597,7 +576,6 @@ function openRefunds(order: OrderRecord): PaymentOrderOpenRefund[] {
 				: undefined;
 		if (!open && !standing && extensionToken === undefined) return [];
 		const settledMinor = view.state === "succeeded" ? view.amountMinor : 0;
-		// What the order actually reserves: the booked entry only, never a block's retained evidence.
 		const reservedMinor = !open
 			? 0
 			: view.state === "succeeded"
@@ -609,7 +587,6 @@ function openRefunds(order: OrderRecord): PaymentOrderOpenRefund[] {
 		return [
 			{
 				refundId: entry.id,
-				// A standing dispute over a failure the evidence also contradicts is held open: pending.
 				state: view.state === "failed" ? "pending" : view.state,
 				requestedMinor: effectiveClaimMinor,
 				settledMinor,
@@ -688,9 +665,8 @@ function discrepancyOf(order: OrderRecord): PaymentOrderDiscrepancy | null {
 					captures: Object.fromEntries(
 						Object.entries(blocked.captures).map(([id, capture]) => {
 							const provider = { id: order.provider };
-							const entry = ledger.entries[ledgerKey(provider, { kind: "captured", id })];
 							// What the ledger books, never the proven amount standing in for a booking that did not happen.
-							const booked = entry?.kind === "captured" ? bookedCaptureMinor(entry) : 0;
+							const booked = bookedCapture(ledger, provider, id);
 							const refundFloorMinor = captureRefundFloor(order, ledger, provider, id);
 							const ceilingMinor = captureCeiling(order, ledger, provider, id);
 							const fixedFloorMinor = captureFixedFloor(order, ledger, provider, id);
@@ -844,22 +820,18 @@ function captureDecisionOf(decision: CaptureDecision): PaymentOrderCaptureDecisi
 }
 
 function adminOrder(order: OrderRecord): PaymentAdminOrder {
+	const commands = unresolvedCommands(order);
+	const ledger = readLedger(order.appliedOperations);
 	return {
 		...publicOrder(order),
-		commands: unresolvedCommands(order),
+		commands,
 		openRefunds: openRefunds(order),
 		discrepancy: discrepancyOf(order),
-		discrepancyResolutions: (readLedger(order.appliedOperations).discrepancyResolutions ?? []).map(
-			resolutionOf,
-		),
-		refundVerifications: (readLedger(order.appliedOperations).refundVerifications ?? []).map(
-			verificationOf,
-		),
-		refundDecisions: (readLedger(order.appliedOperations).refundDecisions ?? []).map(decisionOf),
-		captureDecisions: (readLedger(order.appliedOperations).captureDecisions ?? []).map(
-			captureDecisionOf,
-		),
-		refundOwnership: (readLedger(order.appliedOperations).refundOwnership ?? []).map(ownershipOf),
+		discrepancyResolutions: (ledger.discrepancyResolutions ?? []).map(resolutionOf),
+		refundVerifications: (ledger.refundVerifications ?? []).map(verificationOf),
+		refundDecisions: (ledger.refundDecisions ?? []).map(decisionOf),
+		captureDecisions: (ledger.captureDecisions ?? []).map(captureDecisionOf),
+		refundOwnership: (ledger.refundOwnership ?? []).map(ownershipOf),
 	};
 }
 
@@ -875,27 +847,45 @@ function ownershipOf(decision: RefundOwnershipDecision): PaymentOrderRefundOwner
 	};
 }
 
-async function findAdminOrder(
+function orderAmount(row: OrderRecord, money: PaymentMoney, what: string): number {
+	if (money.currency !== row.currency)
+		throw badRequest(
+			"CURRENCY_NOT_SUPPORTED_BY_PROVIDER",
+			`${what} currency ${money.currency} does not match order currency ${row.currency}`,
+		);
+	return parseAmount(money);
+}
+
+function namedRefundIds(
+	body: { refundId?: string | undefined; refundIds?: string[] | undefined },
+	what: string,
+): string[] {
+	const refundIds = [
+		...new Set([
+			...(body.refundId !== undefined ? [body.refundId] : []),
+			...(body.refundIds ?? []),
+		]),
+	];
+	if (refundIds.length > MAX_NAMED_REFUNDS)
+		throw badRequest("INVALID_RESOURCE_ID", `${what} names at most ${MAX_NAMED_REFUNDS} refunds`);
+	return refundIds;
+}
+
+function reconcileFailed(
 	ctx: GenericEndpointContext,
-	providerOrderId: string,
-): Promise<OrderRecord> {
-	const matches = await ctx.context.adapter.findMany<OrderRecord>({
-		model: ORDER_MODEL,
-		where: [{ field: "providerOrderId", value: providerOrderId }],
-		limit: 2,
-	});
-	if (matches.length > 1)
-		throw new APIError("CONFLICT", {
-			message: PAYMENT_ERROR_CODES.ORDER_AMBIGUOUS.message,
-			code: "ORDER_AMBIGUOUS",
+	error: unknown,
+	operation: string,
+	read: string,
+): never {
+	if (isProviderReadFailure(error)) {
+		const detail = errorMessage(error);
+		ctx.context.logger.error(`gcc-payments: ${read} failed: ${detail}`);
+		throw new APIError("BAD_GATEWAY", {
+			message: `${PAYMENT_ERROR_CODES.RECONCILE_FAILED.message}: ${detail}`,
+			code: "RECONCILE_FAILED",
 		});
-	const [row] = matches;
-	if (!row)
-		throw new APIError("NOT_FOUND", {
-			message: PAYMENT_ERROR_CODES.ORDER_NOT_FOUND.message,
-			code: "ORDER_NOT_FOUND",
-		});
-	return row;
+	}
+	mapProviderFailure(ctx, error, operation, "RECONCILE_FAILED");
 }
 
 export const admin = (adminOptions: AdminSubpluginOptions) => {
@@ -910,13 +900,8 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 			const session = await assertAdmin(adminOptions.isAuthorized, ctx);
 			const providerOrderId = ctx.params?.providerOrderId;
 			if (!providerOrderId) throw badRequest("INVALID_RESOURCE_ID");
-			const row = await findAdminOrder(ctx, providerOrderId);
-			const provider = Object.hasOwn(providers, row.provider) ? providers[row.provider] : undefined;
-			if (!provider)
-				throw new APIError("BAD_REQUEST", {
-					message: `${PAYMENT_ERROR_CODES.PROVIDER_NOT_CONFIGURED.message}: \`${row.provider}\``,
-					code: "PROVIDER_NOT_CONFIGURED",
-				});
+			const row = await findOrder(ctx, [{ field: "providerOrderId", value: providerOrderId }]);
+			const provider = requireProvider(providers, row.provider);
 			return { providerOrderId, row, provider, where: orderById(row.id), actor: session.user.id };
 		}
 
@@ -924,29 +909,37 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 			return (order: OrderRecord) => rederivePatch(ctx, engine, provider, order);
 		}
 
-		// Owed callbacks are delivered before the answer, a refusal included: releasing a claim can book a reversal.
+		async function respond(ctx: GenericEndpointContext, row: OrderRecord) {
+			if (ctx.query?.refresh !== true) return ctx.json(adminOrder(row));
+			const refreshed = await refreshOrder(ctx, engine, providers, row, options);
+			return ctx.json({
+				...adminOrder(refreshed.order),
+				...(refreshed.remote ? { remote: adminRemote(refreshed.remote) } : {}),
+			});
+		}
+
+		async function reloadAndDeliver(ctx: GenericEndpointContext, row: OrderRecord) {
+			const order = await reload(ctx, row);
+			await deliverCallbacksQuietly(ctx, engine, order);
+			return order;
+		}
+
 		async function runAdminCommand<Response extends object, Checked = undefined>(
 			ctx: GenericEndpointContext,
 			provider: PaymentProvider,
-			spec: Omit<MoneyCommandSpec<Checked>, "block" | "rederive" | "observe">,
+			spec: Omit<MoneyCommandSpec<Checked>, "rederive" | "writer">,
 			execute: (command: MoneyCommand<Checked>) => Promise<Response>,
 			order: OrderRecord,
 		) {
-			const replay = (saved: Record<string, unknown>) => saved as Response;
-			// Taken before the provider call: the guarded commit drops capture money read under an older revision.
-			const plan = evidencePlan(order);
+			const writer = openEvidence(ctx, { engine, provider }, spec.where, order);
 			try {
 				const response = await runMoneyCommand<Response, Checked>(
 					ctx,
 					{
 						...spec,
 						rederive: rederive(ctx, provider),
-						observe: (row, observed) =>
-							observedPatch(ctx, engine, provider, row, observed, [], { plan }),
-						block: async (error) => {
-							await commitBlock(ctx, { engine, provider }, spec.where, error, {}, plan);
-						},
-						replay,
+						writer,
+						replay: (saved) => saved as Response,
 					},
 					execute,
 				);
@@ -979,9 +972,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 					await recoverOperatorHold(ctx, refundDeps, orderById(row.id), entry, latest).catch(
 						unverified,
 					);
-			const order = await reload(ctx, row);
-			await deliverCallbacksQuietly(ctx, engine, order);
-			return order;
+			return reloadAndDeliver(ctx, row);
 		}
 
 		return {
@@ -1013,28 +1004,15 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 			),
 			gccPaymentsAdminGetOrder: createAuthEndpoint(
 				"/gcc-payments/admin/orders/:providerOrderId",
-				{
-					method: "GET",
-					query: refreshQuerySchema,
-					use: [sessionMiddleware],
-				},
+				{ method: "GET", query: refreshQuerySchema, use: [sessionMiddleware] },
 				async (ctx): Promise<PaymentAdminOrderWithRemote> => {
 					const { row } = await loadAdminOrder(ctx);
-					if (ctx.query?.refresh !== true) return ctx.json(adminOrder(row));
-					const refreshed = await refreshOrder(ctx, engine, providers, row, options);
-					return ctx.json({
-						...adminOrder(refreshed.order),
-						...(refreshed.remote ? { remote: adminRemote(refreshed.remote) } : {}),
-					});
+					return respond(ctx, row);
 				},
 			),
 			gccPaymentsAdminGetOrderByReferenceId: createAuthEndpoint(
 				"/gcc-payments/admin/orders/reference-id/:referenceId",
-				{
-					method: "GET",
-					query: refreshQuerySchema,
-					use: [sessionMiddleware],
-				},
+				{ method: "GET", query: refreshQuerySchema, use: [sessionMiddleware] },
 				async (ctx) => {
 					await assertAdmin(adminOptions.isAuthorized, ctx);
 					const referenceId = ctx.params?.referenceId;
@@ -1044,17 +1022,8 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 								where: [{ field: "orderReferenceId", value: referenceId }],
 							})
 						: null;
-					if (!row)
-						throw new APIError("NOT_FOUND", {
-							message: PAYMENT_ERROR_CODES.ORDER_NOT_FOUND.message,
-							code: "ORDER_NOT_FOUND",
-						});
-					if (ctx.query?.refresh !== true) return ctx.json(adminOrder(row));
-					const refreshed = await refreshOrder(ctx, engine, providers, row, options);
-					return ctx.json({
-						...adminOrder(refreshed.order),
-						...(refreshed.remote ? { remote: adminRemote(refreshed.remote) } : {}),
-					});
+					if (!row) throw notFound();
+					return respond(ctx, row);
 				},
 			),
 			gccPaymentsAdminRefund: createAuthEndpoint(
@@ -1062,12 +1031,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 				{ method: "POST", body: refundBodySchema, use: [sessionMiddleware] },
 				async (ctx) => {
 					const { providerOrderId, provider, row, where } = await loadAdminOrder(ctx);
-					if (ctx.body.totalAmount.currency !== row.currency)
-						throw badRequest(
-							"CURRENCY_NOT_SUPPORTED_BY_PROVIDER",
-							`refund currency ${ctx.body.totalAmount.currency} does not match order currency ${row.currency}`,
-						);
-					const amountMinor = parseAmount(ctx.body.totalAmount);
+					const amountMinor = orderAmount(row, ctx.body.totalAmount, "refund");
 					if (amountMinor <= 0) throw badRequest("INVALID_AMOUNT");
 					const input = { ...compact(ctx.body), providerOrderId };
 					const requestKey = deriveIdempotencyKey(
@@ -1099,8 +1063,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 						async (command) => {
 							const outcome =
 								command.state === "pending"
-									? // An earlier dispatch's outcome is unknown: recovery re-sends only when that cannot refund twice.
-										await recoverRefundCommand(ctx, deps, where, command.entry, row)
+									? await recoverRefundCommand(ctx, deps, where, command.entry, row)
 									: await dispatchRefund(ctx, deps, where, command.entry, target, row, { command });
 							if (outcome.kind === "settled") return outcome.response;
 							if (outcome.kind === "failed")
@@ -1210,17 +1173,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 				async (ctx): Promise<AdminResolveCommandResponse> => {
 					const { providerOrderId, provider, row, where, actor } = await loadAdminOrder(ctx);
 					const { commandId, outcome } = ctx.body;
-					const refundIds = [
-						...new Set([
-							...(ctx.body.refundId !== undefined ? [ctx.body.refundId] : []),
-							...(ctx.body.refundIds ?? []),
-						]),
-					];
-					if (refundIds.length > MAX_NAMED_REFUNDS)
-						throw badRequest(
-							"INVALID_RESOURCE_ID",
-							`A resolution names at most ${MAX_NAMED_REFUNDS} refunds`,
-						);
+					const refundIds = namedRefundIds(ctx.body, "A resolution");
 					// An ID that never carries money (a Moyasar request's attempt ID) would leave a hold read forever.
 					for (const refundId of refundIds)
 						if (provider.refundIdCarriesMoney?.(refundId) === false)
@@ -1256,7 +1209,6 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 										},
 						}),
 					);
-					// The operator's word moves no money: the follow-up read records what happened.
 					const order = await followUpResolution(ctx, provider, row, providerOrderId);
 					return ctx.json({
 						resolved: true,
@@ -1272,17 +1224,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 				{ method: "POST", body: resolveRefundOwnerBodySchema, use: [sessionMiddleware] },
 				async (ctx): Promise<AdminResolveRefundOwnerResponse> => {
 					const { provider, row, where, actor } = await loadAdminOrder(ctx);
-					const refundIds = [
-						...new Set([
-							...(ctx.body.refundId !== undefined ? [ctx.body.refundId] : []),
-							...(ctx.body.refundIds ?? []),
-						]),
-					];
-					if (refundIds.length > MAX_NAMED_REFUNDS)
-						throw badRequest(
-							"INVALID_RESOURCE_ID",
-							`An ownership decision names at most ${MAX_NAMED_REFUNDS} refunds`,
-						);
+					const refundIds = namedRefundIds(ctx.body, "An ownership decision");
 					const outcome = await operatorDecision(() =>
 						resolveRefundOwner(ctx, where, {
 							refundIds,
@@ -1292,8 +1234,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 							rederive: rederive(ctx, provider),
 						}),
 					);
-					const order = await reload(ctx, row);
-					await deliverCallbacksQuietly(ctx, engine, order);
+					const order = await reloadAndDeliver(ctx, row);
 					return ctx.json({
 						resolved: true as const,
 						refundIds,
@@ -1310,12 +1251,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 				async (ctx): Promise<AdminResolveRefundResponse> => {
 					const { providerOrderId, provider, row, where, actor } = await loadAdminOrder(ctx);
 					const { refundId, settledAmount, generation, disputeGeneration } = ctx.body;
-					if (settledAmount.currency !== row.currency)
-						throw badRequest(
-							"CURRENCY_NOT_SUPPORTED_BY_PROVIDER",
-							`settled currency ${settledAmount.currency} does not match order currency ${row.currency}`,
-						);
-					const settledMinor = parseAmount(settledAmount);
+					const settledMinor = orderAmount(row, settledAmount, "settled");
 					const outcome = await operatorDecision(() =>
 						resolveRefundRemainder(ctx, { engine, provider }, where, refundId, settledMinor, {
 							actor,
@@ -1325,7 +1261,6 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 					);
 					const order = await followUpResolution(ctx, provider, row, providerOrderId);
 					const after = readLedger(order.appliedOperations);
-					// What the block still holds is not committed: the decision releases nothing until the block clears.
 					const decision = refundDecisionEntry(after, provider, refundId);
 					const entry = decision?.entry;
 					const heldEvidence = after.discrepancy?.refundEvidence?.[refundId];
@@ -1373,12 +1308,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 				async (ctx): Promise<AdminResolveCaptureResponse> => {
 					const { provider, row, where, actor } = await loadAdminOrder(ctx);
 					const { captureId, capturedAmount, generation, reason } = ctx.body;
-					if (capturedAmount.currency !== row.currency)
-						throw badRequest(
-							"CURRENCY_NOT_SUPPORTED_BY_PROVIDER",
-							`capture currency ${capturedAmount.currency} does not match order currency ${row.currency}`,
-						);
-					const capturedMinor = parseAmount(capturedAmount);
+					const capturedMinor = orderAmount(row, capturedAmount, "capture");
 					const outcome = await operatorDecision(() =>
 						resolveCapture(ctx, { engine, provider }, where, captureId, capturedMinor, {
 							actor,
@@ -1386,9 +1316,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 							...(reason !== undefined ? { reason } : {}),
 						}),
 					);
-					// No provider read follows: a read cannot raise a decided capture.
-					const order = await reload(ctx, row);
-					await deliverCallbacksQuietly(ctx, engine, order);
+					const order = await reloadAndDeliver(ctx, row);
 					return ctx.json({
 						resolved: true as const,
 						captureId,
@@ -1406,12 +1334,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 				async (ctx): Promise<AdminAmendCaptureResponse> => {
 					const { provider, row, where, actor } = await loadAdminOrder(ctx);
 					const { captureId, capturedAmount, decisionId, reason } = ctx.body;
-					if (capturedAmount.currency !== row.currency)
-						throw badRequest(
-							"CURRENCY_NOT_SUPPORTED_BY_PROVIDER",
-							`capture currency ${capturedAmount.currency} does not match order currency ${row.currency}`,
-						);
-					const capturedMinor = parseAmount(capturedAmount);
+					const capturedMinor = orderAmount(row, capturedAmount, "capture");
 					const outcome = await operatorDecision(() =>
 						amendCaptureDecision(ctx, { engine, provider }, where, captureId, capturedMinor, {
 							actor,
@@ -1419,8 +1342,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 							reason,
 						}),
 					);
-					const order = await reload(ctx, row);
-					await deliverCallbacksQuietly(ctx, engine, order);
+					const order = await reloadAndDeliver(ctx, row);
 					return ctx.json({
 						amended: true as const,
 						captureId,
@@ -1439,7 +1361,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 				async (ctx): Promise<AdminResolveDiscrepancyResponse> => {
 					const { providerOrderId, provider, row, actor } = await loadAdminOrder(ctx);
 					const { generation, reason } = ctx.body;
-					const notFound = () =>
+					const missing = () =>
 						new APIError("NOT_FOUND", {
 							code: "DISCREPANCY_NOT_FOUND",
 							message: PAYMENT_ERROR_CODES.DISCREPANCY_NOT_FOUND.message,
@@ -1455,7 +1377,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 							message: `${PAYMENT_ERROR_CODES.DISCREPANCY_UNRESOLVED.message} (${why})`,
 						});
 					const blocked = standingDiscrepancy(row);
-					if (!blocked) throw notFound();
+					if (!blocked) throw missing();
 					if (blocked.generation !== generation)
 						throw changed(`the order's block is generation ${blocked.generation}`);
 					const id = randomUUID();
@@ -1471,17 +1393,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 							);
 							throw unresolvedBlock(`the provider's money still does not add up: ${error.message}`);
 						}
-						if (isProviderReadFailure(error)) {
-							const detail = errorMessage(error);
-							ctx.context.logger.error(
-								`gcc-payments: discrepancy resolution read failed: ${detail}`,
-							);
-							throw new APIError("BAD_GATEWAY", {
-								message: `${PAYMENT_ERROR_CODES.RECONCILE_FAILED.message}: ${detail}`,
-								code: "RECONCILE_FAILED",
-							});
-						}
-						mapProviderFailure(ctx, error, "discrepancy resolution", "RECONCILE_FAILED");
+						reconcileFailed(ctx, error, "discrepancy resolution", "discrepancy resolution read");
 					}
 					await deliverCallbacksQuietly(ctx, engine, reconciled.order);
 					const ledger = readLedger(reconciled.order.appliedOperations);
@@ -1501,7 +1413,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 						}
 						if (ledger.discrepancy && ledger.discrepancy.generation !== generation)
 							throw changed(`the order's block is now generation ${ledger.discrepancy.generation}`);
-						if (!ledger.discrepancy) throw notFound();
+						if (!ledger.discrepancy) throw missing();
 						const verdict = reconciled.verdict;
 						throw unresolvedBlock(
 							verdict?.gap !== undefined
@@ -1550,6 +1462,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 							`${PAYMENT_ERROR_CODES.OPERATION_NOT_SUPPORTED.message}: the provider cannot read a refund on its own (fetchRefund)`,
 						);
 					const refundIds = [...new Set(ctx.body.refundIds.map((id) => id.trim()))];
+					const writer = openEvidence(ctx, { engine, provider }, where, row);
 					const reads = await readNamedRefunds(ctx, provider, row, providerOrderId, refundIds);
 					const { outcomes } = reads;
 					const audit: RefundVerification = {
@@ -1564,15 +1477,7 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 					};
 					let applied: Awaited<ReturnType<typeof bookVerifiedRefunds>>;
 					try {
-						applied = await bookVerifiedRefunds(
-							ctx,
-							engine,
-							provider,
-							where,
-							providerOrderId,
-							reads,
-							audit,
-						);
+						applied = await bookVerifiedRefunds(writer, providerOrderId, reads, audit);
 					} catch (error) {
 						if (error instanceof VerifiedRefundsRejected) {
 							await deliverCallbacksQuietly(ctx, engine, await reload(ctx, row));
@@ -1607,30 +1512,14 @@ export const admin = (adminOptions: AdminSubpluginOptions) => {
 				async (ctx) => {
 					const { providerOrderId, provider, row } = await loadAdminOrder(ctx);
 					try {
-						const reconciled = await reconcileOrder(ctx, engine, provider, row, providerOrderId);
-						// A pending command whose key the read only observed is confirmed by the lookup before it settles.
-						const confirmed = await confirmObservedCommands(
-							ctx,
-							{ engine, provider, options },
-							orderById(row.id),
-							reconciled.order,
-						);
-						await deliverCallbacksQuietly(ctx, engine, confirmed);
+						const synced = await syncOrder(ctx, engine, provider, options, row, providerOrderId);
 						return ctx.json({
 							synced: true as const,
-							order: adminOrder(confirmed),
-							remote: adminRemote(reconciled.remote),
+							order: adminOrder(synced.order),
+							remote: adminRemote(synced.remote),
 						});
 					} catch (error) {
-						if (isProviderReadFailure(error)) {
-							const detail = errorMessage(error);
-							ctx.context.logger.error(`gcc-payments: reconcile failed: ${detail}`);
-							throw new APIError("BAD_GATEWAY", {
-								message: `${PAYMENT_ERROR_CODES.RECONCILE_FAILED.message}: ${detail}`,
-								code: "RECONCILE_FAILED",
-							});
-						}
-						mapProviderFailure(ctx, error, "reconcile", "RECONCILE_FAILED");
+						reconcileFailed(ctx, error, "reconcile", "reconcile");
 					}
 				},
 			),

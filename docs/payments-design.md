@@ -982,14 +982,15 @@ Every write that consumes provider evidence goes through `plugins/commit.ts`:
 - `commitEvidence` is the entry for every write of provider-derived money: reconciliation, attached
   orders, a failed read's attachment, named verification, command replies, recovery and lookups, and
   the block that write's own evidence raises.
-- `commitBlock` writes a block raised beside a failed read or a refused write: with the facts the
-  block proves; failing that, with its proof alone; failing that, the block alone, with the cause
+- `openEvidence` opens the writer before the provider I/O, from the row or from a plan already taken,
+  and captures the plan (`EvidencePlan`, made only by `evidencePlan(row)` and `ledgerPlan(ledger)`).
+  Every evidence write goes through the writer, and `reload` reopens it from the current row. The
+  writer travels with its observation through binding, recovery, verification and every fallback. A
+  webhook routing read made before the order was known is not handed on, so the pass reads again.
+- The writer's `block` writes a block raised beside a failed read or a refused write: with the facts
+  the block proves; failing that, with its proof alone; failing that, the block alone, with the cause
   and the operator's exit (`resolve-capture` or a lift) in its reason. It logs "blocked" only when a
   block was raised.
-- The plan (`EvidencePlan`, made only by `evidencePlan(row)` and `ledgerPlan(ledger)`) is a required
-  argument. Each read takes it from the row before its provider I/O and carries it with its
-  observation through binding, recovery, verification and every fallback. A webhook routing read
-  made before the order was known is not handed on, so the pass reads again.
 
 On every attempt of the guarded write the commit:
 
@@ -1007,8 +1008,8 @@ decisions consume no evidence: they re-derive the order (`rederivePatch`). Read-
 `projectFacts` and persist nothing. Every 409 `PROVIDER_DISCREPANCY` is built by
 `providerDiscrepancy` from the freshest row after recording the block, so it names every disputed
 refund with its generation (`disputedRefunds`), also when the order's `discrepancy` is null.
-Source-scanning tests fail if anything else calls `reduceFacts`, `raiseDiscrepancy` or `blockPatch`,
-or builds that 409.
+Nothing outside `plugins/commit.ts` calls `blockPatch` or `reduceFacts` (except `projectFacts`), and
+nothing else builds that 409. No test enforces this, so review does.
 
 ### Contract
 

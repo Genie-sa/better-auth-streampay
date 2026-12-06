@@ -1,5 +1,4 @@
-// Money rules (docs/payments-design.md): elapsed time never settles money, neither `absent` nor a refused
-// re-send releases a reservation, and a refund is re-sent only when the provider makes a duplicate impossible.
+// Money rules: elapsed time never settles money; neither `absent` nor a refused re-send releases it.
 import { randomUUID } from "node:crypto";
 import type { GenericEndpointContext } from "better-auth";
 import { APIError } from "better-auth/api";
@@ -38,7 +37,12 @@ import {
 	resultRefundIds,
 	splitRefundResponse,
 } from "./attribution";
-import { commitBlock, type EvidencePlan, evidencePlan, rederivePatch } from "./commit";
+import {
+	type EvidenceWriter,
+	type ObservationOutcome,
+	openEvidence,
+	rederivePatch,
+} from "./commit";
 import {
 	assertConsistent,
 	type DiscrepancyEvidence,
@@ -85,22 +89,18 @@ import {
 } from "./money-command";
 import { type RefundOperatorDecision, transitionRefund } from "./money-state";
 import {
-	applyObservedOrder,
 	checkedObservation,
 	checkObservation,
 	type Discovery,
 	discoveryDue,
-	factsPatch,
 	joinDiscovery,
 	type LookupObservation,
 	lookupDiscovery,
-	type ObservationOutcome,
 	snapshotDescribes,
 	snapshotProblem,
 } from "./observation";
 import {
 	balances,
-	type DiscoveryOptions,
 	type OrderFact,
 	type OrderRecord,
 	type ReducerProvider,
@@ -125,7 +125,7 @@ export interface AdminRefundResponse extends Omit<PaymentRefundResult, "raw" | "
 	resolvedByOperator?: true;
 }
 
-export type RefundLookupOutcome =
+type RefundLookupOutcome =
 	| ({ kind: "found"; operations: PaymentMoneyOperation[] } & LookupObservation)
 	| ({ kind: "absent" } & LookupObservation)
 	| ({
@@ -133,7 +133,7 @@ export type RefundLookupOutcome =
 			reason: string;
 	  } & LookupObservation);
 
-export interface RefundIdentity {
+interface RefundIdentity {
 	providerOrderId: string;
 	requestKey: string;
 	reference?: string | undefined;
@@ -141,7 +141,6 @@ export interface RefundIdentity {
 	currency: string;
 }
 
-// `absent` only says a re-send would not duplicate anything; it never proves the request failed.
 export async function findRefundByIdentity(
 	ctx: GenericEndpointContext,
 	provider: Pick<PaymentProvider, "findRefund"> & ReducerProvider,
@@ -214,9 +213,7 @@ async function findRefundOnce(
 			...(isDiscrepancy(error) ? { discrepancy: error } : {}),
 		};
 	}
-	// A match that fails validation downgrades the answer, never the observation.
 	const observation = observeLookup(ctx, provider, providerOrderId, order, currency, lookup.order);
-	// An answer derived from another checkout's order establishes neither a match nor an absence.
 	if (observation.foreign)
 		return {
 			kind: "inconclusive",
@@ -305,7 +302,6 @@ function ledgerWithSnapshot(
 	return ledger;
 }
 
-// Identity evidence only: amounts alone never prove anything. A lookup writes nothing itself.
 export async function lookupRefundCommand(
 	ctx: GenericEndpointContext,
 	provider: PaymentProvider,
@@ -420,7 +416,6 @@ function refundTargetOf(entry: PendingCommand): RefundTarget | undefined {
 	};
 }
 
-/** Every dispatch of the command sends this same request. */
 export function refundArgs(
 	ctx: GenericEndpointContext,
 	deps: RefundDeps,
@@ -440,8 +435,7 @@ export function refundArgs(
 	};
 }
 
-// Moyasar answers a refund of a voided payment with `failed` and amount 0, so a failure must report 0 or the
-// requested amount. Any other result establishes nothing and the command stays pending.
+// Moyasar answers a refund of a voided payment with `failed` and amount 0.
 export function resultOperations(
 	result: PaymentRefundResult,
 	target: RefundTarget,
@@ -516,8 +510,7 @@ function attributedFacts(
 	return operations.map((operation) => operationFact(order, operation, { request }));
 }
 
-// A failure with no reported identity is not recorded: it would release the owner's money on an answer
-// to another request.
+// A failure with no reported identity is not recorded: it could be another request's answer.
 function unattributedFacts(
 	order: OrderRecord,
 	operations: PaymentMoneyOperation[],
@@ -533,8 +526,7 @@ function unattributedFacts(
 	});
 }
 
-// Moyasar may answer `found` with keyless refunds because it takes one refund per payment. A keyless answer
-// proves nothing on a provider that promises keys or takes several refunds.
+// Moyasar may answer `found` with keyless refunds: it takes one refund per payment.
 function lookupProves(
 	provider: Pick<PaymentProvider, "capabilities">,
 	claim: Pick<OperatorHold, "requestKey">,
@@ -554,15 +546,14 @@ function identifiedFacts(order: OrderRecord, operations: PaymentMoneyOperation[]
 	return operations.map((operation) => operationFact(order, operation));
 }
 
-// A receipt another request's confirmed key also claims stays a carrier of both until an operator decides.
 function contestedFacts(
 	order: OrderRecord,
 	claim: RefundClaim,
 	operations: PaymentMoneyOperation[],
 	answered: boolean,
 ): OrderFact[] {
-	const key = claim.requestKey;
-	if (!answered || key === undefined) return identifiedFacts(order, operations);
+	const key = answered ? claim.requestKey : undefined;
+	if (key === undefined) return identifiedFacts(order, operations);
 	return identifiedFacts(
 		order,
 		operations.map((operation) =>
@@ -594,72 +585,62 @@ function refreshedResult(
 	return JSON.stringify(refreshed) === JSON.stringify(saved) ? saved : refreshed;
 }
 
-export interface SettlementExtra {
+interface SettlementExtra {
 	observed?: PaymentOrderState | undefined;
-	discovery?: Pick<DiscoveryOptions, "incompleteRead"> | undefined;
-	/** Taken before the provider I/O: the guarded commit drops capture money read under an older revision. */
-	plan: EvidencePlan;
+	discovery?: Discovery | undefined;
+	writer: EvidenceWriter;
 }
 
-function lookupExtra(outcome: LookupObservation, plan: EvidencePlan): SettlementExtra {
-	return { observed: outcome.snapshot, discovery: lookupDiscovery(outcome), plan };
+function lookupExtra(outcome: LookupObservation, writer: EvidenceWriter): SettlementExtra {
+	return { observed: outcome.snapshot, discovery: lookupDiscovery(outcome), writer };
 }
 
 async function replyExtra(
 	ctx: GenericEndpointContext,
-	deps: Pick<RefundDeps, "engine" | "provider">,
-	where: OrderWhere,
+	provider: ReducerProvider,
 	target: Pick<RefundTarget, "providerOrderId" | "currency">,
 	observed: PaymentOrderState | undefined,
 	order: OrderRecord,
-	plan: EvidencePlan,
+	writer: EvidenceWriter,
 	discovery: Discovery = {},
 ): Promise<SettlementExtra> {
 	const checked = checkedObservation(
 		ctx,
-		deps.provider,
+		provider,
 		{ providerOrderId: target.providerOrderId },
 		order,
 		target.currency,
 		observed,
 	);
-	if (checked.discrepancy)
-		await commitBlock(ctx, deps, where, checked.discrepancy, checked.evidence ?? {}, plan);
+	if (checked.discrepancy) await writer.block(checked.discrepancy, checked.evidence ?? {});
 	return {
 		observed: checked.snapshot,
 		discovery: joinDiscovery(discovery, checked.discovery),
-		plan,
+		writer,
 	};
 }
 
 function refundSettlement(
-	ctx: GenericEndpointContext,
 	deps: RefundDeps,
 	entry: PendingCommand,
 	target: RefundTarget,
 	operations: PaymentMoneyOperation[],
-	refundId: string | undefined,
-	source: "reply" | "lookup",
-	/** The reply carried no operations: the identity on `operations` is the engine's assumption. */
-	assumed: boolean,
+	source: { reply: string; assumed: boolean } | "lookup",
 	extra: SettlementExtra,
 ): (order: OrderRecord) => Settlement<AdminRefundResponse> {
+	const reply = source !== "lookup";
 	const record = (row: OrderRecord, facts: OrderFact[]) =>
-		factsPatch(
-			ctx,
-			deps.engine,
-			deps.provider,
+		extra.writer.facts(
 			row,
 			[...(extra.observed ? snapshotFacts(row, extra.observed) : []), ...facts],
-			extra.discovery ?? {},
-			extra.plan,
+			extra.discovery,
 		);
 	return (order) => {
 		const response = refundResponse(
 			target.providerOrderId,
 			target.amountMinor,
 			operations,
-			refundId,
+			reply ? source.reply : undefined,
 		);
 		const journal = readCommands(order.moneyCommands);
 		const ledger = readLedger(order.appliedOperations);
@@ -671,11 +652,9 @@ function refundSettlement(
 			operations.map((operation) => operation.id),
 		);
 		if (problem) {
-			// The reply answers this request but names a receipt another command owns: record its key as contested,
-			// so only an operator's ownership decision frees it.
 			const owners = ownersOf(journal, ledger);
 			const ownedElsewhere =
-				source === "reply" &&
+				reply &&
 				operations.some((operation) => {
 					const owner = owners.get(operation.id);
 					return owner !== undefined && owner !== NO_OWNER && owner !== entry.id;
@@ -688,26 +667,22 @@ function refundSettlement(
 						row,
 						ownedElsewhere
 							? contestedFacts(row, entry, operations, true)
-							: unattributedFacts(row, operations, assumed),
+							: unattributedFacts(row, operations, reply && source.assumed),
 					),
 			};
 		}
-		// A receipt with two confirmed owners keeps its money under its native ID until an operator decides.
-		const contested = competingConfirmedKey(
-			readLedger(order.appliedOperations),
-			entry,
-			operations,
-			[...operations, ...(extra.observed?.operations ?? [])],
-		);
+		const contested = competingConfirmedKey(ledger, entry, operations, [
+			...operations,
+			...(extra.observed?.operations ?? []),
+		]);
 		if (contested) {
-			const answered = source === "reply" || lookupProves(deps.provider, entry, operations);
+			const answered = reply || lookupProves(deps.provider, entry, operations);
 			return {
 				response,
 				derive: `Refund ${contested.refundId} also carries another request's confirmed key; it stays reserved until an operator decides which command owns it (resolve-command with outcome "applied" and the refund's ID, or resolve-refund-owner)`,
 				record: (row) => record(row, contestedFacts(row, entry, operations, answered)),
 			};
 		}
-		// An answer that only observed a key settles nothing; its money is recorded under the native IDs.
 		if (operations.some(keyObserved))
 			return {
 				response,
@@ -715,7 +690,7 @@ function refundSettlement(
 					"The provider's record states this refund's request key, but the read did not confirm it; it stays reserved until a confirmed read, the sweep's lookup or an operator settles it",
 				record: (row) => record(row, identifiedFacts(row, operations)),
 			};
-		if (source === "lookup" && !lookupProves(deps.provider, entry, operations))
+		if (!reply && !lookupProves(deps.provider, entry, operations))
 			return {
 				response,
 				derive:
@@ -726,20 +701,12 @@ function refundSettlement(
 			response,
 			record: (row) => record(row, attributedFacts(row, entry, operations)),
 			refresh: (saved, row) => refreshedResult(deps.provider, target, saved, row),
-			// The provider's direct answer to this request outranks a provisional reference-only match.
-			...(source === "reply" ? { supersede: true as const } : {}),
+			...(reply ? { supersede: true as const } : {}),
 		};
 	};
 }
 
-function assumedIdentity(result: Pick<PaymentRefundResult, "operations">): boolean {
-	return result.operations === undefined;
-}
-
 async function recordSettlementDiscrepancy(
-	ctx: GenericEndpointContext,
-	deps: Pick<RefundDeps, "engine" | "provider">,
-	where: OrderWhere,
 	error: Error,
 	operations: readonly PaymentMoneyOperation[],
 	source: RefundSource,
@@ -750,22 +717,17 @@ async function recordSettlementDiscrepancy(
 			? snapshotEvidence(extra.order, extra.observed)
 			: observationEvidence(extra.observed)
 		: {};
-	await commitBlock(
-		ctx,
-		deps,
-		where,
+	await extra.writer.block(
 		error,
 		joinEvidence(
 			observationEvidence(
 				undefined,
 				operations.map((operation) => ({ operation, source })),
-				// A reported failure carries no money, but its ID is still this request's outcome to verify.
 				operations.map((operation) => operation.id),
 			),
 			observed,
 			extra.discovery?.incompleteRead ? { incompleteRead: extra.discovery.incompleteRead } : {},
 		),
-		extra.plan,
 	);
 }
 
@@ -780,20 +742,8 @@ async function settleRefund(
 	extra: SettlementExtra & { order?: OrderRecord | undefined },
 	first?: Pick<MoneyCommand<undefined>, "settle">,
 ): Promise<RefundRecovery> {
-	const reply = source === "lookup" ? undefined : source.reply;
-	const assumed = source !== "lookup" && source.assumed;
 	try {
-		const settlement = refundSettlement(
-			ctx,
-			deps,
-			entry,
-			target,
-			operations,
-			reply,
-			reply === undefined ? "lookup" : "reply",
-			assumed,
-			extra,
-		);
+		const settlement = refundSettlement(deps, entry, target, operations, source, extra);
 		return settled(
 			await (first ? first.settle(settlement) : settleCommand(ctx, where, entry, settlement)),
 		);
@@ -804,27 +754,20 @@ async function settleRefund(
 					`gcc-payments: the refund reply met stored money it does not fit; the command stays reserved until a consistent provider read: ${error.message}`,
 				);
 			await recordSettlementDiscrepancy(
-				ctx,
-				deps,
-				where,
 				error,
 				operations,
-				reply === undefined ? "list" : "detail",
+				source === "lookup" ? "list" : "detail",
 				extra,
 			);
-			return blockedRecovery(
-				first
-					? error.message
-					: `${error.message}; the command stays reserved until a consistent provider read`,
-			);
+			return first
+				? { kind: "unresolved", reason: error.message, blocked: true }
+				: blockedRecovery(error.message);
 		}
 		if (first || !isCommandConflict(error)) throw error;
 		return unresolved(error.message);
 	}
 }
 
-// Safe while the provider still deduplicates the key (its window runs from the first dispatch and a replay
-// never extends it), or on a provider that takes one refund per payment.
 export function safeResend(
 	provider: Pick<PaymentProvider, "capabilities">,
 	entry: Pick<PendingCommand, "reservedAt">,
@@ -836,7 +779,7 @@ export function safeResend(
 	return undefined;
 }
 
-export type RefundRecovery =
+type RefundRecovery =
 	| { kind: "settled"; response: AdminRefundResponse }
 	| {
 			kind: "unresolved";
@@ -844,11 +787,8 @@ export type RefundRecovery =
 			blocked?: true;
 	  };
 
-/** A first dispatch the provider failed: the caller maps the error. */
-export type RefundOutcome = RefundRecovery | { kind: "failed"; error: unknown };
+type RefundOutcome = RefundRecovery | { kind: "failed"; error: unknown };
 
-// Before a re-send the balance is verified through the shared reconciliation path; any failure there
-// suppresses the re-send and the command stays reserved.
 export async function recoverRefundCommand(
 	ctx: GenericEndpointContext,
 	deps: RefundDeps,
@@ -859,23 +799,15 @@ export async function recoverRefundCommand(
 	const { provider } = deps;
 	const target = refundTargetOf(entry);
 	if (!target) return unresolved("the command predates recorded request identities");
-	const plan = evidencePlan(order);
+	const writer = openEvidence(ctx, deps, where, order);
 	const outcome = await lookupRefundCommand(ctx, provider, entry, order);
-	// Booked before anything decides on a re-send, so an early exit never drops it.
-	const booked = await applyLookup(ctx, deps, where, entry, target, order, outcome, plan);
+	const booked = await applyLookup(ctx, deps, where, entry, target, order, outcome, writer);
 	if (typeof booked === "object") return booked;
-	if (booked === "blocked")
-		return blockedRecovery(
-			"the order the lookup read does not add up; the command stays reserved until a consistent provider read",
-		);
+	if (booked === "blocked") return blockedRecovery("the order the lookup read does not add up");
 	const proven = await completedRecovery(ctx, where, entry);
 	if (proven) return proven;
-	// No refund is dispatched while a discrepancy stands. Judged on the row after the lookup's observation.
 	const blocked = orderBlock((await currentRow(ctx, where)) ?? order);
-	if (blocked)
-		return blockedRecovery(
-			`${blocked.reason}; the command stays reserved until a consistent provider read`,
-		);
+	if (blocked) return blockedRecovery(blocked.reason);
 	if (dispatchMayBeActive(entry))
 		return unresolved("a dispatch of this refund may still be in flight");
 	const mode = safeResend(provider, entry);
@@ -885,20 +817,19 @@ export async function recoverRefundCommand(
 				? outcome.reason
 				: "the provider has no record of it yet, and re-sending could refund twice; an operator must resolve it",
 		);
-	// The lookup's read could not be recorded: no re-send is checked against a balance not on the order.
 	if (booked === "failed")
 		return unresolved(
 			"the order the lookup read could not be recorded before sending it again; it stays reserved",
 		);
 	const verified = await verifyBalance(ctx, deps, where, entry, target, outcome.snapshot);
 	if (verified) return verified;
-	const claim = await claimDispatch(ctx, where, entry, {
-		revalidate: (order) => checkRefund(provider, order, target.amountMinor),
-	});
+	const claim = await claimDispatch(ctx, where, entry, (order) =>
+		checkRefund(provider, order, target.amountMinor),
+	);
 	if (claim.kind === "busy") return unresolved(claim.reason);
 	if (claim.kind === "refused" && isDiscrepancyBlock(claim.error))
 		return blockedRecovery(
-			`the re-send claim found a standing provider discrepancy (${errorMessage(claim.error)}); the command stays reserved until a consistent provider read`,
+			`the re-send claim found a standing provider discrepancy (${errorMessage(claim.error)})`,
 		);
 	if (claim.kind === "refused")
 		return unresolved(
@@ -913,11 +844,10 @@ export async function recoverRefundCommand(
 	}
 	return dispatchRefund(ctx, deps, where, claim.entry, target, order, {
 		discovery: lookupDiscovery(outcome),
-		plan,
+		writer,
 	}) as Promise<RefundRecovery>;
 }
 
-// A `found` answer settles the command and a discrepancy blocks; anything else is booked as read.
 async function applyLookup(
 	ctx: GenericEndpointContext,
 	deps: RefundDeps,
@@ -926,22 +856,20 @@ async function applyLookup(
 	target: RefundTarget,
 	order: OrderRecord,
 	outcome: RefundLookupOutcome,
-	plan: EvidencePlan,
+	writer: EvidenceWriter,
 ): Promise<RefundRecovery | ObservationOutcome> {
 	if (outcome.kind === "found") {
-		if (outcome.discrepancy)
-			await commitBlock(ctx, deps, where, outcome.discrepancy, lookupEvidence(outcome), plan);
+		if (outcome.discrepancy) await writer.block(outcome.discrepancy, lookupEvidence(outcome));
 		return settleRefund(ctx, deps, where, entry, target, outcome.operations, "lookup", {
-			...lookupExtra(outcome, plan),
+			...lookupExtra(outcome, writer),
 			order,
 		});
 	}
 	if (outcome.kind === "inconclusive" && outcome.discrepancy)
-		return blockOnLookup(ctx, deps, where, entry, outcome, outcome.discrepancy, plan);
-	return applyObservedOrder(ctx, deps.engine, deps.provider, where, outcome.snapshot, true, plan);
+		return blockOnLookup(ctx, where, entry, outcome, outcome.discrepancy, writer);
+	return writer.apply(outcome.snapshot, { searched: true });
 }
 
-// The sweep can settle the same reservation while this lookup runs: its saved result answers first.
 async function settleThrownReply(
 	ctx: GenericEndpointContext,
 	deps: RefundDeps,
@@ -959,9 +887,9 @@ async function settleThrownReply(
 	if (pending?.state !== "pending" || pending.hash !== entry.hash) return undefined;
 	const target = refundTargetOf(pending);
 	if (!target) return saved();
-	const plan = evidencePlan(row);
+	const writer = openEvidence(ctx, deps, where, row);
 	const outcome = await lookupRefundCommand(ctx, deps.provider, pending, row);
-	const recovery = await applyLookup(ctx, deps, where, pending, target, row, outcome, plan);
+	const recovery = await applyLookup(ctx, deps, where, pending, target, row, outcome, writer);
 	return typeof recovery === "object" && recovery.kind === "settled" ? recovery : saved();
 }
 
@@ -986,7 +914,6 @@ function observedOnly(order: OrderRecord, entry: PendingCommand): boolean {
 	});
 }
 
-// A plain read books an observed key's money and completes nothing: only a confirmed attribution settles.
 export async function confirmObservedCommands(
 	ctx: GenericEndpointContext,
 	deps: RefundDeps,
@@ -1011,30 +938,25 @@ export async function confirmObservedCommands(
 
 async function blockOnLookup(
 	ctx: GenericEndpointContext,
-	deps: RefundDeps,
 	where: OrderWhere,
 	entry: Pick<PendingCommand, "id" | "key" | "hash">,
 	outcome: RefundLookupOutcome,
 	discrepancy: Error,
-	plan: EvidencePlan,
+	writer: EvidenceWriter,
 ): Promise<RefundRecovery> {
-	await commitBlock(ctx, deps, where, discrepancy, lookupEvidence(outcome), plan);
+	await writer.block(discrepancy, lookupEvidence(outcome));
 	if (outcome.snapshot) {
-		await applyObservedOrder(ctx, deps.engine, deps.provider, where, outcome.snapshot, false, plan);
+		await writer.apply(outcome.snapshot);
 		const done = await completedRecovery(ctx, where, entry);
 		if (done) return done;
 	}
-	return blockedRecovery(
-		`${discrepancy.message}; the command stays reserved until a consistent provider read`,
-	);
+	return blockedRecovery(discrepancy.message);
 }
 
 function lookupEvidence(outcome: RefundLookupOutcome): DiscrepancyEvidence {
 	return joinEvidence(outcome.evidence ?? {}, discoveryDue());
 }
 
-// Only a complete verifying read authorizes an unattended re-send: a gap or a bounded history defers it
-// and the command keeps its reservation.
 async function verifyBalance(
 	ctx: GenericEndpointContext,
 	deps: RefundDeps,
@@ -1052,10 +974,7 @@ async function verifyBalance(
 			shortfalls.push(`the lookup's read stopped at a bound: ${snapshotIncomplete(snapshot)}`);
 	}
 	try {
-		const row = await ctx.context.adapter.findOne<OrderRecord>({
-			model: ORDER_MODEL,
-			where: where(),
-		});
+		const row = await currentRow(ctx, where);
 		if (!row) return unresolved("the order could not be read before sending it again");
 		if (snapshot && snapshotIncomplete(snapshot) === undefined) reconciled = row;
 		else {
@@ -1077,10 +996,7 @@ async function verifyBalance(
 	} catch (error) {
 		const done = await completedRecovery(ctx, where, entry);
 		if (done) return done;
-		if (isDiscrepancy(error))
-			return blockedRecovery(
-				`${error.message}; the command stays reserved until a consistent provider read`,
-			);
+		if (isDiscrepancy(error)) return blockedRecovery(error.message);
 		ctx.context.logger.warn(
 			`gcc-payments: refund command ${entry.id} is not sent again: the order's balance could not be verified first: ${errorMessage(error)}`,
 		);
@@ -1093,8 +1009,6 @@ async function verifyBalance(
 	);
 	if (current?.state === "completed" && current.hash === entry.hash)
 		return settled(current.result as unknown as AdminRefundResponse);
-	// A read that saw signs of unlisted money, or stopped at a documented bound, may hide the very refund
-	// the re-send would duplicate.
 	const [shortfall] = shortfalls;
 	if (shortfall !== undefined) {
 		ctx.context.logger.warn(
@@ -1107,8 +1021,6 @@ async function verifyBalance(
 	return undefined;
 }
 
-// The first dispatch sends through the command runner (`command`); a re-send runs under the lease the
-// recovery claimed. Both apply the provider's reply the same way.
 export async function dispatchRefund(
 	ctx: GenericEndpointContext,
 	deps: RefundDeps,
@@ -1118,12 +1030,12 @@ export async function dispatchRefund(
 	order: OrderRecord,
 	dispatch:
 		| { command: Pick<MoneyCommand<undefined>, "send" | "settle"> }
-		| { discovery: Discovery | undefined; plan: EvidencePlan },
+		| { discovery: Discovery | undefined; writer: EvidenceWriter },
 ): Promise<RefundOutcome> {
 	const { provider } = deps;
 	const first = "command" in dispatch ? dispatch.command : undefined;
-	// Taken right before the request, so the reply is judged against the capture revisions it can have seen.
-	const plan = "plan" in dispatch ? await planNow(ctx, where, dispatch.plan) : evidencePlan(order);
+	const writer =
+		"writer" in dispatch ? await dispatch.writer.reload() : openEvidence(ctx, deps, where, order);
 	const by = first ? "id" : "key";
 	const request = () =>
 		provider.refund(target.providerOrderId, refundArgs(ctx, deps, target), {
@@ -1134,38 +1046,24 @@ export async function dispatchRefund(
 		result = first ? await first.send(request) : await sendUnderLease(ctx, where, entry, request);
 	} catch (error) {
 		if (!first) {
-			// A refusal never releases a re-sent command.
-			if (isDiscrepancy(error)) await commitBlock(ctx, deps, where, error, {}, plan);
-			await applyObservedOrder(
-				ctx,
-				deps.engine,
-				provider,
-				where,
-				observedOrderOf(error),
-				false,
-				plan,
-			);
+			if (isDiscrepancy(error)) await writer.block(error);
+			await writer.apply(observedOrderOf(error));
 			await endDispatch(ctx, where, entry);
 		}
 		const done = await completedRecovery(ctx, where, entry, by);
 		if (done) return done;
-		// An attachment that booked the refund without naming this request: the lookup settles it, never re-sending.
 		if (isDiscrepancy(error) && observedOrderOf(error) !== undefined) {
 			const proven = await settleThrownReply(ctx, deps, where, entry, order);
 			if (proven) return proven;
 		}
 		if (first) return { kind: "failed", error };
-		if (isDiscrepancy(error))
-			return blockedRecovery(
-				`${error.message}; the command stays reserved until a consistent provider read`,
-			);
+		if (isDiscrepancy(error)) return blockedRecovery(error.message);
 		if (!isDefinitiveRejection(error))
 			return unresolved(`the re-send's outcome is unknown too (${errorMessage(error)})`);
-		// A refused re-send proves nothing about the earlier dispatch: a single-refund provider refuses the
-		// duplicate of one that landed. A lookup may settle the command; nothing here releases it.
-		const againPlan = await planNow(ctx, where, plan);
+		// A refused re-send proves nothing: a single-refund provider refuses the duplicate of one that landed.
+		const replanned = await writer.reload();
 		const again = await lookupRefundCommand(ctx, provider, entry, order);
-		const recovery = await applyLookup(ctx, deps, where, entry, target, order, again, againPlan);
+		const recovery = await applyLookup(ctx, deps, where, entry, target, order, again, replanned);
 		if (typeof recovery === "object") return recovery;
 		const proven = await completedRecovery(ctx, where, entry, by);
 		if (proven) return proven;
@@ -1175,7 +1073,7 @@ export async function dispatchRefund(
 	}
 	const operations = resultOperations(result, target);
 	if (!operations) {
-		await applyObservedOrder(ctx, deps.engine, provider, where, result.order, false, plan);
+		await writer.apply(result.order);
 		if (!first) await endDispatch(ctx, where, entry);
 		const done = await completedRecovery(ctx, where, entry, by);
 		if (done) return done;
@@ -1188,12 +1086,11 @@ export async function dispatchRefund(
 	}
 	const observed = await replyExtra(
 		ctx,
-		deps,
-		where,
+		provider,
 		target,
 		result.order,
 		order,
-		plan,
+		writer,
 		"discovery" in dispatch ? dispatch.discovery : undefined,
 	);
 	const recovery = await settleRefund(
@@ -1203,7 +1100,7 @@ export async function dispatchRefund(
 		entry,
 		target,
 		operations,
-		{ reply: result.refundId, assumed: assumedIdentity(result) },
+		{ reply: result.refundId, assumed: result.operations === undefined },
 		{ ...observed, order },
 		first,
 	);
@@ -1218,7 +1115,7 @@ export async function recoverOperatorHold(
 	entry: CompletedCommand & { awaiting: OperatorHold },
 	order: OrderRecord,
 ): Promise<{ kind: "settled" | "unresolved" }> {
-	const plan = evidencePlan(order);
+	const writer = openEvidence(ctx, deps, where, order);
 	const outcome = await lookupRefundCommand(
 		ctx,
 		deps.provider,
@@ -1226,38 +1123,19 @@ export async function recoverOperatorHold(
 		order,
 	);
 	if (outcome.discrepancy) {
-		await commitBlock(ctx, deps, where, outcome.discrepancy, lookupEvidence(outcome), plan);
-		if (outcome.snapshot)
-			await applyObservedOrder(
-				ctx,
-				deps.engine,
-				deps.provider,
-				where,
-				outcome.snapshot,
-				false,
-				plan,
-			);
+		await writer.block(outcome.discrepancy, lookupEvidence(outcome));
+		if (outcome.snapshot) await writer.apply(outcome.snapshot);
 	}
 	if (outcome.kind !== "found") {
-		if (!outcome.discrepancy)
-			await applyObservedOrder(
-				ctx,
-				deps.engine,
-				deps.provider,
-				where,
-				outcome.snapshot,
-				true,
-				plan,
-			);
+		if (!outcome.discrepancy) await writer.apply(outcome.snapshot, { searched: true });
 		return { kind: "unresolved" };
 	}
-	const extra = lookupExtra(outcome, plan);
+	const extra = lookupExtra(outcome, writer);
 	const holding = (row: OrderRecord) => {
 		const current = readCommands(row.moneyCommands).find((candidate) => candidate.id === entry.id);
 		return current?.state === "completed" ? current.awaiting : undefined;
 	};
 	const write = mutateOrder<OrderRecord>(ctx, where, (row) => {
-		// Attributed to the hold only while it waits and no other command owns the operation.
 		const hold = holding(row);
 		const owned =
 			hold === undefined ||
@@ -1284,27 +1162,14 @@ export async function recoverOperatorHold(
 						: identifiedFacts(row, outcome.operations)
 				: unattributedFacts(row, outcome.operations);
 		const observed = extra.observed ? snapshotFacts(row, extra.observed) : [];
-		return (
-			factsPatch(
-				ctx,
-				deps.engine,
-				deps.provider,
-				row,
-				[...observed, ...facts],
-				extra.discovery ?? {},
-				extra.plan,
-			) ?? null
-		);
+		return writer.facts(row, [...observed, ...facts], extra.discovery) ?? null;
 	});
 	let result: Awaited<typeof write>;
 	try {
 		result = await write;
 	} catch (error) {
 		if (!isDiscrepancy(error)) throw error;
-		await recordSettlementDiscrepancy(ctx, deps, where, error, outcome.operations, "list", {
-			...extra,
-			order,
-		});
+		await recordSettlementDiscrepancy(error, outcome.operations, "list", { ...extra, order });
 		return { kind: "unresolved" };
 	}
 	return { kind: holding(mutatedRow(result)) ? "unresolved" : "settled" };
@@ -1319,16 +1184,11 @@ function unresolved(reason: string): RefundRecovery {
 }
 
 function blockedRecovery(reason: string): RefundRecovery {
-	return { kind: "unresolved", reason, blocked: true };
-}
-
-async function planNow(
-	ctx: GenericEndpointContext,
-	where: OrderWhere,
-	fallback: EvidencePlan,
-): Promise<EvidencePlan> {
-	const row = await currentRow(ctx, where);
-	return row ? evidencePlan(row) : fallback;
+	return {
+		kind: "unresolved",
+		reason: `${reason}; the command stays reserved until a consistent provider read`,
+		blocked: true,
+	};
 }
 
 function currentRow(ctx: GenericEndpointContext, where: OrderWhere): Promise<OrderRecord | null> {
@@ -1345,8 +1205,6 @@ async function completedRecovery(
 	return result ? settled(result as unknown as AdminRefundResponse) : undefined;
 }
 
-// `resolvable` never counts a success only the block's rejected evidence reports, so a disputed success
-// never makes the refund look settled.
 export function refundDecisionEntry(
 	ledger: Ledger,
 	provider: Pick<PaymentProvider, "id">,
@@ -1374,8 +1232,6 @@ function decisionHeldOnBlock(
 	return retained?.finalSettled !== undefined && recorded?.money?.decision === undefined;
 }
 
-// Opaque, and bound to the effective claim: a token issued before new block evidence never covers it,
-// and the same claim always gives the same token.
 export function partialExtensionToken(
 	recorded: RefundEntry | undefined,
 	effectiveClaimMinor: number,
@@ -1391,22 +1247,22 @@ export function partialExtensionToken(
 		: `${generation}@${effectiveClaimMinor}`;
 }
 
-export type RefundResolution = "updated" | "corrected" | "unchanged";
+type RefundResolution = "updated" | "corrected" | "unchanged";
 
-export interface RefundRemainderOutcome {
+interface RefundRemainderOutcome {
 	resolution: RefundResolution;
 	requestedMinor: number;
 	basis: RefundDecisionBasis;
 	previousSettledMinor?: number;
 }
 
-export interface RefundDecisionInput {
+interface RefundDecisionInput {
 	actor: string;
 	generation?: string | undefined;
 	disputeGeneration?: string | undefined;
 }
 
-export interface RefundDecisionResult {
+interface RefundDecisionResult {
 	outcome: RefundRemainderOutcome;
 	ledger?: Ledger;
 	held: boolean;
@@ -1439,7 +1295,6 @@ function nothingToResolve(message: string): APIError {
 	});
 }
 
-// Pure, so the write path and the model checks share one implementation. Changes `ledger` in place.
 export function decideRefund(
 	ledger: Ledger,
 	provider: Pick<PaymentProvider, "id">,
@@ -1462,66 +1317,69 @@ export function decideRefund(
 		);
 	const generation = input.generation ?? input.disputeGeneration;
 	const decision = refundDecisionEntry(ledger, provider, refundId);
-	const recorded = decision?.recorded;
-	const retained = ledger.discrepancy?.refundEvidence?.[refundId];
-	const entry = decision?.entry;
-	// A decision held on the block stays there until the write that clears the block.
-	const onBlock = decisionHeldOnBlock(recorded, retained);
-	const held = (recorded === undefined && retained !== undefined) || onBlock;
-	if (!entry || !decision)
+	if (!decision)
 		throw new APIError("NOT_FOUND", {
 			code: "REFUND_NOT_FOUND",
 			message: PAYMENT_ERROR_CODES.REFUND_NOT_FOUND.message,
 		});
+	const { entry, recorded } = decision;
+	const retained = ledger.discrepancy?.refundEvidence?.[refundId];
+	const onBlock = decisionHeldOnBlock(recorded, retained);
+	const held = (recorded === undefined && retained !== undefined) || onBlock;
 	const conflictWith = (message: string) =>
 		new APIError("CONFLICT", { code: "MONEY_COMMAND_CONFLICT", message });
 	const state = recorded?.money;
 	const claimed = recorded ? refundView(recorded).requestedMinor : 0;
 	const prior = state?.decision;
-	// Only a success the ledger books is evidence a decision must not undercut; one only rejected
-	// observations reported is disputed.
 	const booked = recorded?.succeeded?.amountMinor;
-	const audit = (
+	const decided = (
 		requestedMinor: number,
 		basis: RefundDecisionBasis,
 		previous: number | undefined,
-		decided: string | undefined,
-	): RefundDecision => ({
-		id: mint(),
-		actor: input.actor,
-		decidedAt: now.toISOString(),
-		refundId,
-		settledMinor,
-		requestedMinor,
-		basis,
-		...(basis === "dispute" && decided !== undefined ? { dispute: decided } : {}),
-		...(basis === "omitted" && decided !== undefined ? { omission: decided } : {}),
-		...(previous !== undefined ? { previousSettledMinor: previous } : {}),
-	});
-	const commit = (
-		next: RefundOperatorDecision,
-		previous: number | undefined,
-		decided: string | undefined,
+		standing: string | undefined,
+		onEntry: boolean,
 	): RefundDecisionResult => {
-		if (!recorded) throw new Error("gcc-payments: refund resolution lost its entry");
-		transitionRefund(recorded, { decision: next, now, mint });
-		ledger.refundDecisions = [
-			...(ledger.refundDecisions ?? []),
-			audit(next.coveredMinor, next.basis, previous, decided),
-		];
+		const audit: RefundDecision = {
+			id: mint(),
+			actor: input.actor,
+			decidedAt: now.toISOString(),
+			refundId,
+			settledMinor,
+			requestedMinor,
+			basis,
+			...(basis === "dispute" && standing !== undefined ? { dispute: standing } : {}),
+			...(basis === "omitted" && standing !== undefined ? { omission: standing } : {}),
+			...(previous !== undefined ? { previousSettledMinor: previous } : {}),
+		};
+		ledger.refundDecisions = [...(ledger.refundDecisions ?? []), audit];
 		return {
 			outcome: {
-				resolution: previous === undefined ? ("updated" as const) : ("corrected" as const),
-				requestedMinor: next.coveredMinor,
-				basis: next.basis,
+				resolution: previous === undefined ? "updated" : "corrected",
+				requestedMinor,
+				basis,
 				...(previous !== undefined ? { previousSettledMinor: previous } : {}),
 			},
 			ledger,
 			held,
-			onEntry: true,
+			onEntry,
 		};
 	};
-	// 1. A disputed refund: any amount from the floor up to the claim.
+	const commit = (
+		next: RefundOperatorDecision,
+		previous: number | undefined,
+		standing: string | undefined,
+	): RefundDecisionResult => {
+		if (!recorded) throw new Error("gcc-payments: refund resolution lost its entry");
+		transitionRefund(recorded, { decision: next, now, mint });
+		return decided(next.coveredMinor, next.basis, previous, standing, true);
+	};
+	const standingStale = (verb: string, scope: RefundDecisionScope) =>
+		staleDecision(
+			generation === undefined
+				? `refund ${refundId} ${verb} under generation ${scope.generation}; name that generation after checking the provider`
+				: `refund ${refundId} ${verb} under generation ${scope.generation}, not ${generation}; read the order again and decide again`,
+			scope,
+		);
 	if (recorded && state?.disputed) {
 		const scope: RefundDecisionScope = {
 			refundId,
@@ -1531,13 +1389,7 @@ export function decideRefund(
 			claimedMinor: claimed,
 			decidable: { fromMinor: state.floorMinor, toMinor: claimed },
 		};
-		if (generation !== state.generation)
-			throw staleDecision(
-				generation === undefined
-					? `refund ${refundId} is disputed under generation ${state.generation}; name that generation after checking the provider`
-					: `refund ${refundId} is disputed under generation ${state.generation}, not ${generation}; read the order again and decide again`,
-				scope,
-			);
+		if (generation !== state.generation) throw standingStale("is disputed", scope);
 		if (settledMinor > claimed)
 			throw badRequest(
 				"INVALID_AMOUNT",
@@ -1553,7 +1405,6 @@ export function decideRefund(
 			state.generation,
 		);
 	}
-	// 2. An omitted reservation: only the claim the complete read confirmed is released.
 	const omitted =
 		state?.omitted && state.omitted.generation === state.generation ? state.omitted : undefined;
 	if (recorded && state && omitted) {
@@ -1565,13 +1416,7 @@ export function decideRefund(
 			claimedMinor: omitted.claimMinor,
 			decidable: { fromMinor: state.floorMinor, toMinor: state.floorMinor },
 		};
-		if (generation !== omitted.generation)
-			throw staleDecision(
-				generation === undefined
-					? `refund ${refundId} was omitted under generation ${omitted.generation}; name that generation after checking the provider`
-					: `refund ${refundId} was omitted under generation ${omitted.generation}, not ${generation}; read the order again and decide again`,
-				scope,
-			);
+		if (generation !== omitted.generation) throw standingStale("was omitted", scope);
 		if (settledMinor !== state.floorMinor)
 			throw badRequest(
 				"INVALID_AMOUNT",
@@ -1583,7 +1428,6 @@ export function decideRefund(
 			omitted.generation,
 		);
 	}
-	// 3. A retry of the latest dispute or omission decision.
 	if (
 		recorded &&
 		prior &&
@@ -1601,11 +1445,8 @@ export function decideRefund(
 			onEntry: false,
 		};
 	}
-	// 4. A partial settlement.
 	const view = refundView(decision.resolvable);
 	const earlier = entry.money?.decision?.basis === "partial" ? entry.money.decision : undefined;
-	// Without a generation a repeat is an exact retry and answers `unchanged`. Extending the decision to a
-	// larger claim must name that claim's generation.
 	const repeat = earlier !== undefined && earlier.settledMinor === settledMinor;
 	if (generation !== undefined && !repeat)
 		throw staleDecision(
@@ -1653,7 +1494,6 @@ export function decideRefund(
 	const closed =
 		recorded !== undefined &&
 		(view.state === "failed" || (!isOpenRefund(view) && view.remainderMinor === 0));
-	// A refund a dispute or omission decision closed reopens only when its claim grows past the decided one.
 	if (closed && prior && prior.basis !== "partial")
 		throw nothingToResolve(
 			`refund ${refundId} was decided at ${prior.settledMinor} minor units and reserves nothing; a decided refund is decided again only after a larger claim disputes it under a new generation`,
@@ -1669,8 +1509,6 @@ export function decideRefund(
 	const reported = entry.succeeded?.amountMinor;
 	let previous: number | undefined;
 	if (earlier !== undefined && earlier.settledMinor !== settledMinor) {
-		// A final amount the recorded success no longer matches may be corrected upward, or down to exactly the
-		// recorded success. Any other change contradicts the operator's earlier word.
 		const downward =
 			reported !== undefined && reported < earlier.settledMinor && settledMinor === reported;
 		if (reported === undefined || (reported <= earlier.settledMinor && !downward))
@@ -1680,18 +1518,18 @@ export function decideRefund(
 					: `Refund ${refundId} was already resolved as final at ${earlier.settledMinor} minor units`,
 			);
 		previous = earlier.settledMinor;
-	} else if (earlier === undefined && view.state === "failed")
-		throw nothingToResolve(`refund ${refundId} reserves no money; nothing is left to resolve`);
-	else if (earlier === undefined && !isOpenRefund(view) && view.remainderMinor === 0)
+	} else if (
+		earlier === undefined &&
+		(view.state === "failed" || (!isOpenRefund(view) && view.remainderMinor === 0))
+	)
 		throw nothingToResolve(`refund ${refundId} reserves no money; nothing is left to resolve`);
 	if (booked !== undefined && settledMinor < booked)
 		throw conflictWith(
 			`The provider already reported ${booked} minor units settled for refund ${refundId}`,
 		);
+	const superseded =
+		previous !== undefined ? [...(earlier?.superseded ?? []), previous] : earlier?.superseded;
 	if ((!recorded || onBlock) && retained && ledger.discrepancy?.refundEvidence) {
-		// Held on the block: nothing moves until the write that clears it records the refund.
-		const superseded =
-			previous !== undefined ? [...(earlier?.superseded ?? []), previous] : earlier?.superseded;
 		const { finalSettledScope: _earlierScope, ...evidence } = retained;
 		ledger.discrepancy.refundEvidence[refundId] = {
 			...evidence,
@@ -1700,24 +1538,8 @@ export function decideRefund(
 			...(superseded && superseded.length > 0 ? { supersededFinalSettled: superseded } : {}),
 			...(extensionToken !== undefined ? { finalSettledScope: extensionToken } : {}),
 		};
-		ledger.refundDecisions = [
-			...(ledger.refundDecisions ?? []),
-			audit(view.requestedMinor, "partial", previous, undefined),
-		];
-		return {
-			outcome: {
-				resolution: previous === undefined ? ("updated" as const) : ("corrected" as const),
-				requestedMinor: view.requestedMinor,
-				basis: "partial",
-				...(previous !== undefined ? { previousSettledMinor: previous } : {}),
-			},
-			ledger,
-			held,
-			onEntry: false,
-		};
+		return decided(view.requestedMinor, "partial", previous, undefined, false);
 	}
-	const superseded =
-		previous !== undefined ? [...(earlier?.superseded ?? []), previous] : earlier?.superseded;
 	return commit(
 		{
 			basis: "partial",

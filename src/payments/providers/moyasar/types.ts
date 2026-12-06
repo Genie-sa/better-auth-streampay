@@ -1,6 +1,5 @@
 type Nullish<T> = T | null | undefined;
 
-/** Moyasar metadata is a flat string map, or `null` when none was set. */
 export type MoyasarMetadata = Record<string, string>;
 
 export interface MoyasarPaymentSource {
@@ -89,16 +88,13 @@ export interface MoyasarWebhookList {
 }
 
 export interface MoyasarCreateInvoiceRequest {
-	/** Minor units, at least 100. */
 	amount: number;
 	currency: string;
 	description: string;
 	success_url?: string;
 	back_url?: string;
 	callback_url?: string;
-	/** ISO 8601. */
 	expired_at?: string;
-	/** At most 30 keys of 1-40 characters, values of at most 500. */
 	metadata?: MoyasarMetadata;
 }
 

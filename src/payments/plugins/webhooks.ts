@@ -2,16 +2,22 @@ import type { GenericEndpointContext } from "better-auth";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import { errorMessage, PAYMENT_ERROR_CODES, PaymentProviderError } from "../core/errors";
 import { isRecord } from "../core/guards";
-import type { PaymentProvider } from "../core/provider";
-import type { PaymentMoneyOperation, PaymentOrderState, PaymentWebhookEvent } from "../core/types";
+import type { PaymentProvider, WebhookHandshakeResult } from "../core/provider";
+import type {
+	PaymentMoneyOperation,
+	PaymentOrderState,
+	PaymentVerifyWebhookResult,
+	PaymentWebhookEvent,
+} from "../core/types";
 import type { PaymentEngine, PaymentOptions } from "../plugin-types";
-import type { PaymentCallbacks } from "./callbacks";
+import { CALLBACK_NAMES, type PaymentCallbacks } from "./callbacks";
 import { checkoutRequestKey } from "./command-input";
 import { type EvidencePlan, evidencePlan } from "./commit";
 import { type OrderRecord, orderById, orderWhere } from "./order";
 import { ORDER_MODEL } from "./order-store";
 import { deliverCallbacksQuietly, reconcileOrder } from "./reconcile";
 import { confirmObservedCommands } from "./refund-command";
+import { requireProvider } from "./shared";
 import {
 	claimWebhookEvent,
 	isWebhookClaimLost,
@@ -30,15 +36,14 @@ import {
 export interface WebhookPayloadContext {
 	provider: string;
 	deliveryId: string;
-	/** A minimal projection without payer identity. Pointers may be unsigned: act on callbacks. */
+	/** A minimal projection without payer identity; pointers may be unsigned, so act on callbacks. */
 	payload: Record<string, unknown>;
-	/** The canonical events, pointing at the order an authoritative read resolved when there was one. */
 	events: PaymentWebhookEvent[];
 }
 
-/** The webhook endpoint and merchant callbacks. Install it for callbacks even without provider webhooks. */
+/** Install it for callbacks even without provider webhooks. */
 export interface WebhooksSubpluginOptions extends PaymentCallbacks {
-	/** Runs after a delivery's money is written. Throwing fails the delivery so it is redelivered. */
+	/** Runs after a delivery's money is written; throwing fails the delivery so it is redelivered. */
 	onPayload?: (ctx: WebhookPayloadContext) => Promise<void> | void;
 }
 
@@ -57,7 +62,6 @@ interface Target {
 	refundReads?: PaymentMoneyOperation[];
 }
 
-/** Event fields are routing hints only: which orders and refunds to re-read. */
 function targetsOf(events: readonly PaymentWebhookEvent[]): Target[] {
 	const targets = new Map<string, Target>();
 	for (const event of events) {
@@ -77,12 +81,10 @@ interface ResolvedTarget {
 	providerOrderId: string;
 	refundIds: string[];
 	adopt: boolean;
-	/** Read after the plan was taken, never before the target was known. */
 	remote?: { snapshot: PaymentOrderState; plan: EvidencePlan };
 	refundReads?: PaymentMoneyOperation[];
 }
 
-/** An order with no recorded create response matches only on its exact, non-empty request key. */
 async function resolveTarget(
 	ctx: GenericEndpointContext,
 	provider: PaymentProvider,
@@ -105,8 +107,6 @@ async function resolveTarget(
 	let remote: PaymentOrderState | undefined;
 	let reference = target.referenceHint;
 	if (!reference) {
-		// Account-level noise names provider orders the plugin never created, so a failed read counts
-		// as unknown.
 		try {
 			remote = await provider.fetchOrder(target.providerOrderId, { logger: ctx.context.logger });
 		} catch (error) {
@@ -123,8 +123,6 @@ async function resolveTarget(
 		where: [{ field: "orderReferenceId", value: reference }],
 	});
 	if (!candidate || candidate.provider !== provider.id || candidate.providerOrderId) return null;
-	// The plan is taken once the target is known, before the read the pass applies. A read made only
-	// to find the reference routes, and the pass reads again.
 	const routedOnly = remote !== undefined;
 	const plan = evidencePlan(candidate);
 	remote ??= await provider.fetchOrder(target.providerOrderId, { logger: ctx.context.logger });
@@ -148,7 +146,7 @@ async function resolveTarget(
 
 interface ResolvedTargets {
 	targets: ResolvedTarget[];
-	/** null: no checkout found. undefined: the adapter trusts its payload's pointers. */
+	/** `null`: no checkout found; `undefined`: the adapter trusts its payload's pointers. */
 	authoritative?: string | null;
 }
 
@@ -170,7 +168,6 @@ async function resolveTargets(
 				providerOrderId: resolved.providerOrderId,
 				...(named?.referenceHint ? { referenceHint: named.referenceHint } : {}),
 				refundIds: new Set(targets.flatMap((target) => [...target.refundIds])),
-				// Checked by the pass against the routed order and its currency before it is applied.
 				...(resolved.refund ? { refundReads: [resolved.refund] } : {}),
 			},
 		];
@@ -199,23 +196,13 @@ function eventsForTarget(
 	);
 }
 
-function parseStoredPayload(payload: string | null | undefined): Record<string, unknown> | null {
-	if (!payload) return null;
+function parseRecord(text: string | null | undefined): Record<string, unknown> | null {
+	if (!text) return null;
 	try {
-		const parsed: unknown = JSON.parse(payload);
+		const parsed: unknown = JSON.parse(text);
 		return isRecord(parsed) ? parsed : null;
 	} catch {
 		return null;
-	}
-}
-
-function readDeliveryState(value: string | null | undefined): { payload?: boolean } {
-	if (!value) return {};
-	try {
-		const parsed: unknown = JSON.parse(value);
-		return isRecord(parsed) && parsed.payload === true ? { payload: true } : {};
-	} catch {
-		return {};
 	}
 }
 
@@ -232,16 +219,14 @@ function notReplayable(): APIError {
 	});
 }
 
-/** Runs from the stored projection. Money is reconciled before `onPayload` runs. */
 async function processDelivery(
 	ctx: GenericEndpointContext,
 	deps: DeliveryDeps,
 	provider: PaymentProvider,
 	row: StoredWebhookEvent,
 ): Promise<WebhookAck> {
-	const stored = parseStoredPayload(row.payload);
+	const stored = parseRecord(row.payload);
 	if (!stored) throw notReplayable();
-	// Projected on read, so a row an older version stored reaches routing like a fresh one.
 	let payload: Record<string, unknown>;
 	let events: PaymentWebhookEvent[];
 	try {
@@ -259,7 +244,6 @@ async function processDelivery(
 	const kind = primaryEvent(events)?.kind;
 	let known = 0;
 	try {
-		// Renewed while engine work runs, so slow reads do not let the lease lapse.
 		const resolvedTarget = await whileWorkingOnWebhookClaim(ctx, claimed, async () => {
 			const { targets, authoritative } = await resolveTargets(ctx, provider, payload, events);
 			known = targets.length;
@@ -292,7 +276,6 @@ async function processDelivery(
 						...(target.refundReads ? { refundReads: target.refundReads } : {}),
 					},
 				);
-				// A key these reads only observed is confirmed by the sweep's lookup before it settles.
 				const confirmed = await confirmObservedCommands(
 					ctx,
 					{ engine: deps.engine, provider, options: deps.options },
@@ -304,11 +287,8 @@ async function processDelivery(
 			return resolved;
 		});
 		if (known > 0) {
-			const state = readDeliveryState(claimed.deliveryState);
 			const onPayload = deps.engine.onPayload;
-			if (onPayload && !state.payload) {
-				// The hook starts only after a fenced write renews the lease: a worker whose lease was
-				// taken over stops here.
+			if (onPayload && parseRecord(claimed.deliveryState)?.payload !== true) {
 				await whileHoldingWebhookClaim(ctx, claimed, async () =>
 					onPayload({
 						provider: provider.id,
@@ -317,12 +297,11 @@ async function processDelivery(
 						events: eventsForTarget(events, resolvedTarget),
 					}),
 				);
-				await saveWebhookDeliveryState(ctx, claimed, { ...state, payload: true });
+				await saveWebhookDeliveryState(ctx, claimed, { payload: true });
 			}
 		}
 		await markWebhookEventProcessed(ctx, claimed, known === 0 ? "ignored" : "processed");
 	} catch (error) {
-		// Another worker owns the delivery now, so this one writes nothing more.
 		if (isWebhookClaimLost(error)) {
 			ctx.context.logger.warn(
 				`gcc-payments: ${provider.id} webhook processing lost its lease to another worker; that worker finishes the delivery`,
@@ -332,7 +311,6 @@ async function processDelivery(
 				code: "WEBHOOK_PROCESSING",
 			});
 		}
-		// A throttled re-read is expected under load: a warning and a 503, so the provider redelivers.
 		const throttled = error instanceof PaymentProviderError && error.rateLimited === true;
 		const message = `gcc-payments: ${provider.id} webhook processing failed: ${errorMessage(error)}`;
 		if (throttled) ctx.context.logger.warn(`${message}; the provider will redeliver it`);
@@ -368,29 +346,8 @@ export async function redeliverDelivery(
 	deps: DeliveryDeps,
 	row: StoredWebhookEvent,
 ): Promise<WebhookAck> {
-	const provider = Object.hasOwn(deps.providers, row.provider)
-		? deps.providers[row.provider]
-		: undefined;
-	if (!provider)
-		throw new APIError("BAD_REQUEST", {
-			message: `${PAYMENT_ERROR_CODES.PROVIDER_NOT_CONFIGURED.message}: \`${row.provider}\``,
-			code: "PROVIDER_NOT_CONFIGURED",
-		});
-	return processDelivery(ctx, deps, provider, row);
+	return processDelivery(ctx, deps, requireProvider(deps.providers, row.provider), row);
 }
-
-const CALLBACK_KEYS = [
-	"onAuthorized",
-	"onCaptured",
-	"onRefunded",
-	"onRefundPending",
-	"onRefundFailed",
-	"onVoided",
-	"onCanceled",
-	"onExpired",
-	"onDeclined",
-	"onStatusChange",
-] as const satisfies readonly (keyof PaymentCallbacks)[];
 
 export const webhooks = (webhookOptions: WebhooksSubpluginOptions = {}) => {
 	return (
@@ -399,7 +356,7 @@ export const webhooks = (webhookOptions: WebhooksSubpluginOptions = {}) => {
 		engine: PaymentEngine,
 	) => {
 		const callbacks: PaymentCallbacks = {};
-		for (const key of CALLBACK_KEYS) {
+		for (const key of CALLBACK_NAMES) {
 			const handler = webhookOptions[key];
 			if (handler) Object.assign(callbacks, { [key]: handler });
 		}
@@ -425,7 +382,7 @@ export const webhooks = (webhookOptions: WebhooksSubpluginOptions = {}) => {
 						});
 					const logger = ctx.context.logger;
 					const rawBody = await ctx.request.text();
-					let verification: Awaited<ReturnType<PaymentProvider["verifyWebhook"]>>;
+					let verification: PaymentVerifyWebhookResult;
 					try {
 						verification = await provider.verifyWebhook(
 							{ url: ctx.request.url, headers: ctx.request.headers, rawBody },
@@ -445,11 +402,8 @@ export const webhooks = (webhookOptions: WebhooksSubpluginOptions = {}) => {
 						});
 					}
 					if (provider.handleWebhookHandshake) {
-						let handshake: Awaited<
-							ReturnType<NonNullable<PaymentProvider["handleWebhookHandshake"]>>
-						>;
+						let handshake: WebhookHandshakeResult;
 						try {
-							// Secret handshake data lives only for this request: it is never recorded or logged.
 							handshake = await provider.handleWebhookHandshake(
 								verification.payload,
 								{ logger },

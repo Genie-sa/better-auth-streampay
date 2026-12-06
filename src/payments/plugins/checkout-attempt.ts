@@ -4,25 +4,11 @@ import { APIError } from "better-auth/api";
 import { errorMessage } from "../core/errors";
 import type { CanonicalStatus } from "../core/status";
 import type { PaymentOrderState } from "../core/types";
-import type { PaymentEngine } from "../plugin-types";
-import { type EvidencePlan, evidencePatch } from "./commit";
+import type { EvidenceWriter } from "./commit";
 import { type CheckoutAttempt, parseCheckoutAttempt, type SavedCheckoutResult } from "./journals";
 import { whileRenewing } from "./lease";
-import { observedPatch } from "./observation";
-import {
-	earlierExpiry,
-	type OrderFact,
-	type OrderRecord,
-	orderById,
-	type ReducerProvider,
-} from "./order";
+import { earlierExpiry, type OrderFact, type OrderRecord, orderById } from "./order";
 import { insertUnique, mutatedRow, mutateOrder, ORDER_MODEL } from "./order-store";
-
-export {
-	type CheckoutAttempt,
-	parseCheckoutAttempt,
-	type SavedCheckoutResult,
-} from "./journals";
 
 const CLAIM_MS = 5 * 60 * 1000;
 
@@ -37,12 +23,9 @@ function readCheckoutAttempt(row: OrderRecord, hash: string): CheckoutAttempt {
 	return attempt;
 }
 
-/** An order reference has exactly one provider checkout, so every later request answers about it. */
 export type ReservedCheckout =
 	| { kind: "created"; row: OrderRecord; attempt: CheckoutAttempt }
-	/** Recorded and its hook has run: answer from a fresh read. */
 	| { kind: "replay"; row: OrderRecord; attempt: CheckoutAttempt }
-	/** Recorded but its hook is owed: this request now owns it. */
 	| { kind: "resume"; row: OrderRecord; attempt: CheckoutAttempt }
 	| { kind: "uncertain"; row: OrderRecord; attempt: CheckoutAttempt };
 
@@ -69,7 +52,6 @@ function sameOwner(row: OrderRecord, data: CheckoutReservationData): boolean {
 	);
 }
 
-/** Persists the intent before any provider call. The unique reference makes racing requests reserve once. */
 export async function reserveCheckoutOrder(
 	ctx: GenericEndpointContext,
 	data: CheckoutReservationData,
@@ -111,7 +93,6 @@ export async function reserveCheckoutOrder(
 		existing = inserted.row;
 		if (!existing) conflict("Checkout creation is already in progress for this reference");
 	}
-	// A foreign owner learns nothing beyond the reference being taken.
 	if (!sameOwner(existing, data))
 		conflict("This order reference already belongs to another checkout");
 	const attempt = readCheckoutAttempt(existing, hash);
@@ -152,20 +133,16 @@ async function claimHook(
 	};
 }
 
-/** Its hosted page is not part of it: that is a bearer link and is never stored. */
+/** No hosted page: that is a bearer link and is never stored. */
 interface RecordedCheckout {
 	result: SavedCheckoutResult;
 	facts?: OrderFact[];
 	observed?: PaymentOrderState | undefined;
-	/** Taken before the create or search, so an older response never restores later settlements. */
-	plan: EvidencePlan;
+	writer: EvidenceWriter;
 }
 
-/** Compare-and-set on the same claim and request key, with no other provider order bound meanwhile. */
 export async function recordCheckoutResult(
 	ctx: GenericEndpointContext,
-	engine: PaymentEngine,
-	provider: ReducerProvider,
 	row: OrderRecord,
 	hash: string,
 	owned: CheckoutAttempt,
@@ -188,31 +165,23 @@ export async function recordCheckoutResult(
 				"gcc-payments: the provider answered with another checkout than the one already bound",
 			);
 		const bound: OrderRecord = { ...current, providerOrderId: result.providerOrderId };
-		const reduced = {
-			patch:
-				recorded.observed !== undefined
-					? observedPatch(ctx, engine, provider, bound, recorded.observed, recorded.facts ?? [], {
-							plan: recorded.plan,
-						}).patch
-					: evidencePatch(ctx, engine, provider, bound, {
-							facts: recorded.facts ?? [],
-							plan: recorded.plan,
-						}),
-		};
+		const patch =
+			recorded.observed !== undefined
+				? recorded.writer.observed(bound, recorded.observed, recorded.facts).patch
+				: recorded.writer.facts(bound, recorded.facts ?? []);
 		attempt = {
 			...latest,
 			result,
 			processingToken: token,
 			processingUntil: Date.now() + CLAIM_MS,
 		};
-		// The earlier deadline wins, as on every later read.
-		const pending = reduced.patch?.expiresAt;
+		const pending = patch?.expiresAt;
 		const expiresAt = earlierExpiry(
 			pending instanceof Date ? pending : current.expiresAt,
 			result.expiresAt,
 		);
 		return {
-			...reduced.patch,
+			...patch,
 			providerOrderId: result.providerOrderId,
 			providerCheckoutId: result.providerCheckoutId,
 			...(expiresAt ? { expiresAt } : {}),
@@ -242,7 +211,6 @@ export async function claimUncertainCheckout(
 	return { row: mutatedRow(mutation), attempt: claimed };
 }
 
-/** The claim is renewed while the hook runs, so a retry never runs a slow hook twice. */
 export function whileHoldingCheckoutClaim<T>(
 	ctx: GenericEndpointContext,
 	row: OrderRecord,
@@ -302,7 +270,6 @@ export async function releaseCheckoutClaim(
 	});
 }
 
-/** Only the initial create may call it: a refused replay proves nothing about the original. */
 export async function discardRejectedCheckout(
 	ctx: GenericEndpointContext,
 	row: OrderRecord,
@@ -326,14 +293,9 @@ export async function discardRejectedCheckout(
 	});
 }
 
-/** A checkout can be declined at create (Tap). */
+/** Tap can decline a checkout at create. */
 export function createTimeFacts(status: CanonicalStatus): OrderFact[] {
-	switch (status) {
-		case "declined":
-		case "expired":
-		case "canceled":
-			return [{ kind: "status", status }];
-		default:
-			return [];
-	}
+	return status === "declined" || status === "expired" || status === "canceled"
+		? [{ kind: "status", status }]
+		: [];
 }

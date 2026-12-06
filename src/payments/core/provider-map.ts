@@ -1,7 +1,6 @@
 import type { PaymentProvider } from "./provider";
 
-/** Kept free of Better Auth so `./payments/server-client` works in scripts that do not install it. */
-export type MatchingProviderIds<Providers extends Record<string, PaymentProvider>> = {
+type MatchingProviderIds<Providers extends Record<string, PaymentProvider>> = {
 	[Id in keyof Providers]: Providers[Id] extends PaymentProvider<Id & string>
 		? Providers[Id]
 		: never;

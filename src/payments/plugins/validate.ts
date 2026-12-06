@@ -1,4 +1,3 @@
-/** The one validator for provider money operations, used at every read boundary. */
 import { PaymentPluginError, PaymentProviderError } from "../core/errors";
 import type { PaymentMoneyOperation } from "../core/types";
 import type { RefundRequest } from "./ledger";
@@ -25,7 +24,6 @@ function optionalIdentity(value: unknown): boolean {
 
 const ATTRIBUTIONS: ReadonlySet<unknown> = new Set([undefined, "confirmed", "observed"]);
 
-/** Such a key never completes a pending command, proves a failure or answers a lookup. */
 export function keyObserved(operation: PaymentMoneyOperation): boolean {
 	return operation.requestKey !== undefined && operation.requestKeyAttribution === "observed";
 }
@@ -53,7 +51,6 @@ export function validOperation(
 		);
 }
 
-/** Keeps the recorded request key and reference, so the ledger tells another request's operation apart. */
 export function operationFact(
 	order: Pick<OrderRecord, "currency">,
 	operation: PaymentMoneyOperation,
@@ -92,7 +89,6 @@ interface RequestExpectation {
 	currency: string;
 }
 
-/** A failure reports 0 or the full amount; a live refund reports a positive amount within the request. */
 export function requestProblem(
 	operation: PaymentMoneyOperation,
 	request: RequestExpectation,
@@ -118,7 +114,6 @@ export function requestProblem(
 	return undefined;
 }
 
-/** `bound` is what the payment captured, or authorised when nothing was. */
 export function voidAmountProblem(
 	amountMinor: number | undefined,
 	bound: number,

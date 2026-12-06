@@ -20,21 +20,12 @@ const keepBody: ProviderBodySanitizer = (body) => body;
 
 const URL_IN_TEXT = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
 const WHOLE_URL = /^[a-z][a-z0-9+.-]*:\/\/\S+$/i;
-export const REDACTED_URL = "[redacted-url]";
-
-/** Replaces every URL in free text: a message can quote a return URL that carries a token. */
-export function redactUrls(text: string): string {
-	return text.replace(URL_IN_TEXT, REDACTED_URL);
-}
-
 export function isUrlValued(text: string): boolean {
 	return WHOLE_URL.test(text.trim());
 }
 
-export { ProviderValidationError, type ProviderValidationIssue };
-
 const SAFE_PATH_SEGMENT = /^[A-Za-z0-9_-]{1,40}$/;
-export const REDACTED_PATH_SEGMENT = "[redacted]";
+const REDACTED_PATH_SEGMENT = "[redacted]";
 const MAX_VALIDATION_ISSUES = 10;
 
 /** A short plain key can still be a credential (`sk_test_…`), so the allowlist is not enough. */
@@ -44,7 +35,6 @@ function sanitizedSegment(segment: string): string {
 		: REDACTED_PATH_SEGMENT;
 }
 
-/** A schema failure's `cause`, without the ZodError's paths and messages (merchant keys). */
 export function validationCause(error: unknown): ProviderValidationError {
 	const raw = isRecord(error) && Array.isArray(error.issues) ? (error.issues as unknown[]) : [];
 	const issues = raw.slice(0, MAX_VALIDATION_ISSUES).map((issue): ProviderValidationIssue => {
@@ -71,7 +61,6 @@ const AMOUNT_PARSE_MESSAGES: Readonly<Record<PaymentMoneyParseErrorCode, string>
 	AMOUNT_TOO_LARGE: "it is too large",
 };
 
-/** Why a request amount was refused, without the amount the parser quotes. */
 export function amountParseReason(error: unknown): string {
 	return error instanceof PaymentMoneyParseError
 		? AMOUNT_PARSE_MESSAGES[error.code]
@@ -91,14 +80,13 @@ export function amountParseCause(error: unknown): PaymentMoneyParseError | undef
 	);
 }
 
-/** `scrubDiagnosticText` on every string and key of a JSON value; payer identity fields dropped. */
 export function scrubDiagnosticDeep(value: unknown): unknown {
 	if (typeof value === "string") return scrubDiagnosticText(value);
 	if (Array.isArray(value)) return value.map(scrubDiagnosticDeep);
 	if (!isRecord(value)) return value;
 	const out: Record<string, unknown> = {};
 	for (const [key, child] of Object.entries(value)) {
-		if (isPayerIdentityField(key)) continue;
+		if (PAYER_IDENTITY_FIELD_KEYS.has(credentialFieldKey(key))) continue;
 		out[scrubDiagnosticText(key)] = scrubDiagnosticDeep(child);
 	}
 	return out;
@@ -134,19 +122,12 @@ const PAYER_IDENTITY_FIELD_KEYS: ReadonlySet<string> = new Set([
 	"remoteip",
 ]);
 
-export function isPayerIdentityField(key: string): boolean {
-	return PAYER_IDENTITY_FIELD_KEYS.has(credentialFieldKey(key));
-}
-
-/** GCC mobile numbers without `+`, only as a whole run of digits so IDs and amounts stay. */
 const GCC_MOBILE_PATTERN =
 	/(?<![\w.-])(?:00)?(?:05\d{8}|9665\d{8}|9715\d{8}|965[569]\d{7}|974[3567]\d{7}|973[36]\d{7}|968[79]\d{7})(?![\w-]|\.\d)/g;
 
-/** GCC mobile numbers written in groups, bounded like `GCC_MOBILE_PATTERN`. */
 const GCC_GROUPED_MOBILE_PATTERN =
 	/(?<![\w.+-])(?:(?:\+|00)?(?:966|971)[ -]?5\d|05\d)[ -]?\d{3}[ -]?\d{4}(?![\w-]|\.\d)|(?<![\w.+-])(?:\+|00)?(?:965[ -]?[569]|974[ -]?[3567]|973[ -]?[36]|968[ -]?[79])\d{3}[ -]?\d{4}(?![\w-]|\.\d)/g;
 
-/** IPv4 addresses outside longer dotted runs; a value labelled `version` or `ver` stays. */
 const IPV4_PATTERN =
 	/(?<![\w.])(?<!(?<![\w.-])(?:[Vv]ersion|VERSION|[Vv]er|VER)\s?[=:]\s?)(?:\d{1,3}\.){3}\d{1,3}(?![\w]|\.\d)/g;
 
@@ -164,10 +145,6 @@ function isIpv6Address(text: string): boolean {
 	return halves.length === 1 ? groups.length === 8 : groups.length >= 1 && groups.length <= 7;
 }
 
-/**
- * IPv6 addresses in free text. A label before one is kept unless it is all hex, in which case the
- * whole run is redacted. Few start and end points are tried, so the work per run stays bounded.
- */
 function scrubIpv6Text(text: string): string {
 	return text.replace(/[\w:]+/g, (run) => {
 		if (!run.includes(":")) return run;
@@ -204,39 +181,27 @@ const CONTACT_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 	[IPV4_PATTERN, "[redacted ip]"],
 ];
 
-function scrubContactText(text: string): string {
-	let scrubbed = text;
-	for (const [pattern, replacement] of CONTACT_PATTERNS)
-		scrubbed = scrubbed.replace(pattern, replacement);
-	return scrubIpv6Text(scrubbed);
-}
-
-/** What an error envelope says beyond its HTTP status (Tap's 1151 timeout under HTTP 400). */
 export interface ProviderErrorClass {
-	/** The envelope does not prove the request was refused: the mutation may have applied. */
 	uncertain?: boolean;
-	/** The provider throttled the request, whatever the HTTP status. */
 	rateLimited?: boolean;
 	providerCode?: string;
 }
 
-/** These error types override an ordinary 4xx: the mutation may still have applied. */
 const UNCERTAIN_ERROR_TYPES: ReadonlySet<string> = new Set([
 	"api_connection_error",
 	"rate_limit_error",
 ]);
-const RATE_LIMIT_ERROR_TYPE = "rate_limit_error";
 
 function conventionalErrorClass(body: unknown): ProviderErrorClass | undefined {
-	if (!isRecord(body) || typeof body.type !== "string") return undefined;
-	if (!UNCERTAIN_ERROR_TYPES.has(body.type)) return undefined;
-	return { uncertain: true, rateLimited: body.type === RATE_LIMIT_ERROR_TYPE };
+	if (!isRecord(body) || typeof body.type !== "string" || !UNCERTAIN_ERROR_TYPES.has(body.type))
+		return undefined;
+	return { uncertain: true, rateLimited: body.type === "rate_limit_error" };
 }
 const realSleep: SleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-type ProviderBody<TSchema extends z.ZodTypeAny | undefined> = TSchema extends z.ZodTypeAny
-	? z.input<TSchema>
-	: unknown;
-interface ProviderRequest<TBodySchema extends z.ZodTypeAny | undefined = undefined> {
+interface ProviderJsonRequest<
+	TResponseSchema extends z.ZodTypeAny,
+	TBodySchema extends z.ZodTypeAny | undefined = undefined,
+> {
 	provider: string;
 	providerName: string;
 	baseUrl: string;
@@ -244,37 +209,14 @@ interface ProviderRequest<TBodySchema extends z.ZodTypeAny | undefined = undefin
 	method: ProviderHttpMethod;
 	path: string;
 	headers: Record<string, string>;
-	body?: ProviderBody<TBodySchema>;
+	body?: TBodySchema extends z.ZodTypeAny ? z.input<TBodySchema> : unknown;
 	bodySchema?: TBodySchema;
-	label?: string;
-	timeoutMs?: number;
-	sleep?: SleepFn;
-	/** Documented 409 bodies that prove a refusal, not a race with an in-flight mutation. */
-	isRejectedConflict?: (body: unknown) => boolean;
-	sanitizeBody?: ProviderBodySanitizer;
-	classifyError?: (body: unknown, status: number) => ProviderErrorClass | undefined;
-}
-interface ProviderJsonRequest<
-	TResponseSchema extends z.ZodTypeAny,
-	TBodySchema extends z.ZodTypeAny | undefined = undefined,
-> extends ProviderRequest<TBodySchema> {
 	schema: TResponseSchema;
 	label: string;
-}
-function isRetryableMethod(method: ProviderHttpMethod): boolean {
-	return method === "GET";
-}
-function isRejectedMutationResponse(
-	request: Pick<ProviderRequest, "method" | "isRejectedConflict">,
-	status: number,
-	body: unknown,
-): boolean {
-	if (isRetryableMethod(request.method) || status < 400 || status >= 500) return false;
-	if (status === 409) return request.isRejectedConflict?.(body) === true;
-	return !UNCERTAIN_CLIENT_ERROR_STATUSES.has(status);
-}
-function isTimeoutError(err: unknown): boolean {
-	return err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+	timeoutMs?: number;
+	sleep?: SleepFn;
+	sanitizeBody?: ProviderBodySanitizer;
+	classifyError?: (body: unknown, status: number) => ProviderErrorClass | undefined;
 }
 function backoffDelayMs(attempt: number): number {
 	const ceiling = BASE_BACKOFF_MS * 2 ** attempt;
@@ -289,7 +231,7 @@ function retryAfterDelayMs(value: string | null): number | null {
 	return Number.isFinite(date) ? Math.max(0, date - Date.now()) : null;
 }
 async function requestProviderRaw<TBodySchema extends z.ZodTypeAny | undefined = undefined>(
-	request: ProviderRequest<TBodySchema>,
+	request: ProviderJsonRequest<z.ZodTypeAny, TBodySchema>,
 ): Promise<unknown> {
 	const {
 		provider,
@@ -314,96 +256,102 @@ async function requestProviderRaw<TBodySchema extends z.ZodTypeAny | undefined =
 	const deadline = Date.now() + timeoutMs;
 	const sleep = request.sleep ?? realSleep;
 	const sanitize = request.sanitizeBody ?? keepBody;
-	const serializedBody = serializeProviderRequestBody({
-		provider,
-		providerName,
-		method,
-		path,
-		body,
-		bodySchema,
-		label,
-		sanitize,
-	});
-	const maxAttempts = isRetryableMethod(method) ? MAX_GET_RETRIES + 1 : 1;
-	const url = `${baseUrl}${path}`;
-	const what = label ?? `${method} ${path}`;
+	let serializedBody: string | undefined;
+	if (bodySchema !== undefined) {
+		const result = bodySchema.safeParse(body);
+		if (!result.success) {
+			throw new PaymentProviderError(
+				provider,
+				`${providerName} ${label} request body failed validation`,
+				{
+					body: scrubDiagnosticDeep(sanitize(body)),
+					cause: validationCause(result.error),
+					rejected: true,
+				},
+			);
+		}
+		serializedBody = JSON.stringify(result.data);
+	} else if (body !== undefined) serializedBody = JSON.stringify(body);
+	const retryable = method === "GET";
+	const maxAttempts = retryable ? MAX_GET_RETRIES + 1 : 1;
 	let lastError: PaymentProviderError | undefined;
-	for (let attempt = 0; attempt < maxAttempts; attempt++) {
+	const backOff = (error: PaymentProviderError, delay: number): Promise<void> => {
+		if (delay >= deadline - Date.now()) throw error;
+		lastError = error;
+		return sleep(delay);
+	};
+	for (let attempt = 0; ; attempt++) {
 		const remainingMs = deadline - Date.now();
 		if (remainingMs <= 0) {
 			throw (
 				lastError ??
-				new PaymentProviderError(provider, `${providerName} ${what} timed out after ${timeoutMs}ms`)
+				new PaymentProviderError(
+					provider,
+					`${providerName} ${label} timed out after ${timeoutMs}ms`,
+				)
 			);
 		}
 		const signal = AbortSignal.timeout(remainingMs);
 		try {
-			const res = await fetchImpl(url, {
+			const res = await fetchImpl(`${baseUrl}${path}`, {
 				method,
 				headers,
 				...(serializedBody === undefined ? {} : { body: serializedBody }),
 				signal,
-				redirect: isRetryableMethod(method) ? "follow" : "manual",
+				redirect: retryable ? "follow" : "manual",
 			});
 			const text = await res.text();
 			const parsed = text ? safeJsonParse(text) : null;
-			if (!res.ok) {
-				const errorBody = parsed ?? text;
-				// Error bodies are diagnostics only: classification reads the raw body.
-				const body = scrubDiagnosticDeep(sanitize(errorBody));
-				const extracted = extractProviderErrorMessage(body);
-				const message =
-					extracted !== null
-						? scrubDiagnosticText(extracted)
-						: res.statusText
-							? scrubDiagnosticText(res.statusText)
-							: `${providerName} ${what} failed`;
-				const errorClass = (request.classifyError ?? conventionalErrorClass)(errorBody, res.status);
-				const error = new PaymentProviderError(provider, message, {
-					status: res.status,
-					body,
-					rejected:
-						errorClass?.uncertain !== true &&
-						isRejectedMutationResponse(request, res.status, errorBody),
-					providerCode: exposedProviderCode(
-						errorClass?.providerCode ?? extractProviderErrorCode(errorBody),
-					),
-					rateLimited: res.status === 429 || errorClass?.rateLimited === true,
-				});
-				if (attempt + 1 < maxAttempts && RETRYABLE_STATUS.has(res.status)) {
-					const delay =
-						retryAfterDelayMs(res.headers.get("Retry-After")) ?? backoffDelayMs(attempt);
-					if (delay >= deadline - Date.now()) throw error;
-					lastError = error;
-					await sleep(delay);
-					continue;
-				}
-				throw error;
-			}
-			return parsed;
-		} catch (err) {
-			if (err instanceof PaymentProviderError) throw err;
-			const timedOut = signal.aborted || isTimeoutError(err);
-			// A fixed message: a fetch implementation may print the request URL, body or headers.
-			const message = timedOut
-				? `${providerName} ${what} timed out after ${timeoutMs}ms`
-				: `${providerName} ${what} request failed: network error`;
+			if (res.ok) return parsed;
+			const errorBody = parsed ?? text;
+			// Error bodies are diagnostics only: classification reads the raw body.
+			const diagnostic = scrubDiagnosticDeep(sanitize(errorBody));
+			const extracted = extractProviderErrorMessage(diagnostic);
+			const message =
+				extracted !== null
+					? scrubDiagnosticText(extracted)
+					: res.statusText
+						? scrubDiagnosticText(res.statusText)
+						: `${providerName} ${label} failed`;
+			const errorClass = (request.classifyError ?? conventionalErrorClass)(errorBody, res.status);
+			const providerCode = errorClass?.providerCode ?? extractProviderErrorCode(errorBody);
 			const error = new PaymentProviderError(provider, message, {
-				cause: transportErrorCause(err, timedOut),
+				status: res.status,
+				body: diagnostic,
+				rejected:
+					errorClass?.uncertain !== true &&
+					!retryable &&
+					res.status >= 400 &&
+					res.status < 500 &&
+					!UNCERTAIN_CLIENT_ERROR_STATUSES.has(res.status),
+				providerCode:
+					providerCode === undefined ? undefined : (safeProviderCode(providerCode) ?? "[redacted]"),
+				rateLimited: res.status === 429 || errorClass?.rateLimited === true,
 			});
-			if (attempt + 1 < maxAttempts) {
-				const delay = backoffDelayMs(attempt);
-				if (delay >= deadline - Date.now()) throw error;
-				lastError = error;
-				await sleep(delay);
+			if (attempt + 1 < maxAttempts && RETRYABLE_STATUS.has(res.status)) {
+				await backOff(
+					error,
+					retryAfterDelayMs(res.headers.get("Retry-After")) ?? backoffDelayMs(attempt),
+				);
 				continue;
 			}
 			throw error;
+		} catch (err) {
+			if (err instanceof PaymentProviderError) throw err;
+			const timedOut =
+				signal.aborted ||
+				(err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"));
+			// A fixed message: a fetch implementation may print the request URL, body or headers.
+			const message = timedOut
+				? `${providerName} ${label} timed out after ${timeoutMs}ms`
+				: `${providerName} ${label} request failed: network error`;
+			const error = new PaymentProviderError(provider, message, {
+				cause: transportErrorCause(err, timedOut),
+			});
+			if (attempt + 1 >= maxAttempts) throw error;
+			await backOff(error, backoffDelayMs(attempt));
 		}
 	}
-	throw (
-		lastError ?? new PaymentProviderError(provider, `${providerName} ${what} exhausted retries`)
-	);
 }
 export async function requestProviderJson<
 	TResponseSchema extends z.ZodTypeAny,
@@ -423,47 +371,6 @@ export async function requestProviderJson<
 	}
 	return result.data;
 }
-interface SerializeProviderRequestBodyInput {
-	provider: string;
-	providerName: string;
-	method: ProviderHttpMethod;
-	path: string;
-	body: unknown;
-	bodySchema?: z.ZodTypeAny | undefined;
-	label?: string | undefined;
-	sanitize: ProviderBodySanitizer;
-}
-function serializeProviderRequestBody({
-	provider,
-	providerName,
-	method,
-	path,
-	body,
-	bodySchema,
-	label,
-	sanitize,
-}: SerializeProviderRequestBodyInput): BodyInit | undefined {
-	if (bodySchema === undefined && body === undefined) return undefined;
-	if (bodySchema === undefined) return JSON.stringify(body);
-	const result = bodySchema.safeParse(body);
-	if (!result.success) {
-		throw new PaymentProviderError(
-			provider,
-			`${providerName} ${label ?? `${method} ${path}`} request body failed validation`,
-			{
-				body: scrubDiagnosticDeep(sanitize(body)),
-				cause: validationCause(result.error),
-				rejected: true,
-			},
-		);
-	}
-	return JSON.stringify(result.data);
-}
-export interface TransportErrorCause {
-	name: string;
-	code?: string;
-	timedOut: boolean;
-}
 
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
@@ -475,15 +382,13 @@ function errorCode(value: unknown): string | undefined {
 		: undefined;
 }
 
-export function transportErrorCause(err: unknown, timedOut: boolean): TransportErrorCause {
+function transportErrorCause(
+	err: unknown,
+	timedOut: boolean,
+): { name: string; code?: string; timedOut: boolean } {
 	const name = recognisedErrorName(err);
 	const code = errorCode(err) ?? (err instanceof Error ? errorCode(err.cause) : undefined);
 	return { name, ...(code === undefined ? {} : { code }), timedOut };
-}
-
-export interface BoundedError {
-	name: string;
-	message: string;
 }
 
 const MAX_ERROR_MESSAGE_LENGTH = 300;
@@ -494,7 +399,7 @@ const CREDENTIAL_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 	[JWT_PATTERN, "[redacted]"],
 ];
 
-/** Credential and card-data field names, compared folded. Not `number`: Tap phones use it. */
+/** Compared folded. Not `number`: Tap phone objects use that key. */
 const CREDENTIAL_FIELD_KEYS: ReadonlySet<string> = new Set([
 	"password",
 	"passwd",
@@ -551,7 +456,6 @@ export function isCredentialFieldName(key: string): boolean {
 	return CREDENTIAL_FIELD_KEYS.has(credentialFieldKey(key));
 }
 
-/** Short names (`pin`, `pan`, `cvv`, `pwd`) match only as a whole label, never as a suffix. */
 const CREDENTIAL_LABEL_SUFFIXES: readonly string[] = [...CREDENTIAL_FIELD_KEYS].filter(
 	(key) => key.length >= 5,
 );
@@ -641,7 +545,6 @@ function valueAfter(text: string, separator: number): { start: number; end: numb
 	return end > start ? { start, end } : undefined;
 }
 
-/** Redacts credential values in `label=value` text in one pass with bounded look-back. */
 function scrubLabelledValues(text: string): string {
 	let out = "";
 	let copied = 0;
@@ -660,13 +563,14 @@ function scrubLabelledValues(text: string): string {
 	return copied === 0 ? text : out + text.slice(copied);
 }
 
-/** Free text with URLs, credentials, contact details and IP addresses redacted. */
 export function scrubDiagnosticText(text: string): string {
-	let scrubbed = redactUrls(text);
-	for (const [pattern, replacement] of CREDENTIAL_PATTERNS) {
+	let scrubbed = text.replace(URL_IN_TEXT, "[redacted-url]");
+	for (const [pattern, replacement] of CREDENTIAL_PATTERNS)
 		scrubbed = scrubbed.replace(pattern, replacement);
-	}
-	return scrubContactText(scrubLabelledValues(scrubbed));
+	scrubbed = scrubLabelledValues(scrubbed);
+	for (const [pattern, replacement] of CONTACT_PATTERNS)
+		scrubbed = scrubbed.replace(pattern, replacement);
+	return scrubIpv6Text(scrubbed);
 }
 
 function scrubErrorMessage(message: string): string {
@@ -676,8 +580,7 @@ function scrubErrorMessage(message: string): string {
 		: scrubbed;
 }
 
-/** Reduces a thrown value to `{ name, message }`: an injected fetch may throw request headers. */
-export function boundedError(err: unknown): BoundedError {
+export function boundedError(err: unknown): { name: string; message: string } {
 	if (!(err instanceof Error)) {
 		return {
 			name: "Error",
@@ -694,18 +597,16 @@ function safeJsonParse(text: string): unknown {
 		return text;
 	}
 }
-/** Reads the message from `{ message }` or `{ errors: [{ description | message }] }`. */
-export function extractProviderErrorMessage(body: unknown): string | null {
+function extractProviderErrorMessage(body: unknown): string | null {
 	if (!isRecord(body)) return null;
 	const errors = body.errors;
-	const fieldMessages =
-		isRecord(errors) && !Array.isArray(errors)
-			? Object.entries(errors).flatMap(([field, messages]) =>
-					Array.isArray(messages)
-						? messages.filter((m): m is string => typeof m === "string").map((m) => `${field} ${m}`)
-						: [],
-				)
-			: [];
+	const fieldMessages = isRecord(errors)
+		? Object.entries(errors).flatMap(([field, messages]) =>
+				Array.isArray(messages)
+					? messages.filter((m): m is string => typeof m === "string").map((m) => `${field} ${m}`)
+					: [],
+			)
+		: [];
 	if (typeof body.message === "string") {
 		return fieldMessages.length > 0 ? `${body.message}: ${fieldMessages.join("; ")}` : body.message;
 	}
@@ -719,25 +620,18 @@ export function extractProviderErrorMessage(body: unknown): string | null {
 }
 
 const SAFE_PROVIDER_CODE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-export const REDACTED_PROVIDER_CODE = "[redacted]";
 
-/** `code` when safe to show verbatim: a gateway can put anything in the code field. */
 export function safeProviderCode(code: unknown): string | undefined {
 	if (typeof code === "number" && Number.isSafeInteger(code)) return String(code);
 	if (typeof code !== "string" || !SAFE_PROVIDER_CODE.test(code)) return undefined;
 	return scrubDiagnosticText(code) === code ? code : undefined;
 }
 
-function exposedProviderCode(code: string | undefined): string | undefined {
-	if (code === undefined) return undefined;
-	return safeProviderCode(code) ?? REDACTED_PROVIDER_CODE;
-}
-
-export function extractProviderErrorCode(body: unknown): string | undefined {
+function extractProviderErrorCode(body: unknown): string | undefined {
 	if (!isRecord(body)) return undefined;
-	const [first] = extractProviderErrorCodes(body);
-	if (first !== undefined) return first;
-	return typeof body.type === "string" ? body.type : undefined;
+	return (
+		extractProviderErrorCodes(body)[0] ?? (typeof body.type === "string" ? body.type : undefined)
+	);
 }
 
 export function extractProviderErrorCodes(body: unknown): string[] {

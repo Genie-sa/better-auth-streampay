@@ -1,22 +1,16 @@
-import { brandInstance, recogniseBrand } from "./guards";
+import { brandInstance, isRecord, recogniseBrand } from "./guards";
 import type { PaymentMoneyOperation, PaymentObservedOrder, PaymentRefundState } from "./types";
+
+type ErrorCodes<T extends Record<string, string>> = {
+	readonly [K in keyof T]: { readonly code: K & string; readonly message: T[K] };
+};
 
 function definePaymentErrorCodes<const T extends Record<string, string>>(
 	messages: T,
-): {
-	readonly [K in keyof T]: {
-		readonly code: K & string;
-		readonly message: T[K];
-	};
-} {
+): ErrorCodes<T> {
 	return Object.fromEntries(
 		Object.entries(messages).map(([code, message]) => [code, { code, message }]),
-	) as {
-		readonly [K in keyof T]: {
-			readonly code: K & string;
-			readonly message: T[K];
-		};
-	};
+	) as ErrorCodes<T>;
 }
 export const PAYMENT_ERROR_CODES = definePaymentErrorCodes({
 	AUTH_REQUIRED: "You must be logged in to perform this action",
@@ -124,31 +118,22 @@ export class PaymentProviderError extends Error {
 	readonly provider: string;
 	readonly status?: number | undefined;
 	readonly body?: unknown;
-	/** The provider's own error code (Tap `errors[0].code` such as `1202`, Moyasar `type`). */
 	readonly providerCode?: string | undefined;
-	/** The provider answered and provably did not apply the operation, whatever the HTTP status. */
+	/** The provider provably did not apply the operation, whatever the HTTP status. */
 	readonly rejected: boolean;
-	/** The provider throttled the request (HTTP 429, or Tap code 1225 sent as HTTP 400). */
+	/** HTTP 429, or Tap code 1225 sent as HTTP 400. */
 	readonly rateLimited: boolean;
-	/** Money does not add up. The engine blocks refunds and voids until a consistent read. */
+	/** Money does not add up; refunds and voids are blocked until a consistent read. */
 	readonly discrepancy: boolean;
-	/** With `discrepancy`: native refund IDs the rejected observation needs explained. */
 	readonly refundIds: readonly string[];
-	/** With `discrepancy`: native void IDs, like `refundIds`. */
 	readonly voidIds: readonly string[];
-	/** With `discrepancy`: live refund and void money the rejected read established, with sources. */
 	readonly evidence: readonly ObservedMoneyOperation[];
-	/** Money the observation saw with no identifiable operation. Only an operator can clear it. */
 	readonly unexplained: Readonly<UnexplainedMoneyReport>;
-	/** With `discrepancy`: copies of one payment that disagree on its gross capture. */
 	readonly captures: readonly CaptureConflict[];
-	/** The order the adapter read during the failed operation, so its money is not lost. */
 	readonly order?: PaymentObservedOrder | undefined;
-	/** The provider answered for another object, order or account. Never implies `rejected`. */
+	/** The provider answered for another object, order or account; never implies `rejected`. */
 	readonly foreign: boolean;
-	/** The named refund does not exist. Never set from a bare 404, which may be about the order. */
 	readonly notFound: boolean;
-	/** With `discrepancy`: whether it concerns the whole order or the called refund. */
 	readonly scope?: "order" | "refund" | undefined;
 	override readonly cause?: unknown;
 	constructor(
@@ -221,21 +206,18 @@ export class PaymentProviderError extends Error {
 	}
 }
 recogniseBrand(PaymentProviderError, PROVIDER_ERROR_BRAND);
-function nativeIds(ids: readonly unknown[] | undefined): readonly string[] {
-	if (!Array.isArray(ids)) return Object.freeze([]);
+function nativeIds(ids: readonly unknown[]): readonly string[] {
 	const distinct = new Set<string>();
 	for (const id of ids) if (typeof id === "string" && id.length > 0) distinct.add(id);
 	return Object.freeze([...distinct]);
 }
 
-/** One copy's view of a payment's gross capture. */
 export interface ObservedCapture {
 	source: "detail" | "list";
 	status: string;
 	capturedMinor: number;
 }
 
-/** Copies of one payment that disagree on its gross capture. The smallest is the proven amount. */
 export interface CaptureConflict {
 	id: string;
 	currency: string;
@@ -250,7 +232,6 @@ export function captureConflictRange(conflict: CaptureConflict): {
 	return { provenMinor: Math.min(...amounts), claimedMinor: Math.max(...amounts) };
 }
 
-/** A conflict applies only when ID and currency both match. The smallest proven amount wins. */
 function provenOrder(
 	order: PaymentObservedOrder,
 	captures: readonly CaptureConflict[],
@@ -284,13 +265,13 @@ function captureConflicts(value: unknown): readonly CaptureConflict[] {
 	if (!Array.isArray(value)) return Object.freeze([]);
 	const kept: CaptureConflict[] = [];
 	for (const entry of value) {
-		if (!isErrorBody(entry) || !Array.isArray(entry.observations)) continue;
+		if (!isRecord(entry) || !Array.isArray(entry.observations)) continue;
 		const { id, currency } = entry;
 		if (typeof id !== "string" || id.length === 0 || id.length > 128) continue;
 		if (typeof currency !== "string" || !/^[A-Z]{3}$/.test(currency)) continue;
 		const observations: ObservedCapture[] = [];
 		for (const seen of entry.observations) {
-			if (!isErrorBody(seen)) continue;
+			if (!isRecord(seen)) continue;
 			const { source, status, capturedMinor } = seen;
 			if (source !== "detail" && source !== "list") continue;
 			if (typeof status !== "string" || !STATUS_WORD.test(status)) continue;
@@ -308,14 +289,13 @@ function captureConflicts(value: unknown): readonly CaptureConflict[] {
 	return Object.freeze(kept);
 }
 
-/** Money an observation saw without an identifiable operation. */
 export interface UnexplainedMoneyReport {
 	refundMinor?: number;
 	voidMinor?: number;
 }
 
 function unexplainedMoney(value: unknown): Readonly<UnexplainedMoneyReport> {
-	if (!isErrorBody(value)) return Object.freeze({});
+	if (!isRecord(value)) return Object.freeze({});
 	const amount = (field: unknown) =>
 		typeof field === "number" && Number.isSafeInteger(field) && field > 0 ? field : undefined;
 	const refundMinor = amount(value.refundMinor);
@@ -326,22 +306,6 @@ function unexplainedMoney(value: unknown): Readonly<UnexplainedMoneyReport> {
 	});
 }
 
-export function joinUnexplained(
-	...reports: ReadonlyArray<Readonly<UnexplainedMoneyReport> | undefined>
-): UnexplainedMoneyReport {
-	let refundMinor = 0;
-	let voidMinor = 0;
-	for (const report of reports) {
-		refundMinor = Math.max(refundMinor, report?.refundMinor ?? 0);
-		voidMinor = Math.max(voidMinor, report?.voidMinor ?? 0);
-	}
-	return {
-		...(refundMinor > 0 ? { refundMinor } : {}),
-		...(voidMinor > 0 ? { voidMinor } : {}),
-	};
-}
-
-/** One money operation a rejected observation established, and where it was read. */
 export interface ObservedMoneyOperation {
 	operation: PaymentMoneyOperation;
 	source: "detail" | "list";
@@ -361,7 +325,7 @@ function observedMoney(
 	const kept: ObservedMoneyOperation[] = [];
 	const seen = new Set<string>();
 	for (const entry of evidence) {
-		if (!isErrorBody(entry) || !isErrorBody(entry.operation)) continue;
+		if (!isRecord(entry) || !isRecord(entry.operation)) continue;
 		const { source } = entry;
 		const { id, kind, amountMinor, currency, state } = entry.operation;
 		if (source !== "detail" && source !== "list") continue;
@@ -385,13 +349,10 @@ function observedMoney(
 	return Object.freeze(kept);
 }
 
-function isErrorBody(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 function providerMessages(body: unknown): string[] {
-	if (!isErrorBody(body)) return [];
+	if (!isRecord(body)) return [];
 	const nested = Array.isArray(body.errors)
-		? body.errors.flatMap((error) => (isErrorBody(error) ? [error.message, error.description] : []))
+		? body.errors.flatMap((error) => (isRecord(error) ? [error.message, error.description] : []))
 		: [];
 	return [body.message, body.error, ...nested].filter(
 		(message): message is string => typeof message === "string",
@@ -400,16 +361,14 @@ function providerMessages(body: unknown): string[] {
 export const isPaymentProviderError = (e: unknown): e is PaymentProviderError =>
 	e instanceof PaymentProviderError;
 
-/** One schema issue: Zod's issue code and a sanitized path. */
 export interface ProviderValidationIssue {
 	readonly code: string;
 	readonly path: readonly (string | number)[];
 }
 
-/** Schema failure cause with paths redacted and no messages: Zod errors can quote secrets. */
+/** Paths redacted and no messages: Zod errors can quote secrets. */
 export class ProviderValidationError extends Error {
 	readonly issues: readonly ProviderValidationIssue[];
-	/** Issues beyond the kept ones, counted but not kept. */
 	readonly omitted: number;
 	constructor(issues: readonly ProviderValidationIssue[], omitted = 0) {
 		const kept = Object.freeze(
@@ -434,7 +393,7 @@ recogniseBrand(ProviderValidationError, VALIDATION_ERROR_BRAND);
 export const isProviderValidationError = (e: unknown): e is ProviderValidationError =>
 	e instanceof ProviderValidationError;
 
-/** Nothing reached the mutation endpoint. A failed read before it keeps its status and flags. */
+/** For a failure before the mutation was sent; a failed read keeps its status and flags. */
 export function rejectedBeforeDispatch(provider: string, cause: unknown): PaymentProviderError {
 	const read = cause instanceof PaymentProviderError ? cause : undefined;
 	return new PaymentProviderError(
@@ -444,24 +403,22 @@ export function rejectedBeforeDispatch(provider: string, cause: unknown): Paymen
 			cause,
 			rejected: true,
 			...(read?.status !== undefined ? { status: read.status } : {}),
-			...(read?.providerCode !== undefined ? { providerCode: read.providerCode } : {}),
+			providerCode: read?.providerCode,
 			rateLimited: read?.rateLimited === true,
-			discrepancy: read?.discrepancy === true || markedDiscrepancy(cause),
-			...(read !== undefined
-				? {
-						refundIds: read.refundIds,
-						voidIds: read.voidIds,
-						evidence: read.evidence,
-						unexplained: read.unexplained,
-						captures: read.captures,
-					}
-				: {}),
-			...(observedOrderOf(cause) !== undefined ? { order: observedOrderOf(cause) } : {}),
+			discrepancy:
+				read?.discrepancy === true ||
+				(cause instanceof Error &&
+					Reflect.get(cause, Symbol.for("gcc-payments.discrepancy")) === true),
+			refundIds: read?.refundIds,
+			voidIds: read?.voidIds,
+			evidence: read?.evidence,
+			unexplained: read?.unexplained,
+			captures: read?.captures,
+			order: observedOrderOf(cause),
 		},
 	);
 }
 
-/** Error names diagnostics may repeat. Any other `name` is free text and shows as `Error`. */
 const RECOGNISED_ERROR_NAMES: ReadonlySet<string> = new Set([
 	"Error",
 	"TypeError",
@@ -479,7 +436,6 @@ export function recognisedErrorName(error: unknown): string {
 	return typeof name === "string" && RECOGNISED_ERROR_NAMES.has(name) ? name : "Error";
 }
 
-/** Attaches the order an adapter read before giving up. Unknown errors keep only their class name. */
 export function withObservedOrder(
 	provider: string,
 	error: unknown,
@@ -497,26 +453,7 @@ export function withObservedOrder(
 					});
 		return new PaymentPluginError(error.code, error.message, cause, { rejected: error.rejected });
 	}
-	if (error instanceof PaymentProviderError) {
-		return new PaymentProviderError(error.provider, error.message, {
-			...(error.status === undefined ? {} : { status: error.status }),
-			body: error.body,
-			cause: error.cause,
-			rejected: error.rejected,
-			providerCode: error.providerCode,
-			rateLimited: error.rateLimited,
-			discrepancy: error.discrepancy,
-			refundIds: error.refundIds,
-			voidIds: error.voidIds,
-			evidence: error.evidence,
-			unexplained: error.unexplained,
-			captures: error.captures,
-			order,
-			foreign: error.foreign,
-			notFound: error.notFound,
-			scope: error.scope,
-		});
-	}
+	if (error instanceof PaymentProviderError) return copyProviderError(error, { order });
 	const name = recognisedErrorName(error);
 	return new PaymentProviderError(
 		provider,
@@ -525,20 +462,50 @@ export function withObservedOrder(
 	);
 }
 
-/** The nearest order a failed provider call observed, walking the whole `cause` chain. */
-export function observedOrderOf(error: unknown): PaymentObservedOrder | undefined {
+function copyProviderError(
+	error: PaymentProviderError,
+	overrides: NonNullable<ConstructorParameters<typeof PaymentProviderError>[2]>,
+): PaymentProviderError {
+	return new PaymentProviderError(error.provider, error.message, {
+		...(error.status === undefined ? {} : { status: error.status }),
+		body: error.body,
+		cause: error.cause,
+		rejected: error.rejected,
+		providerCode: error.providerCode,
+		rateLimited: error.rateLimited,
+		discrepancy: error.discrepancy,
+		refundIds: error.refundIds,
+		voidIds: error.voidIds,
+		evidence: error.evidence,
+		unexplained: error.unexplained,
+		captures: error.captures,
+		order: error.order,
+		foreign: error.foreign,
+		notFound: error.notFound,
+		scope: error.scope,
+		...overrides,
+	});
+}
+
+function findInCauses(
+	error: unknown,
+	matches: (error: PaymentProviderError) => boolean,
+): PaymentProviderError | undefined {
 	const seen = new Set<unknown>();
 	let current: unknown = error;
 	while (current instanceof Error && !seen.has(current)) {
 		seen.add(current);
-		if (current instanceof PaymentProviderError && current.order !== undefined)
-			return current.order;
+		if (current instanceof PaymentProviderError && matches(current)) return current;
 		current = (current as { cause?: unknown }).cause;
 	}
 	return undefined;
 }
 
-/** The provider answered about another object, order or account. `fetchRefund` must throw it then. */
+export function observedOrderOf(error: unknown): PaymentObservedOrder | undefined {
+	return findInCauses(error, (found) => found.order !== undefined)?.order;
+}
+
+/** `fetchRefund` throws it when the provider answered about another object, order or account. */
 export function identityRefusal(
 	provider: string,
 	message: string,
@@ -549,9 +516,9 @@ export function identityRefusal(
 	} = {},
 ): PaymentProviderError {
 	return new PaymentProviderError(provider, message, {
-		...(init.body === undefined ? {} : { body: init.body }),
-		...(init.cause === undefined ? {} : { cause: init.cause }),
-		...(init.order === undefined ? {} : { order: init.order }),
+		body: init.body,
+		cause: init.cause,
+		order: init.order,
 		foreign: true,
 	});
 }
@@ -563,58 +530,27 @@ export function refundNotFound(
 	init: { body?: unknown; cause?: unknown; order?: PaymentObservedOrder | undefined } = {},
 ): PaymentProviderError {
 	return new PaymentProviderError(provider, message, {
-		...(init.body === undefined ? {} : { body: init.body }),
-		...(init.cause === undefined ? {} : { cause: init.cause }),
-		...(init.order === undefined ? {} : { order: init.order }),
+		body: init.body,
+		cause: init.cause,
+		order: init.order,
 		notFound: true,
 	});
 }
 
 export function isRefundNotFound(error: unknown): boolean {
-	const seen = new Set<unknown>();
-	let current: unknown = error;
-	while (current instanceof Error && !seen.has(current)) {
-		seen.add(current);
-		if (current instanceof PaymentProviderError && current.notFound) return true;
-		current = (current as { cause?: unknown }).cause;
-	}
-	return false;
+	return findInCauses(error, (found) => found.notFound) !== undefined;
 }
 
 export function isIdentityRefusal(error: unknown): boolean {
-	const seen = new Set<unknown>();
-	let current: unknown = error;
-	while (current instanceof Error && !seen.has(current)) {
-		seen.add(current);
-		if (current instanceof PaymentProviderError && current.foreign) return true;
-		current = (current as { cause?: unknown }).cause;
-	}
-	return false;
+	return findInCauses(error, (found) => found.foreign) !== undefined;
 }
 
 export function orderWideDiscrepancy(error: unknown): unknown {
 	if (!(error instanceof PaymentProviderError) || !error.discrepancy || error.scope !== undefined)
 		return error;
-	return new PaymentProviderError(error.provider, error.message, {
-		...(error.status === undefined ? {} : { status: error.status }),
-		body: error.body,
-		cause: error.cause,
-		rejected: error.rejected,
-		providerCode: error.providerCode,
-		rateLimited: error.rateLimited,
-		discrepancy: true,
-		refundIds: error.refundIds,
-		voidIds: error.voidIds,
-		evidence: error.evidence,
-		unexplained: error.unexplained,
-		captures: error.captures,
-		order: error.order,
-		foreign: error.foreign,
-		scope: "order",
-	});
+	return copyProviderError(error, { notFound: false, scope: "order" });
 }
 
-/** A discrepancy that names other refunds but not this one is order-wide. */
 export function discrepancyAbout(error: unknown, refundId: string): boolean {
 	if (!(error instanceof PaymentProviderError)) return true;
 	if (error.scope !== undefined) return error.scope === "refund";
@@ -645,12 +581,6 @@ export function discrepancyObservation(error: unknown): {
 		unexplained: error.unexplained,
 		captures: error.captures,
 	};
-}
-
-function markedDiscrepancy(error: unknown): boolean {
-	return (
-		error instanceof Error && Reflect.get(error, Symbol.for("gcc-payments.discrepancy")) === true
-	);
 }
 
 /** True only when marked `rejected`: a follow-up read may fail after the mutation succeeded. */

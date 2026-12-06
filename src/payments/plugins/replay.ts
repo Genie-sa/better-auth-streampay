@@ -1,4 +1,4 @@
-/** A replay after the dedupe window is a new charge or refund: stop early by the dispatch budget and skew. */
+// A replay after the dedupe window is a new charge or refund, so stop early by this margin.
 const REPLAY_MARGIN_MS = 5 * 60_000;
 
 export function replayWindowOpen(

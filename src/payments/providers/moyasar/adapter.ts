@@ -66,14 +66,12 @@ export const MOYASAR_PROVIDER_ID = "moyasar";
 export const MOYASAR_ORDER_REFERENCE_KEY = "gcc_order_reference";
 /** Metadata key for the engine's request key, so recovery can match the exact request. */
 export const MOYASAR_REQUEST_KEY = "gcc_request_key";
-/** Metadata key for the payer's page language (`en` or `ar`), written only when set. */
 export const MOYASAR_LOCALE_KEY = "gcc_locale";
-export const MOYASAR_RESERVED_METADATA_PREFIX = "gcc_";
+const MOYASAR_RESERVED_METADATA_PREFIX = "gcc_";
 /** Smallest invoice and refund amount Moyasar accepts, in minor units, for every currency. */
 export const MOYASAR_MINIMUM_AMOUNT_MINOR = 100;
 
 const METADATA_MAX_KEYS = 30;
-/** Metadata keys left for merchants; `gcc_locale` is reserved even when unused. */
 const ADAPTER_METADATA_KEYS = 3;
 export const MOYASAR_MERCHANT_METADATA_MAX_KEYS = METADATA_MAX_KEYS - ADAPTER_METADATA_KEYS;
 const METADATA_MAX_KEY_LENGTH = 40;
@@ -88,7 +86,6 @@ export function moyasarRefundId(paymentId: string): string {
 	return `${paymentId}:refund`;
 }
 
-/** A payment can be voided at most once; its void is `<paymentId>:void`. */
 export function moyasarVoidId(paymentId: string): string {
 	return `${paymentId}:void`;
 }
@@ -170,7 +167,6 @@ function moyasarCaptureConflicts(
 		seen.observations.push({ source, status: payment.status, capturedMinor });
 		byPayment.set(key, seen);
 	});
-	// A payment whose copies name two currencies has no capture range at all.
 	const currencies = new Map<string, Set<string>>();
 	for (const seen of byPayment.values())
 		currencies.set(seen.id, new Set([...(currencies.get(seen.id) ?? []), seen.currency]));
@@ -206,8 +202,7 @@ function withInvoiceMoney(
 	});
 }
 
-/** Money of payments with malformed IDs: it names nothing, so only an operator lifts the block. */
-export function moyasarUnexplainedMoney(
+function moyasarUnexplainedMoney(
 	payments: readonly MoyasarPayment[],
 	currency?: string,
 ): UnexplainedMoneyReport {
@@ -289,17 +284,14 @@ export function moyasarExpiresAt(value: string | null | undefined): string | und
 		: undefined;
 }
 
-/** Refunds and voids are synchronous: `refunded_at` / `voided_at` is when the reversal landed. */
-export function moyasarOperationCreatedAt(value: string | null | undefined): string | undefined {
-	return strictTimestamp(value);
-}
+export const moyasarOperationCreatedAt = strictTimestamp;
 
 function createdAtOf(value: string | null | undefined): Pick<PaymentMoneyOperation, "createdAt"> {
-	const createdAt = moyasarOperationCreatedAt(value);
+	const createdAt = strictTimestamp(value);
 	return createdAt ? { createdAt } : {};
 }
 
-export function moyasarMoneyIds(payments: readonly MoyasarPayment[]): {
+function moyasarMoneyIds(payments: readonly MoyasarPayment[]): {
 	refundIds: string[];
 	voidIds: string[];
 } {
@@ -314,9 +306,7 @@ export function moyasarMoneyIds(payments: readonly MoyasarPayment[]): {
 	return { refundIds, voidIds };
 }
 
-export function moyasarMoneyEvidence(
-	payments: readonly MoyasarPayment[],
-): ObservedMoneyOperation[] {
+function moyasarMoneyEvidence(payments: readonly MoyasarPayment[]): ObservedMoneyOperation[] {
 	const evidence: ObservedMoneyOperation[] = [];
 	for (const payment of payments) {
 		if (!isPaymentCurrency(payment.currency) || !isMoyasarId(payment.id)) continue;
@@ -349,7 +339,7 @@ export function moyasarMoneyEvidence(
 	return evidence;
 }
 
-export function isSettledPaymentStatus(status: string): status is SettledPaymentStatus {
+function isSettledPaymentStatus(status: string): status is SettledPaymentStatus {
 	return isOneOf(status, SETTLED_PAYMENT_STATUSES);
 }
 
@@ -360,8 +350,7 @@ function requireCurrency(currency: string, what: string): PaymentCurrency {
 	return currency;
 }
 
-export interface MoyasarPaymentContext {
-	/** Tells a voided purchase from a voided authorization. */
+interface MoyasarPaymentContext {
 	invoiceStatus?: string | undefined;
 }
 
@@ -370,7 +359,7 @@ function invoiceRecordsPurchase(status: string | undefined): boolean {
 	return status === "paid" || status === "refunded" || status === "voided";
 }
 
-export interface MoyasarPaymentMoney {
+interface MoyasarPaymentMoney {
 	currency: PaymentCurrency;
 	capturedMinor: number;
 	refundedMinor: number;
@@ -378,11 +367,7 @@ export interface MoyasarPaymentMoney {
 	operations: PaymentMoneyOperation[];
 }
 
-/**
- * Derives captured, refunded and voided money from one payment snapshot. Sandbox-verified: a
- * purchase reports `captured: 0` and charges `amount`, and a voided purchase looks like a voided
- * authorization, so a capture is reported only when `captured` or the invoice status proves it.
- */
+/** A purchase reports `captured: 0` and a voided purchase looks like a voided authorization (sandbox-verified), so only `captured` or the invoice status proves a capture. */
 export function moyasarPaymentMoney(
 	payment: MoyasarPayment,
 	context: MoyasarPaymentContext = {},
@@ -480,7 +465,6 @@ export function selectSettledPayment(invoice: MoyasarInvoice): MoyasarPayment | 
 	return settled[0];
 }
 
-/** Attempts oldest first; the API lists them newest first. */
 export function invoiceAttempts(invoice: MoyasarInvoice): MoyasarPayment[] {
 	const payments = [...(invoice.payments ?? [])].reverse();
 	return payments
@@ -500,7 +484,7 @@ function failureMessage(payment: MoyasarPayment): string | undefined {
 		: undefined;
 }
 
-export function moyasarSettledStatus(
+function moyasarSettledStatus(
 	status: SettledPaymentStatus,
 	money: MoyasarPaymentMoney,
 	invoiceAmountMinor: number,
@@ -552,7 +536,7 @@ const SOURCE_METHODS: Record<string, PaymentMethod> = {
 	googlepay: "googlepay",
 };
 
-/** Maps a payment source to the canonical method. mada is a `creditcard` with `company: "mada"`. */
+/** mada arrives as a `creditcard` source with `company: "mada"`. */
 export function moyasarPaymentMethod(
 	source: MoyasarPaymentSource | null | undefined,
 ): PaymentMethodDetails | undefined {
@@ -573,7 +557,6 @@ export function moyasarPaymentMethod(
 	};
 }
 
-/** SADAD bills cannot be refunded, captured or voided. */
 export function isRefundableSource(source: MoyasarPaymentSource | null | undefined): boolean {
 	return source?.type !== "sadadbill";
 }
@@ -590,19 +573,15 @@ function orderReferenceOf(metadata: Record<string, string> | null | undefined): 
 	return metadataValue(metadata, MOYASAR_ORDER_REFERENCE_KEY);
 }
 
-/** The engine's request key recorded on the invoice at create time (`gcc_request_key`). */
 export function moyasarRequestKeyOf(invoice: Pick<MoyasarInvoice, "metadata">): string | undefined {
 	return metadataValue(invoice.metadata, MOYASAR_REQUEST_KEY);
 }
 
-export function moyasarLocaleOf(
-	invoice: Pick<MoyasarInvoice, "metadata">,
-): PaymentLocale | undefined {
+function moyasarLocaleOf(invoice: Pick<MoyasarInvoice, "metadata">): PaymentLocale | undefined {
 	const locale = metadataValue(invoice.metadata, MOYASAR_LOCALE_KEY);
 	return locale === "en" || locale === "ar" ? locale : undefined;
 }
 
-/** The hosted page URL while the invoice is payable; the clock check catches a lagging snapshot. */
 export function moyasarPayableCheckoutUrl(
 	invoice: MoyasarInvoice,
 	locale: PaymentLocale | undefined,
@@ -623,21 +602,14 @@ export function scrubMoyasarRaw(value: unknown): unknown {
 	return errors.scrub(value);
 }
 
-/** `gcc_*` metadata is scrubbed too here: a merchant can set it to a private URL. */
 export const scrubMoyasarDiagnostic = errors.diagnostic;
 
-/** `code` proves endpoint ownership, so it is a secret in the verification body only. */
 export const scrubMoyasarVerificationBody = createScrubber({
 	...MOYASAR_SCRUB,
 	secretKeys: new Set(["code"]),
 });
 
-export function isoTimestamp(value: string | null | undefined): string | undefined {
-	return strictTimestamp(value);
-}
-
 export interface FromMoyasarInvoiceOptions {
-	/** Clock for the `checkoutUrl` expiry check. Defaults to the current time. */
 	now?: (() => Date) | undefined;
 	/** The read the payments came from, when some were put in place. Defaults to `invoice`. */
 	source?: Pick<MoyasarInvoice, "status" | "payments"> | undefined;
@@ -679,7 +651,6 @@ function assertInvoicePayments(
 	}
 }
 
-/** Maps an invoice with its payment attempts to the canonical order state. */
 export function fromMoyasarInvoice(
 	invoice: MoyasarInvoice,
 	options: FromMoyasarInvoiceOptions = {},
@@ -800,17 +771,13 @@ export function moyasarPaymentRaw(payment: MoyasarPayment): Record<string, unkno
 	return scrubMoyasarDiagnostic(paymentProjection(payment)) as Record<string, unknown>;
 }
 
-export interface ToMoyasarInvoiceOptions {
+interface ToMoyasarInvoiceOptions {
 	supportedCurrencies: readonly PaymentCurrency[];
 	supportedMethods: readonly PaymentMethod[];
 	now?: () => Date;
 }
 
-/**
- * Builds `POST /v1/invoices`; every check throws `rejected` before dispatch. No `callback_url`
- * (Moyasar does not sign it) and no customer (`phone` triggers an SMS that fails the create when
- * not configured).
- */
+/** No `callback_url` (Moyasar does not sign it) and no customer (`phone` triggers an SMS that fails the create when not configured). */
 export function toMoyasarInvoiceRequest(
 	input: PaymentCheckoutInput,
 	options: ToMoyasarInvoiceOptions,
@@ -835,16 +802,14 @@ export function toMoyasarInvoiceRequest(
 		}
 		parseMoneyOrReject(item.unitPrice, "an item's unit price");
 	}
-	if (input.allowedMethods !== undefined) {
-		const restricts = options.supportedMethods.some(
-			(method) => !input.allowedMethods?.includes(method),
+	if (
+		input.allowedMethods !== undefined &&
+		options.supportedMethods.some((method) => !input.allowedMethods?.includes(method))
+	) {
+		throw errors.rejected(
+			"ALLOWED_METHODS_NOT_ENFORCEABLE",
+			"hosted invoices offer every method enabled on the account and cannot be restricted",
 		);
-		if (restricts) {
-			throw errors.rejected(
-				"ALLOWED_METHODS_NOT_ENFORCEABLE",
-				"hosted invoices offer every method enabled on the account and cannot be restricted",
-			);
-		}
 	}
 	const description = input.description.trim();
 	if (description.length === 0) {
@@ -916,7 +881,6 @@ function invoiceMetadata(input: PaymentCheckoutInput): Record<string, string> {
 	}
 	const metadata: Record<string, string> = {};
 	for (const [key, value] of entries) {
-		// Merchant input can hold anything: the message names the prefix only.
 		if (key.startsWith(MOYASAR_RESERVED_METADATA_PREFIX)) {
 			throw errors.rejected(
 				"CHECKOUT_REJECTED",
@@ -943,7 +907,6 @@ function invoiceMetadata(input: PaymentCheckoutInput): Record<string, string> {
 	return metadata;
 }
 
-/** `?lang=ar` renders the hosted page right-to-left in Arabic (sandbox-verified). */
 export function moyasarCheckoutUrl(
 	invoiceUrl: string,
 	locale: PaymentCheckoutInput["locale"],
@@ -999,7 +962,6 @@ function paymentDeliveryProjection(value: unknown): Record<string, unknown> | un
 	if (!isRecord(value)) return undefined;
 	const payment = projectFields(value, PAYMENT_RULES) ?? {};
 	const metadata = pluginMetadataOf(value.metadata);
-	// The gateway's `message` can carry a payer's name: only short tokens are kept.
 	const source = projectFields(value.source, {
 		type: isStatusWord,
 		company: nullable(textMatching(/^[A-Za-z0-9_-]{1,32}$/)),
@@ -1013,7 +975,6 @@ function paymentDeliveryProjection(value: unknown): Record<string, unknown> | un
 	return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** What the plugin persists and maps from a delivery: routing fields, nothing about the payer. */
 export function moyasarWebhookProjection(
 	payload: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -1063,10 +1024,7 @@ export function moyasarWebhookProjection(
 
 const PAYMENT_EVENT_PREFIX = "payment_";
 
-/**
- * Maps a verified, sanitized delivery to canonical events. Moyasar does not copy invoice metadata
- * onto payments (sandbox-verified), so the invoice ID routes payment events.
- */
+/** Moyasar does not copy invoice metadata onto payments (sandbox-verified), so the invoice ID routes payment events. */
 export function moyasarToCanonicalEvents(delivery: Record<string, unknown>): PaymentWebhookEvent[] {
 	const payload = moyasarWebhookProjection(delivery);
 	const eventType = typeof payload.type === "string" ? payload.type : "unknown";

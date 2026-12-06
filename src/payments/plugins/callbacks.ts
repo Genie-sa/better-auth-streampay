@@ -17,26 +17,14 @@ import { whileRenewing } from "./lease";
 import { mutatedRow, mutateOrder, ORDER_MODEL, type OrderWhere } from "./order-store";
 import { callbackBackoffMs, EPOCH } from "./schedule";
 
-export {
-	appendCallbacks,
-	type CallbackOutbox,
-	type CallbackTotals,
-	type CallbackType,
-	type OwedCallback,
-	readCallbacks,
-	writeCallbacks,
-} from "./journals";
-
 export interface PaymentCallbackOrder {
-	/** Stable ID of this callback. The same callback can be delivered more than once. */
+	/** Stable ID; the same callback can be delivered more than once. */
 	callbackId: string;
 	provider: string;
-	/** The provider order (Moyasar invoice, Tap charge) the fact happened on. */
 	orderId: string;
 	orderReferenceId: string;
-	/** Booked money after this callback's write. Authoritative, unlike `event.amountMinor`. */
+	/** Booked money after this callback's write; authoritative, unlike `event.amountMinor`. */
 	totals: CallbackTotals;
-	/** Set on an `onCaptured` that lowers an earlier announcement after an operator decision. */
 	correction?: true;
 }
 
@@ -52,18 +40,15 @@ export interface StatusChangeContext extends PaymentCallbackOrder {
 
 type Handler<Context> = (ctx: Context) => Promise<void> | void;
 
-/** Merchant callbacks, owed once per verified change and delivered at least once. Dedupe on `callbackId`. */
+/** Owed once per verified change and delivered at least once; dedupe on `callbackId`. */
 export interface PaymentCallbacks {
 	onAuthorized?: Handler<PaymentEventContext<"authorized">>;
-	/** The booked capture changed. Guard fulfillment with `if (!correction)`. */
+	/** Guard fulfillment with `if (!correction)`. */
 	onCaptured?: Handler<PaymentEventContext<"captured">>;
-	/** A refund settled. Pending refunds fire `onRefundPending` first. */
 	onRefunded?: Handler<PaymentEventContext<"refunded">>;
-	/** A refund was accepted but has not settled, or its outcome is unknown. Its money stays reserved. */
 	onRefundPending?: Handler<PaymentEventContext<"refunded">>;
-	/** A pending or unknown refund failed; its reserved money is refundable again. */
 	onRefundFailed?: Handler<PaymentEventContext<"refunded">>;
-	/** The booked void total changed. `event.amountMinor` is the signed change; trust `totals`. */
+	/** `event.amountMinor` is the signed change in the booked void total; trust `totals`. */
 	onVoided?: Handler<PaymentEventContext<"voided">>;
 	onCanceled?: Handler<PaymentEventContext<"canceled">>;
 	onExpired?: Handler<PaymentEventContext<"expired">>;
@@ -83,6 +68,8 @@ const HANDLERS = {
 	declined: "onDeclined",
 	statusChange: "onStatusChange",
 } as const satisfies Record<CallbackType, keyof PaymentCallbacks>;
+
+export const CALLBACK_NAMES = Object.values(HANDLERS);
 
 export function owesCallback(callbacks: PaymentCallbacks | undefined, type: CallbackType): boolean {
 	return typeof callbacks?.[HANDLERS[type]] === "function";
@@ -195,17 +182,13 @@ async function invoke(
 		case "declined":
 			await callbacks.onDeclined?.({ ...common, event });
 			return;
-		default:
-			return;
 	}
 }
 
 export type DeliveryOutcome = "idle" | "delivered" | "busy" | "deferred" | "failed";
 
-/** Renewed this often, so a slow but healthy handler is never run twice. */
 const LEASE_RENEW_MS = CALLBACK_LEASE_MS / 3;
 
-/** The due time moves to the lease's expiry, so the drain skips a queue another worker holds. */
 function leased(outbox: CallbackOutbox, token: string): Record<string, unknown> {
 	const until = Date.now() + CALLBACK_LEASE_MS;
 	return {
@@ -214,7 +197,6 @@ function leased(outbox: CallbackOutbox, token: string): Record<string, unknown> 
 	};
 }
 
-/** At-least-once: a throwing handler keeps it and later callbacks owed and schedules a retry. */
 export async function deliverOwedCallbacks(
 	ctx: GenericEndpointContext,
 	engine: PaymentEngine,
@@ -236,7 +218,6 @@ export async function deliverOwedCallbacks(
 			if (!callbacks && owed.length > 0) return null;
 			return row.callbacks || row.callbacksDueAt ? { callbacks: null, callbacksDueAt: null } : null;
 		}
-		// Only a failure pushes the due time into the future: honour its backoff on every path.
 		if (row.callbacksDueAt && new Date(row.callbacksDueAt).getTime() > Date.now()) {
 			state = "deferred";
 			return null;
@@ -271,7 +252,6 @@ export async function deliverOwedCallbacks(
 				});
 				order = mutatedRow(done);
 			}
-			// Facts reconciled while this worker delivered may have appended more callbacks.
 			owed = readCallbacks(order.callbacks).owed.filter((entry) => !delivered.has(entry.id));
 		}
 	} finally {
@@ -286,7 +266,6 @@ export async function deliverOwedCallbacks(
 	return "delivered";
 }
 
-/** A lease another worker took over is never extended again. */
 function whileHoldingLease<T>(
 	ctx: GenericEndpointContext,
 	where: OrderWhere,
@@ -344,20 +323,18 @@ interface DrainCallbacksResult {
 	failed: number;
 }
 
-/** Due rows are filtered before the limit, oldest first, so a failing order never starves others. */
 export async function drainDueCallbacks(
 	ctx: GenericEndpointContext,
 	engine: PaymentEngine,
-	options: { limit: number; now?: Date },
+	options: { limit: number; now: Date },
 ): Promise<DrainCallbacksResult> {
 	const result: DrainCallbacksResult = { orders: 0, delivered: 0, failed: 0 };
 	if (!engine.callbacks) return result;
-	const now = options.now ?? new Date();
 	const due = await ctx.context.adapter.findMany<CallbackOrderRow>({
 		model: ORDER_MODEL,
 		where: [
 			{ field: "callbacksDueAt", operator: "gt", value: EPOCH },
-			{ field: "callbacksDueAt", operator: "lte", value: now },
+			{ field: "callbacksDueAt", operator: "lte", value: options.now },
 		],
 		sortBy: { field: "callbacksDueAt", direction: "asc" },
 		limit: options.limit,

@@ -7,8 +7,6 @@ import { type Ledger, type RefundPlan, refundPlan } from "./ledger";
 import type { OrderFact, OrderRecord } from "./order";
 import { discrepancy, operationFact, validOperation } from "./validate";
 
-// An incomplete snapshot's operations are still facts, but it never answers a block, covers a
-// required ID or shows that a refund is absent.
 export function snapshotIncomplete(
 	remote: Pick<PaymentOrderState, "incomplete">,
 ): string | undefined {
@@ -17,14 +15,12 @@ export function snapshotIncomplete(
 	return reason.length > 0 ? reason : "the adapter marked it incomplete";
 }
 
-// Only a gap (or an unknown kind) may hide money. A partial scope or a bounded history does not.
 export function snapshotGap(
 	remote: Pick<PaymentOrderState, "incomplete" | "incompleteKind">,
 ): string | undefined {
 	return incompleteKindOf(remote) === "gap" ? snapshotIncomplete(remote) : undefined;
 }
 
-// An incomplete snapshot may list fewer operations than its totals report, never more.
 export function assertSnapshotTotals(
 	order: Pick<OrderRecord, "currency">,
 	remote: PaymentOrderState,
@@ -66,15 +62,12 @@ export function assertSnapshotTotals(
 	}
 }
 
-// `statusVoid`: a reversal booked from the `voided` status alone. It never counts as booked money
-// in a requirement, but it does not explain a voided total either.
-export interface SnapshotMoney {
+interface SnapshotMoney {
 	complete: boolean;
 	refundedMinor: number;
 	listedRefundedMinor: number;
 	voidedMinor: number;
 	listedVoidedMinor: number;
-	statusVoid: boolean;
 	unexplainedRefundedMinor: number;
 	unexplainedVoidedMinor: number;
 }
@@ -92,43 +85,34 @@ export function snapshotMoney(remote: PaymentOrderState): SnapshotMoney {
 	const listedRefundedMinor = sum(refunds);
 	const listedVoidedMinor = sum(voids);
 	const voidedMinor = remote.voidedAmountMinor ?? 0;
-	const statusVoid = remote.status === "voided" && voids.size === 0;
 	return {
 		complete: snapshotIncomplete(remote) === undefined,
 		refundedMinor: remote.refundedAmountMinor,
 		listedRefundedMinor,
 		voidedMinor,
 		listedVoidedMinor,
-		statusVoid,
 		unexplainedRefundedMinor: Math.max(0, remote.refundedAmountMinor - listedRefundedMinor),
 		unexplainedVoidedMinor: Math.max(0, voidedMinor - listedVoidedMinor),
 	};
 }
 
-function unexplainedReason(remote: PaymentOrderState, money: SnapshotMoney): string {
+function unexplainedOf(
+	remote: PaymentOrderState,
+): { refundedMinor: number; voidedMinor: number; reason: string } | undefined {
+	const money = snapshotMoney(remote);
+	const refundedMinor = money.unexplainedRefundedMinor;
+	const voidedMinor = money.unexplainedVoidedMinor;
+	if (refundedMinor === 0 && voidedMinor === 0) return undefined;
 	const parts = [
-		...(money.unexplainedRefundedMinor > 0
-			? [`${money.unexplainedRefundedMinor} minor units refunded`]
-			: []),
-		...(money.unexplainedVoidedMinor > 0
-			? [`${money.unexplainedVoidedMinor} minor units voided`]
-			: []),
+		...(refundedMinor > 0 ? [`${refundedMinor} minor units refunded`] : []),
+		...(voidedMinor > 0 ? [`${voidedMinor} minor units voided`] : []),
 	];
 	const why = snapshotIncomplete(remote);
-	return `gcc-payments: provider order ${remote.providerOrderId} reported ${parts.join(" and ")} beyond the operations it listed${why ? ` (${why})` : ""}`;
-}
-
-function unexplainedFact(remote: PaymentOrderState): OrderFact[] {
-	const money = snapshotMoney(remote);
-	if (money.unexplainedRefundedMinor === 0 && money.unexplainedVoidedMinor === 0) return [];
-	return [
-		{
-			kind: "unexplained",
-			refundedMinor: money.unexplainedRefundedMinor,
-			voidedMinor: money.unexplainedVoidedMinor,
-			reason: unexplainedReason(remote, money),
-		},
-	];
+	return {
+		refundedMinor,
+		voidedMinor,
+		reason: `gcc-payments: provider order ${remote.providerOrderId} reported ${parts.join(" and ")} beyond the operations it listed${why ? ` (${why})` : ""}`,
+	};
 }
 
 export interface ObservedUnexplained {
@@ -150,14 +134,8 @@ export function observedUnexplained(
 	} catch {
 		return undefined;
 	}
-	const money = snapshotMoney(remote);
-	if (money.unexplainedRefundedMinor === 0 && money.unexplainedVoidedMinor === 0) return undefined;
-	return {
-		refundedMinor: money.unexplainedRefundedMinor,
-		voidedMinor: money.unexplainedVoidedMinor,
-		reason: unexplainedReason(remote, money),
-		listed: remote.operations ?? [],
-	};
+	const unexplained = unexplainedOf(remote);
+	return unexplained ? { ...unexplained, listed: remote.operations ?? [] } : undefined;
 }
 
 export function snapshotFacts(
@@ -187,7 +165,6 @@ export function snapshotFacts(
 		);
 	assertSnapshotTotals(order, remote);
 	const operations = remote.operations;
-	// No snapshot resolves a dispute: only an operator does.
 	const plan = options.planned ? refundPlan(options.planned) : undefined;
 	const money = (operations ?? []).map((operation): OrderFact => {
 		const fact = operationFact(order, operation);
@@ -239,12 +216,10 @@ export function snapshotFacts(
 				...(remote.failureReason ? { reason: remote.failureReason } : {}),
 			});
 			break;
-		default:
-			break;
 	}
 	facts.push(...money);
-	// Unexplained totals are held by a block that only the operator lift clears.
-	facts.push(...unexplainedFact(remote));
+	const unexplained = unexplainedOf(remote);
+	if (unexplained) facts.push({ kind: "unexplained", ...unexplained });
 	if (plan !== undefined && snapshotIncomplete(remote) === undefined)
 		facts.push(shownFact(remote, plan, options.complete === true));
 	return facts;

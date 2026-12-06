@@ -16,7 +16,7 @@ export interface StoredWebhookEvent {
 	eventType: string;
 	dedupKey: string;
 	receivedAt: Date;
-	/** The adapter-sanitized payload. Raw bodies are never stored: Moyasar's carry a secret. */
+	/** Adapter-sanitized: raw bodies are never stored because Moyasar's carry a secret. */
 	payload?: string | null;
 	status: WebhookEventStatus | (string & {});
 	attempts: number;
@@ -37,7 +37,6 @@ function firstOrderEvent(events: readonly PaymentWebhookEvent[]): PaymentWebhook
 	return events.find((event) => "orderId" in event && event.orderId) ?? events[0];
 }
 
-/** Most significant first: one delivery can carry several events (Moyasar's `payment_refunded`). */
 const KIND_PRIORITY: readonly PaymentWebhookEventKind[] = [
 	"refunded",
 	"voided",
@@ -90,7 +89,6 @@ function classify(row: StoredWebhookEvent): RecordWebhookEventResult {
 		: { outcome: "reprocess", row };
 }
 
-/** The dedupe key is unique, so concurrent deliveries of one event produce one row. */
 export async function recordWebhookEvent(
 	ctx: GenericEndpointContext,
 	input: {
@@ -99,7 +97,6 @@ export async function recordWebhookEvent(
 		eventType?: string;
 		events: readonly PaymentWebhookEvent[];
 		payload: Record<string, unknown>;
-		/** Pointers may be unsigned, so the indexed target stays empty until resolution fills it. */
 		resolvesTarget?: boolean;
 	},
 ): Promise<RecordWebhookEventResult> {
@@ -141,7 +138,6 @@ export async function recordWebhookEvent(
 	}
 }
 
-/** Checks the stored lease, not this worker's copy, which can be stale: holders renew under one token. */
 export async function claimWebhookEvent(
 	ctx: GenericEndpointContext,
 	row: StoredWebhookEvent,
@@ -159,7 +155,6 @@ export async function claimWebhookEvent(
 			{ field: "id", value: row.id },
 			{ field: "status", value: row.status },
 			...(row.processingToken ? [{ field: "processingToken", value: row.processingToken }] : []),
-			// A lease taken over must have expired in storage too.
 			...(row.processingUntil
 				? [{ field: "processingUntil", operator: "lte" as const, value: now }]
 				: []),
@@ -173,7 +168,6 @@ export async function claimWebhookEvent(
 	});
 }
 
-/** Another worker took the expired lease over. The holder stops and never enters merchant code. */
 class WebhookClaimLostError extends Error {
 	constructor() {
 		super("gcc-payments: webhook processing lease was lost");
@@ -189,7 +183,6 @@ function renewWebhookClaim(ctx: GenericEndpointContext, row: StoredWebhookEvent)
 	return updateClaimed(ctx, row, { processingUntil: new Date(Date.now() + PROCESSING_LEASE_MS) });
 }
 
-/** A failed renewal is logged; the fenced check before merchant code catches a lost claim. */
 export function whileWorkingOnWebhookClaim<T>(
 	ctx: GenericEndpointContext,
 	row: StoredWebhookEvent,
@@ -260,7 +253,6 @@ export async function markWebhookEventFailed(
 	});
 }
 
-/** A payload pointer the provider does not sign (Tap's refund `charge_id`) is a hint only. */
 export async function saveWebhookEventTarget(
 	ctx: GenericEndpointContext,
 	row: StoredWebhookEvent,

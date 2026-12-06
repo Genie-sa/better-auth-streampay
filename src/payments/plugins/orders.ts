@@ -18,14 +18,48 @@ import {
 	refreshQuerySchema,
 } from "./shared";
 
-function notFound(): APIError {
+export function notFound(): APIError {
 	return new APIError("NOT_FOUND", {
 		message: PAYMENT_ERROR_CODES.ORDER_NOT_FOUND.message,
 		code: "ORDER_NOT_FOUND",
 	});
 }
 
-/** Re-reads the provider for an order and applies the answer, falling back to stored state on failure. */
+export async function findOrder(ctx: GenericEndpointContext, where: Where[]): Promise<OrderRecord> {
+	const matches = await ctx.context.adapter.findMany<OrderRecord>({
+		model: ORDER_MODEL,
+		where,
+		limit: 2,
+	});
+	if (matches.length > 1)
+		throw new APIError("CONFLICT", {
+			message: PAYMENT_ERROR_CODES.ORDER_AMBIGUOUS.message,
+			code: "ORDER_AMBIGUOUS",
+		});
+	const [record] = matches;
+	if (!record) throw notFound();
+	return record;
+}
+
+export async function syncOrder(
+	ctx: GenericEndpointContext,
+	engine: PaymentEngine,
+	provider: PaymentProvider,
+	options: PaymentOptions,
+	order: OrderRecord,
+	providerOrderId: string,
+): Promise<{ order: OrderRecord; remote: PaymentOrderState }> {
+	const reconciled = await reconcileOrder(ctx, engine, provider, order, providerOrderId);
+	const confirmed = await confirmObservedCommands(
+		ctx,
+		{ engine, provider, options },
+		orderById(order.id),
+		reconciled.order,
+	);
+	await deliverCallbacksQuietly(ctx, engine, confirmed);
+	return { order: confirmed, remote: reconciled.remote };
+}
+
 export async function refreshOrder(
 	ctx: GenericEndpointContext,
 	engine: PaymentEngine,
@@ -39,16 +73,7 @@ export async function refreshOrder(
 		return { order };
 	}
 	try {
-		const reconciled = await reconcileOrder(ctx, engine, provider, order, order.providerOrderId);
-		// A pending command whose key the read only observed is confirmed by the lookup before it settles.
-		const confirmed = await confirmObservedCommands(
-			ctx,
-			{ engine, provider, options },
-			orderById(order.id),
-			reconciled.order,
-		);
-		await deliverCallbacksQuietly(ctx, engine, confirmed);
-		return { order: confirmed, remote: reconciled.remote };
+		return await syncOrder(ctx, engine, provider, options, order, order.providerOrderId);
 	} catch (error) {
 		ctx.context.logger.warn(
 			`gcc-payments: refresh of order ${order.id} failed; serving stored state: ${errorMessage(error)}`,
@@ -96,21 +121,10 @@ export const orders = () => {
 					const providerOrderId = ctx.params?.providerOrderId;
 					if (!providerOrderId) throw notFound();
 					// Another user's order is indistinguishable from a missing one.
-					const matches = await ctx.context.adapter.findMany<OrderRecord>({
-						model: ORDER_MODEL,
-						where: [
-							{ field: "providerOrderId", value: providerOrderId },
-							{ field: "userId", value: ctx.context.session.user.id },
-						],
-						limit: 2,
-					});
-					if (matches.length > 1)
-						throw new APIError("CONFLICT", {
-							message: PAYMENT_ERROR_CODES.ORDER_AMBIGUOUS.message,
-							code: "ORDER_AMBIGUOUS",
-						});
-					const [record] = matches;
-					if (!record) throw notFound();
+					const record = await findOrder(ctx, [
+						{ field: "providerOrderId", value: providerOrderId },
+						{ field: "userId", value: ctx.context.session.user.id },
+					]);
 					return respond(ctx, record);
 				},
 			),

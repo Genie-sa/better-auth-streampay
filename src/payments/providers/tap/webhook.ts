@@ -100,11 +100,6 @@ function signedText(value: unknown): string | null {
 	return null;
 }
 
-function optionalSignedText(value: unknown): string {
-	return signedText(value) ?? "";
-}
-
-/** The object type a Tap ID names by its prefix (`chg_`, `auth_`, `re_`), or null. */
 export function tapObjectFromId(id: unknown): TapSignedObject | null {
 	if (typeof id !== "string") return null;
 	if (id.startsWith("chg_")) return "charge";
@@ -131,7 +126,6 @@ export function tapSignedObject(payload: Record<string, unknown>): TapSignedObje
 	return object;
 }
 
-/** The `created` Tap signs: `transaction.created` for charges, top-level for refunds. */
 function signedCreated(payload: Record<string, unknown>, object: TapSignedObject): string | null {
 	if (object === "refund") return signedText(payload.created);
 	return isRecord(payload.transaction) ? signedText(payload.transaction.created) : null;
@@ -153,8 +147,8 @@ export function tapHashStringMessage(payload: Record<string, unknown>): string |
 		`x_id${id}`,
 		`x_amount${amount}`,
 		`x_currency${currency}`,
-		`x_gateway_reference${optionalSignedText(reference.gateway)}`,
-		`x_payment_reference${optionalSignedText(reference.payment)}`,
+		`x_gateway_reference${signedText(reference.gateway) ?? ""}`,
+		`x_payment_reference${signedText(reference.payment) ?? ""}`,
 		`x_status${status}`,
 		`x_created${created}`,
 	].join("");
@@ -220,10 +214,6 @@ export function sanitizeTapPayload<T>(payload: T): T {
 	return errors.scrub(payload) as T;
 }
 
-// Nothing routes on an exception body, so routing fields are scrubbed too.
-export const tapDiagnosticPayload = errors.diagnostic;
-
-// Only the page lifetime is read back: account webhooks also see charges made outside the plugin.
 const CONSUMED_METADATA: Readonly<Record<string, FieldRule>> = {
 	gcc_expiry_minutes: textMatching(/^\d{1,2}$/),
 };
@@ -232,7 +222,6 @@ const isObjectKind: FieldRule = textMatching(/^[a-z_]{1,32}$/);
 
 const OTHER_TAP_OBJECT_ID = /^[a-z]{2,10}_[A-Za-z0-9_-]{1,124}$/;
 
-// A malformed ID becomes the invalid-ID marker behind its signed prefix.
 const isTapObjectId: FieldRule = marked(
 	(value) =>
 		typeof value === "string" &&
@@ -255,9 +244,8 @@ const TAP_FOREIGN_MERCHANT_MARKER = "[another merchant]";
 // `reference.merchant` is the merchant's own refund reference and never decides ownership.
 export function reportedTapMerchant(value: { [key: string]: unknown }): string | undefined {
 	const merchant = value.merchant;
-	if (typeof merchant !== "object" || merchant === null || Array.isArray(merchant))
-		return undefined;
-	const id = (merchant as { id?: unknown }).id;
+	if (!isRecord(merchant)) return undefined;
+	const id = merchant.id;
 	if (typeof id === "string") return id.trim() === "" ? undefined : id.trim();
 	if (typeof id === "number" && Number.isFinite(id)) return String(id);
 	return undefined;
@@ -274,7 +262,6 @@ export function isForeignTapMerchant(
 
 const TAP_MERCHANT_ID = /^[A-Za-z0-9_.-]{1,64}$/;
 
-// Other values become the invalid-ID marker, which never equals a configured merchant.
 function merchantField(value: unknown): Record<string, unknown> | undefined {
 	if (!isRecord(value)) return undefined;
 	if (isTapForeignMarked(value)) return { id: TAP_FOREIGN_MERCHANT_MARKER };
@@ -303,25 +290,15 @@ const SUMMARY_RULES: Readonly<Record<string, FieldRule>> = {
 	remaining_amount: isDecimalAmount,
 };
 
-function responseCode(value: unknown): Record<string, unknown> | undefined {
-	return projectFields(value, { code: isCodeValue });
-}
-
-// Kept in place of an unread unit, so no deadline is derived from it.
-const UNREAD_EXPIRY_UNIT = "unrecognized";
-
-function expiryFields(value: unknown): Record<string, unknown> | undefined {
-	return projectFields(value, {
-		period: (period) => typeof period === "number" && Number.isFinite(period) && period > 0,
-		type: marked(textMatching(/^(?:minute|hour)$/i), UNREAD_EXPIRY_UNIT),
-	});
-}
-
 function transactionFields(value: unknown): Record<string, unknown> | undefined {
 	if (!isRecord(value)) return undefined;
+	const expiry = projectFields(value.expiry, {
+		period: (period) => typeof period === "number" && Number.isFinite(period) && period > 0,
+		type: marked(textMatching(/^(?:minute|hour)$/i), "unrecognized"),
+	});
 	const out: Record<string, unknown> = {
 		...(projectFields(value, { created: isEpochMillis }) ?? {}),
-		...present("expiry", expiryFields(value.expiry)),
+		...present("expiry", expiry),
 	};
 	return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -348,11 +325,9 @@ const BASE_RULES: Readonly<Record<string, FieldRule>> = {
 	status: isToken,
 };
 
-// The persisted copy of a verified delivery: only fields routing and mapping read, each checked,
-// nothing about the payer. Idempotent: stored payloads are projected again on read.
+// Idempotent: stored payloads are projected again on read.
 export function tapWebhookProjection(
 	payload: Record<string, unknown>,
-	// Another merchant's charge or refund keeps only its identity, its parent and the foreign marker.
 	merchantId?: string,
 ): Record<string, unknown> {
 	const clean = sanitizeTapPayload(payload);
@@ -369,7 +344,7 @@ export function tapWebhookProjection(
 			merchant: { id: TAP_FOREIGN_MERCHANT_MARKER },
 		};
 	}
-	const response = responseCode(clean.response);
+	const response = projectFields(clean.response, { code: isCodeValue });
 	if (object === "refund") {
 		return {
 			...refundProjection(clean),
@@ -421,26 +396,20 @@ export function tapWebhookProjection(
 	};
 }
 
-/**
- * Inbox identity `tap:{object}:{id}:{status}:{created}`, from signed fields: Tap's `x-event-id`
- * equals the object ID, refunds carry none, and two notifiers repeat events.
- */
+/** Inbox identity `tap:{object}:{id}:{status}:{created}`, from signed fields only. */
 export function tapWebhookDeliveryId(payload: Record<string, unknown>): string {
 	const object = tapSignedObject(payload) ?? "unknown";
 	const created = object === "unknown" ? null : signedCreated(payload, object);
 	return [
 		"tap",
 		object,
-		optionalSignedText(payload.id),
-		optionalSignedText(payload.status),
+		signedText(payload.id) ?? "",
+		signedText(payload.status) ?? "",
 		created ?? "",
 	].join(":");
 }
 
-/**
- * Verifies a Tap webhook delivery. `hashstring` signs only id, amount, currency, references,
- * status and created, so re-fetch the object before trusting anything else.
- */
+/** Verifies a delivery; the signature covers few fields, so re-fetch the object before use. */
 export function verifyTapWebhook(
 	req: Pick<WebhookRequest, "headers" | "rawBody">,
 	secretKey: string,
@@ -458,7 +427,7 @@ export function verifyTapWebhook(
 		return { ok: false, reason: `\`live_mode: ${liveMode}\` does not match the secret key's mode` };
 	}
 	const object = tapSignedObject(parsed.data);
-	const status = optionalSignedText(parsed.data.status);
+	const status = signedText(parsed.data.status) ?? "";
 	return {
 		ok: true,
 		payload: tapWebhookProjection(parsed.data, merchantId),

@@ -3,8 +3,7 @@ import type { GenericEndpointContext } from "better-auth";
 import { discrepancyAbout, errorMessage, observedOrderOf } from "../core/errors";
 import type { PaymentProvider } from "../core/provider";
 import type { PaymentMoneyOperation, PaymentOrderState, PaymentRefundState } from "../core/types";
-import type { PaymentEngine } from "../plugin-types";
-import { commitBlock, type EvidencePlan, evidencePlan } from "./commit";
+import type { ApplyFactsResult, EvidenceWriter } from "./commit";
 import {
 	type DiscrepancyEvidence,
 	joinEvidence,
@@ -15,20 +14,13 @@ import {
 import { type RefundVerification, readLedger, type VerifiedRefund, writeLedger } from "./ledger";
 import { checkObservation } from "./observation";
 import type { OrderFact, OrderRecord } from "./order";
-import type { OrderWhere } from "./order-store";
-import {
-	type ApplyFactsResult,
-	applyOrderFacts,
-	isForeignRefundRead,
-	readRefundDetail,
-} from "./reconcile";
+import { isForeignRefundRead, readRefundDetail } from "./reconcile";
 import { snapshotFacts, snapshotIncomplete } from "./snapshot";
 import { isDiscrepancy, operationFact } from "./validate";
 
-/** Counted as submitted, before duplicates are removed. */
 export const MAX_VERIFIED_REFUNDS = 50;
 
-/** One named refund's outcome. Only `booked` moved anything into the ledger. */
+/** Only `booked` moved money into the ledger. */
 export interface VerifiedRefundAnswer {
 	refundId: string;
 	outcome: VerifiedRefund["outcome"];
@@ -49,8 +41,6 @@ interface NamedRefundReads {
 	observed: PaymentOrderState[];
 	discrepancies: NamedDiscrepancy[];
 	discoveryDue: boolean;
-	/** Taken before the first read: capture money books only for captures still at that revision. */
-	plan: EvidencePlan;
 }
 
 export async function readNamedRefunds(
@@ -66,7 +56,6 @@ export async function readNamedRefunds(
 		observed: [],
 		discrepancies: [],
 		discoveryDue: false,
-		plan: evidencePlan(order),
 	};
 	const observe = (refundId: string, seen: PaymentOrderState | undefined) => {
 		if (seen === undefined) return undefined;
@@ -100,8 +89,6 @@ export async function readNamedRefunds(
 				providerOrderId,
 				id,
 			);
-			// The adapter's order failed the checkout identity check, so the detail it supplied is not
-			// this order's money either.
 			if (observe(id, seen)?.foreign) {
 				const reason =
 					"the provider answered with an order that is not this order's checkout (another provider order or checkout request key)";
@@ -112,8 +99,6 @@ export async function readNamedRefunds(
 				continue;
 			}
 			const state = operation.state ?? "succeeded";
-			// The reducer records no live refund of nothing, so such an answer is reported as
-			// inconclusive.
 			if (operation.amountMinor === 0 && state !== "failed") {
 				result.outcomes.push({
 					refundId: id,
@@ -156,7 +141,6 @@ export async function readNamedRefunds(
 	return result;
 }
 
-/** `recorded`: the block holding the reads as evidence was persisted. */
 export class VerifiedRefundsRejected extends Error {
 	constructor(
 		readonly rejection: Error,
@@ -167,12 +151,8 @@ export class VerifiedRefundsRejected extends Error {
 	}
 }
 
-/** Observed orders' facts come first, so a capture seen only on an attached invoice counts. */
 export async function bookVerifiedRefunds(
-	ctx: GenericEndpointContext,
-	engine: PaymentEngine,
-	provider: PaymentProvider,
-	where: OrderWhere,
+	writer: EvidenceWriter,
 	providerOrderId: string,
 	reads: NamedRefundReads,
 	audit: RefundVerification,
@@ -188,17 +168,11 @@ export async function bookVerifiedRefunds(
 		);
 	const [raised] = reads.discrepancies;
 	const incompleteRead = reads.discoveryDue ? { generation: randomUUID() } : undefined;
-	// Travels with every block this call raises, so a capture conflict read before a later decision
-	// reopens nothing.
-	const capturePlan = reads.plan.captures;
+	const capturePlan = writer.plan.captures;
 	let evidence: DiscrepancyEvidence = incompleteRead ? { incompleteRead } : {};
 	let observedFacts: OrderFact[] = [];
 	try {
-		return await applyOrderFacts(
-			ctx,
-			engine,
-			provider,
-			where,
+		return await writer.commit(
 			(row) => {
 				if (row.providerOrderId !== providerOrderId)
 					throw new Error("gcc-payments: order follows another provider order");
@@ -209,7 +183,6 @@ export async function bookVerifiedRefunds(
 				);
 				observedFacts = reads.observed.flatMap((seen) => snapshotFacts(row, seen));
 				return {
-					plan: reads.plan,
 					facts: [
 						...observedFacts,
 						...reads.verified.map((operation) => operationFact(row, operation)),
@@ -229,19 +202,10 @@ export async function bookVerifiedRefunds(
 		);
 	} catch (error) {
 		if (!isDiscrepancy(error)) throw error;
-		// The refused refunds' IDs and money stay on the block as evidence.
-		const generation = await commitBlock(
-			ctx,
-			{ engine, provider },
-			where,
-			error,
-			evidence,
-			reads.plan,
-			{
-				facts: observedFacts,
-				...(incompleteRead ? { options: { incompleteRead } } : {}),
-			},
-		);
+		const generation = await writer.block(error, evidence, {
+			facts: observedFacts,
+			...(incompleteRead ? { options: { incompleteRead } } : {}),
+		});
 		throw new VerifiedRefundsRejected(error, generation !== undefined);
 	}
 }

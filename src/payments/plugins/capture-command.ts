@@ -15,7 +15,6 @@ import {
 	type DisputedCapture,
 	deriveMoney,
 	type Ledger,
-	type Money,
 	observedOf,
 	providerHeldRefundMinor,
 	readLedger,
@@ -26,14 +25,11 @@ import { type OrderRecord, refundReservedMinor } from "./order";
 import { mutateOrder, type OrderWhere } from "./order-store";
 import { badRequest } from "./shared";
 
-export interface CaptureDecisionInput {
+interface CaptureDecisionInput {
 	actor: string;
 	generation?: string | undefined;
-	/** What the order's refunds still need from this payment: no decision books less. */
 	refundFloorMinor?: number | undefined;
-	/** The most this payment can book beside the order's other captures: no decision books more. */
 	ceilingMinor?: number | undefined;
-	/** The part of `refundFloorMinor` no operator can release. Absent: the whole floor counts as fixed. */
 	fixedFloorMinor?: number | undefined;
 	reason?: string | undefined;
 }
@@ -45,12 +41,9 @@ export interface CaptureDecisionScope {
 	generation: string;
 	provenMinor: number;
 	claimedMinor: number;
-	/** Every distinct gross capture the dispute observed, ascending. */
 	observedMinor: number[];
 	bookedMinor: number;
-	/** What the order's refunds still need from this payment. */
 	refundFloorMinor: number;
-	/** The most this payment can book beside the order's other captures. */
 	ceilingMinor: number;
 	/** The amounts a decision may state, or `null` when no amount the evidence supports can be booked. */
 	decidable: { fromMinor: number; toMinor: number } | null;
@@ -64,7 +57,7 @@ export interface CaptureDecisionScope {
 	rejectable?: { fromMinor: number; toMinor: number };
 }
 
-export interface DecidableCapture {
+interface DecidableCapture {
 	decidable: { fromMinor: number; toMinor: number } | null;
 	shortfallMinor?: number;
 	releasableMinor?: number;
@@ -72,7 +65,6 @@ export interface DecidableCapture {
 	rejectable?: { fromMinor: number; toMinor: number };
 }
 
-// Every state names a valid next step: a range, a rejection, or a release no larger than what can be released.
 export function decidableCapture(
 	disputed: Pick<DisputedCapture, "provenMinor" | "claimedMinor">,
 	refundFloorMinor: number,
@@ -99,7 +91,6 @@ export function decidableCapture(
 	};
 }
 
-// Every number it states is a scope field, and the release it asks for never exceeds `releasableMinor`.
 export function captureBelowRefundsMessage(scope: CaptureDecisionScope): string {
 	const floor = scope.refundFloorMinor;
 	const short = scope.shortfallMinor ?? 0;
@@ -118,8 +109,15 @@ export function captureBelowRefundsMessage(scope: CaptureDecisionScope): string 
 	return `${PAYMENT_ERROR_CODES.CAPTURE_BELOW_REFUNDS.message}: ${head}${ask}${rest}`;
 }
 
-// The candidate's own release is recomputed from the candidate: subtracting today's derived release would
-// make today's booking tomorrow's ceiling.
+export function bookedCapture(
+	ledger: Ledger,
+	provider: Pick<PaymentProvider, "id">,
+	captureId: string,
+): number {
+	const entry = ledger.entries[ledgerKey(provider, { kind: "captured", id: captureId })];
+	return entry?.kind === "captured" ? bookedCaptureMinor(entry) : 0;
+}
+
 export function captureCeiling(
 	order: OrderRecord,
 	ledger: Ledger,
@@ -127,17 +125,11 @@ export function captureCeiling(
 	captureId: string,
 ): number {
 	const money = deriveMoney(order, ledger, readCommands(order.moneyCommands));
-	const entry = ledger.entries[ledgerKey(provider, { kind: "captured", id: captureId })];
-	const booked = entry?.kind === "captured" ? bookedCaptureMinor(entry) : 0;
+	const booked = bookedCapture(ledger, provider, captureId);
 	return Math.max(
 		0,
-		order.amountMinor - establishedCancellationMinor(money) - (money.captured - booked),
+		order.amountMinor - (money.reversed ? 0 : money.canceled) - (money.captured - booked),
 	);
-}
-
-// The ledger derives reversal money from the gross capture, so no other cancellation bounds a capture.
-function establishedCancellationMinor(money: Pick<Money, "canceled" | "reversed">): number {
-	return money.reversed ? 0 : money.canceled;
 }
 
 export function captureFixedFloor(
@@ -148,8 +140,7 @@ export function captureFixedFloor(
 ): number {
 	const journal = readCommands(order.moneyCommands);
 	const money = deriveMoney(order, ledger, journal);
-	const entry = ledger.entries[ledgerKey(provider, { kind: "captured", id: captureId })];
-	const booked = entry?.kind === "captured" ? bookedCaptureMinor(entry) : 0;
+	const booked = bookedCapture(ledger, provider, captureId);
 	return Math.max(
 		0,
 		money.refunded +
@@ -159,7 +150,6 @@ export function captureFixedFloor(
 	);
 }
 
-// A decision below this would leave refunds above the captured money.
 export function captureRefundFloor(
 	order: OrderRecord,
 	ledger: Ledger,
@@ -167,12 +157,11 @@ export function captureRefundFloor(
 	captureId: string,
 ): number {
 	const money = deriveMoney(order, ledger, readCommands(order.moneyCommands));
-	const entry = ledger.entries[ledgerKey(provider, { kind: "captured", id: captureId })];
-	const booked = entry?.kind === "captured" ? bookedCaptureMinor(entry) : 0;
+	const booked = bookedCapture(ledger, provider, captureId);
 	return Math.max(0, refundReservedMinor(ledger, money) - (money.captured - booked));
 }
 
-export interface CaptureDecisionOutcome {
+interface CaptureDecisionOutcome {
 	resolution: "updated" | "unchanged";
 	capturedMinor: number;
 	previousBookedMinor: number;
@@ -181,12 +170,11 @@ export interface CaptureDecisionOutcome {
 	rejectedEvidence?: true;
 }
 
-export interface CaptureDecisionResult {
+interface CaptureDecisionResult {
 	outcome: CaptureDecisionOutcome;
 	ledger?: Ledger;
 }
 
-// Pure, so the write path and the model checks share one implementation.
 export function decideCapture(
 	ledger: Ledger,
 	provider: Pick<PaymentProvider, "id">,
@@ -264,7 +252,6 @@ export function decideCapture(
 			message: `${PAYMENT_ERROR_CODES.DECISION_STALE.message}: capture ${captureId} is disputed under generation ${generation}${input.generation === undefined ? "" : `, not ${input.generation}`}; read the order again and decide again`,
 			scope,
 		});
-	// The rejecting decision books exactly the refund floor, never an amount the operator chooses.
 	const rejecting = range.decidable === null && range.rejectable !== undefined;
 	if (range.rejectable !== undefined) {
 		if (capturedMinor !== range.rejectable.fromMinor)
@@ -337,6 +324,24 @@ export function decideCapture(
 	};
 }
 
+async function writeDecision(
+	ctx: GenericEndpointContext,
+	deps: { engine: PaymentEngine; provider: PaymentProvider },
+	where: OrderWhere,
+	decide: (row: OrderRecord, ledger: Ledger) => CaptureDecisionResult,
+): Promise<CaptureDecisionOutcome | undefined> {
+	let outcome: CaptureDecisionOutcome | undefined;
+	await mutateOrder<OrderRecord>(ctx, where, (row) => {
+		const result = decide(row, readLedger(row.appliedOperations));
+		outcome = result.outcome;
+		if (!result.ledger) return null;
+		const appliedOperations = writeLedger(result.ledger);
+		const patch = rederivePatch(ctx, deps.engine, deps.provider, { ...row, appliedOperations });
+		return { updatedAt: new Date(), appliedOperations, ...patch };
+	});
+	return outcome;
+}
+
 export async function resolveCapture(
 	ctx: GenericEndpointContext,
 	deps: { engine: PaymentEngine; provider: PaymentProvider },
@@ -345,23 +350,15 @@ export async function resolveCapture(
 	capturedMinor: number,
 	input: CaptureDecisionInput,
 ): Promise<CaptureDecisionOutcome> {
-	let outcome: CaptureDecisionOutcome | undefined;
-	await mutateOrder<OrderRecord>(ctx, where, (row) => {
-		const ledger = readLedger(row.appliedOperations);
-		const result = decideCapture(ledger, deps.provider, captureId, capturedMinor, {
+	const done = await writeDecision(ctx, deps, where, (row, ledger) =>
+		decideCapture(ledger, deps.provider, captureId, capturedMinor, {
 			...input,
 			refundFloorMinor: captureRefundFloor(row, ledger, deps.provider, captureId),
 			ceilingMinor: captureCeiling(row, ledger, deps.provider, captureId),
 			fixedFloorMinor: captureFixedFloor(row, ledger, deps.provider, captureId),
-		});
-		outcome = result.outcome;
-		if (!result.ledger) return null;
-		const appliedOperations = writeLedger(result.ledger);
-		const patch = rederivePatch(ctx, deps.engine, deps.provider, { ...row, appliedOperations });
-		return { updatedAt: new Date(), appliedOperations, ...patch };
-	});
-	if (!outcome) throw new Error("gcc-payments: capture decision produced no outcome");
-	const done: CaptureDecisionOutcome = outcome;
+		}),
+	);
+	if (!done) throw new Error("gcc-payments: capture decision produced no outcome");
 	if (done.resolution === "updated")
 		ctx.context.logger.warn(
 			`gcc-payments: an operator (${input.actor}) recorded that capture ${captureId} captured ${capturedMinor} minor units gross (it booked ${done.previousBookedMinor})${done.rejectedEvidence ? ", rejecting provider evidence the order could not fit" : ""}${done.correction ? "; the captured total went down and the capture callback carries correction: true" : ""}; see order.captureDecisions`,
@@ -369,7 +366,7 @@ export async function resolveCapture(
 	return done;
 }
 
-export interface CaptureAmendmentInput {
+interface CaptureAmendmentInput {
 	actor: string;
 	decisionId: string;
 	reason: string;
@@ -377,15 +374,14 @@ export interface CaptureAmendmentInput {
 	ceilingMinor: number;
 }
 
-export function amendCapture(
+function amendCapture(
 	ledger: Ledger,
 	provider: Pick<PaymentProvider, "id">,
 	captureId: string,
 	capturedMinor: number,
 	input: CaptureAmendmentInput,
-	mint: () => string = randomUUID,
-	now: Date = new Date(),
 ): CaptureDecisionResult {
+	const now = new Date();
 	if (!Number.isSafeInteger(capturedMinor) || capturedMinor < 0)
 		throw badRequest("INVALID_AMOUNT", "A gross capture must be a non-negative amount");
 	const reason = input.reason.trim();
@@ -443,13 +439,13 @@ export function amendCapture(
 		key,
 		captureId,
 		capturedMinor,
-		{ now, mint },
+		{ now, mint: randomUUID },
 		rejected,
 	);
 	if (previous === undefined) throw new Error("gcc-payments: the capture amendment did not apply");
 	const correction = capturedMinor < previous;
 	const decision: CaptureDecision = {
-		id: mint(),
+		id: randomUUID(),
 		actor: input.actor,
 		decidedAt: now.toISOString(),
 		captureId,
@@ -485,22 +481,14 @@ export async function amendCaptureDecision(
 	capturedMinor: number,
 	input: Pick<CaptureAmendmentInput, "actor" | "decisionId" | "reason">,
 ): Promise<CaptureDecisionOutcome> {
-	let outcome: CaptureDecisionOutcome | undefined;
-	await mutateOrder<OrderRecord>(ctx, where, (row) => {
-		const ledger = readLedger(row.appliedOperations);
-		const result = amendCapture(ledger, deps.provider, captureId, capturedMinor, {
+	const done = await writeDecision(ctx, deps, where, (row, ledger) =>
+		amendCapture(ledger, deps.provider, captureId, capturedMinor, {
 			...input,
 			refundFloorMinor: captureRefundFloor(row, ledger, deps.provider, captureId),
 			ceilingMinor: captureCeiling(row, ledger, deps.provider, captureId),
-		});
-		outcome = result.outcome;
-		if (!result.ledger) return null;
-		const appliedOperations = writeLedger(result.ledger);
-		const patch = rederivePatch(ctx, deps.engine, deps.provider, { ...row, appliedOperations });
-		return { updatedAt: new Date(), appliedOperations, ...patch };
-	});
-	if (!outcome) throw new Error("gcc-payments: capture amendment produced no outcome");
-	const done: CaptureDecisionOutcome = outcome;
+		}),
+	);
+	if (!done) throw new Error("gcc-payments: capture amendment produced no outcome");
 	if (done.resolution === "updated")
 		ctx.context.logger.warn(
 			`gcc-payments: an operator (${input.actor}) amended capture ${captureId} to ${capturedMinor} minor units gross (it booked ${done.previousBookedMinor}), superseding decision ${input.decisionId}: ${input.reason}${done.correction ? "; the captured total went down and the capture callback carries correction: true" : ""}; see order.captureDecisions`,

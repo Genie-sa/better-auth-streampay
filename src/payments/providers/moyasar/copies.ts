@@ -1,16 +1,13 @@
-/** Capture-comparison copies: deep-frozen clones, never rewritten with another copy's data. */
 import type { ObservedCapture, PaymentProviderError } from "../../core/errors";
 import { moyasarConflictingReads, moyasarInvoiceStatusFor, moyasarPaymentMoney } from "./adapter";
 import type { MoyasarInvoice, MoyasarPayment } from "./types";
 
-export type CopyOrigin = "detail" | "invoice" | "preflight-invoice";
+type CopyOrigin = "detail" | "invoice" | "preflight-invoice";
 
-/** `capture` comes from this copy and its own source alone. */
 export interface CaptureCopy {
 	readonly payment: Readonly<MoyasarPayment>;
 	readonly capture: number | undefined;
 	readonly source: ObservedCapture["source"];
-	readonly origin: CopyOrigin;
 	readonly invoiceStatus: string | undefined;
 }
 
@@ -49,15 +46,8 @@ export function captureCopy(
 		payment: frozen,
 		capture: ownCapture(frozen, invoiceStatus),
 		source: origin === "detail" ? "detail" : "list",
-		origin,
 		invoiceStatus,
 	});
-}
-
-export function supportedBy(
-	copy: Pick<CaptureCopy, "payment" | "invoiceStatus">,
-): number | undefined {
-	return ownCapture(copy.payment, copy.invoiceStatus);
 }
 
 export function positiveCaptures(copies: ReadonlyArray<CaptureCopy>): number[] {

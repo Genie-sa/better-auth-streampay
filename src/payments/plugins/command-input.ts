@@ -17,12 +17,11 @@ function sha256(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
 }
 
-/** Fingerprint of a request that ignores object key order and undefined fields. */
 export function commandInputHash(value: unknown): string {
 	return sha256(JSON.stringify(canonical(value)));
 }
 
-export type IdempotencyScope = "checkout" | "refund" | "void" | "cancel";
+type IdempotencyScope = "checkout" | "refund" | "void" | "cancel";
 
 /** The provider request key for one logical command: a retry reuses it, a changed request never collides. */
 export function deriveIdempotencyKey(
@@ -33,7 +32,7 @@ export function deriveIdempotencyKey(
 	return `gccp-${sha256(JSON.stringify([scope, orderReferenceId, inputHash])).slice(0, 48)}`;
 }
 
-export interface ReturnToken {
+interface ReturnToken {
 	token: string;
 	hash: string;
 	nonce: string;
