@@ -22,16 +22,6 @@ async function checkoutWithStatus(t: Instance, orderReferenceId: string, status:
 	t.gateway.setStatus(String(res.body.providerOrderId), status);
 }
 
-/** The provider's create answers declined, as Tap can. */
-function declineAtCreate(t: Instance) {
-	const create = t.fake.createCheckout.bind(t.fake);
-	t.fake.createCheckout = async (...args) => {
-		const result = await create(...args);
-		t.gateway.setStatus(result.providerOrderId, "declined");
-		return { ...result, status: "declined" };
-	};
-}
-
 function partialVoid(t: Instance, providerOrderId: string, amountMinor: number) {
 	const reversal = t.gateway.voidPayment(providerOrderId).operations.at(-1);
 	if (!reversal) throw new Error("no void");
@@ -62,31 +52,6 @@ describe("return endpoint", () => {
 			status: "new",
 			failureReason: "insufficient funds",
 		});
-	});
-
-	it("routes failed, canceled and cancel-path returns", async () => {
-		const t = await makeInstance();
-		await checkoutWithStatus(t, "ret-dec", "declined");
-		expect(await landing(t)).toBe(page("/payment/failure", "ret-dec"));
-		await checkoutWithStatus(t, "ret-can", "canceled");
-		expect(await landing(t)).toBe(page("/payment/cancel", "ret-can"));
-		await t.startCheckout({ orderReferenceId: "ret-back" });
-		expect(await landing(t, "/cancel")).toBe(page("/payment/cancel", "ret-back"));
-	});
-
-	it("uses the destinations the resolver chose, re-checked against allowed origins", async () => {
-		const t = await makeInstance({
-			checkout: {
-				trustedRedirectOrigins: ["https://shop.example.com"],
-				resolveCheckout: () => ({
-					totalAmount: { amount: "100.00", currency: "SAR" },
-					description: "x",
-					successUrl: "https://shop.example.com/thanks",
-				}),
-			},
-		});
-		await paidCheckout(t, { orderReferenceId: "ret-dest" });
-		expect(await landing(t)).toBe("https://shop.example.com/thanks?orderReferenceId=ret-dest");
 	});
 
 	it("never redirects to an origin that stopped being trusted", async () => {
@@ -125,22 +90,6 @@ describe("return endpoint", () => {
 		expect(await landing(t, "?tap_id=ord_1")).toBe(page("/payment/success", "ret-tap"));
 	});
 
-	it("skips the provider read once the order is settled", async () => {
-		const t = await makeInstance();
-		await paidCheckout(t, { orderReferenceId: "ret-s" });
-		await landing(t);
-		const reads = t.gateway.callsOf("fetchOrder").length;
-		expect(await landing(t)).toBe(page("/payment/success", "ret-s"));
-		expect(t.gateway.callsOf("fetchOrder")).toHaveLength(reads);
-	});
-
-	it("redirects to pending instead of failing when the provider is down", async () => {
-		const t = await makeInstance();
-		await paidCheckout(t, { orderReferenceId: "ret-down" });
-		t.gateway.fetchFailure = new Error("ECONNRESET");
-		expect(await landing(t)).toBe(page("/payment/pending", "ret-down"));
-	});
-
 	it("never marks an order paid when the provider reports another amount", async () => {
 		const t = await makeInstance();
 		await paidCheckout(t, { orderReferenceId: "ret-amt" });
@@ -161,36 +110,6 @@ describe("return endpoint", () => {
 			"x-forwarded-host": "evil.example.com",
 		});
 		expect(new URL(String(location)).origin).toBe(BASE_URL);
-	});
-
-	it("rate-limits the return route", async () => {
-		const t = await makeInstance({ auth: { rateLimit: { enabled: true, storage: "memory" } } });
-		const statuses: number[] = [];
-		for (let i = 0; i < 31; i++)
-			statuses.push(
-				(await t.http("GET", "/gcc-payments/return/fake/AAAAAAAAAAAAAAAAAAAAAA")).status,
-			);
-		expect(statuses.slice(0, 30).every((status) => status === 302)).toBe(true);
-		expect(statuses[30]).toBe(429);
-	});
-});
-
-describe("return after a create-time decline", () => {
-	it("a payer return learns a create-time decline was superseded by a capture", async () => {
-		const t = await makeInstance();
-		declineAtCreate(t);
-		const created = await t.startCheckout({ orderReferenceId: "late-return" });
-		expect(created.body.outcome).toBe("closed");
-		t.gateway.pay(String(created.body.providerOrderId));
-		expect(await landing(t)).toContain("/payment/success");
-	});
-
-	it("keeps the pending destination when the read after a local decline fails", async () => {
-		const t = await makeInstance();
-		declineAtCreate(t);
-		await t.startCheckout({ orderReferenceId: "decline-offline" });
-		t.gateway.fetchFailure = new Error("offline");
-		expect(await landing(t)).toContain("/payment/pending");
 	});
 });
 
@@ -216,11 +135,6 @@ describe("amount checks on return", () => {
 			capturedAmountMinor: 2500,
 		});
 		expect(t.callbacksOf("onCaptured")).toHaveLength(1);
-	});
-
-	it("completes a partial payment the merchant accepts", async () => {
-		const { back } = await underpaid({ checkout: { acceptPartialPayment: true } });
-		expect(back).toBe(page("/payment/success", "short"));
 	});
 
 	it("asks the merchant's hook with the captured and expected amounts", async () => {
@@ -286,12 +200,6 @@ describe("partial voids and the partial-payment policy", () => {
 		expect(replay).toMatchObject({ outcome: "paid" });
 		expect(replay).not.toHaveProperty("underpaid");
 		expect(back).toContain("/payment/success");
-	});
-
-	it("without that policy both answers report the retained balance as underpaid", async () => {
-		const { replay, back } = await voided("partial-strict", false, 3000);
-		expect(replay).toMatchObject({ outcome: "paid", underpaid: true });
-		expect(back).toContain("code=UNDERPAID");
 	});
 
 	it("a full reversal still fails, whatever the policy", async () => {

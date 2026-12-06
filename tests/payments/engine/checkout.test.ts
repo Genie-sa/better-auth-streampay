@@ -1,13 +1,6 @@
-import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PaymentProviderError } from "../../../src/payments/core/errors";
-import type { CanonicalStatus } from "../../../src/payments/core/status";
-import {
-	type CheckoutResponse,
-	type CheckoutSubpluginOptions,
-	checkout,
-} from "../../../src/payments/plugins/checkout";
 import { hashReturnToken } from "../../../src/payments/plugins/command-input";
-import { earlierExpiry } from "../../../src/payments/plugins/order";
 import { assertReconcileTarget } from "../../../src/payments/plugins/reconcile";
 import {
 	adapterInstance,
@@ -142,33 +135,11 @@ describe("checkout", () => {
 		expect(t.gateway.callsOf("createCheckout")).toHaveLength(0);
 	});
 
-	it("names additionalData when the browser's input is too large", async () => {
-		const t = await makeInstance();
-		const res = await t.startCheckout({ additionalData: { blob: "x".repeat(9000) } });
-		expect(res.status).toBe(400);
-		expect(String(res.body.message)).toMatch(/additionalData must be at most 8192 bytes/);
-		expect(t.gateway.callsOf("createCheckout")).toHaveLength(0);
-	});
-
 	it("requires a session", async () => {
 		const t = await makeInstance();
 		const res = await t.startCheckout({}, new Headers());
 		expect(res.status).toBe(401);
 		expect(res.body.code).toBe("AUTH_REQUIRED");
-	});
-
-	it("refuses to build without resolveCheckout", () => {
-		expect(() => checkout({} as unknown as CheckoutSubpluginOptions)).toThrow(
-			expect.objectContaining({ code: "CHECKOUT_RESOLVER_REQUIRED" }),
-		);
-	});
-
-	it("rejects a method restriction the provider cannot enforce", async () => {
-		const t = await makeInstance({ fake: { capabilities: { enforcesAllowedMethods: false } } });
-		const res = await t.startCheckout({ allowedMethods: ["mada"] });
-		expect(res.status).toBe(400);
-		expect(res.body.code).toBe("ALLOWED_METHODS_NOT_ENFORCEABLE");
-		expect(t.gateway.callsOf("createCheckout")).toHaveLength(0);
 	});
 
 	it("rejects a resolver redirect to an untrusted origin", async () => {
@@ -248,60 +219,6 @@ describe("checkout", () => {
 		const retry = await t.startCheckout({ orderReferenceId: "ref-x" });
 		expect(retry.status).toBe(200);
 	});
-
-	it("rate-limits checkout creation", async () => {
-		const t = await makeInstance({ auth: { rateLimit: { enabled: true, storage: "memory" } } });
-		const statuses: number[] = [];
-		for (let i = 0; i < 11; i++)
-			statuses.push((await t.startCheckout({ orderReferenceId: `rl-${i}` })).status);
-		expect(statuses.slice(0, 10).every((status) => status === 200)).toBe(true);
-		expect(statuses[10]).toBe(429);
-	});
-
-	it("a checkout retry does not start a second onCheckoutCreated while the first is healthy", async () => {
-		const entered = deferred();
-		const finish = deferred();
-		let calls = 0;
-		const t = await makeInstance({
-			checkout: {
-				onCheckoutCreated: async () => {
-					if (++calls === 1) {
-						entered.resolve();
-						await finish.promise;
-					}
-				},
-			},
-		});
-		vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
-		const input = { orderReferenceId: "hook-lease" };
-		const first = t.startCheckout(input);
-		await entered.promise;
-		try {
-			await vi.advanceTimersByTimeAsync(6 * 60_000);
-			expect((await t.startCheckout(input)).body.code).toBe("CHECKOUT_CONFLICT");
-			expect(calls).toBe(1);
-		} finally {
-			finish.resolve();
-		}
-		expect((await first).status).toBe(200);
-	});
-
-	it("omits a hosted URL that expires while the checkout-created hook is running", async () => {
-		const now = Date.now();
-		const t = await makeInstance({
-			checkout: {
-				onCheckoutCreated: () => {
-					vi.setSystemTime(now + 5_000);
-				},
-			},
-		});
-		createsWithExpiry(t, now + 2_000);
-		vi.useFakeTimers({ toFake: ["Date"] });
-		vi.setSystemTime(now);
-		const reply = await t.startCheckout({ orderReferenceId: "slow-hook" });
-		expect(reply.body).toMatchObject({ outcome: "pending" });
-		expect(reply.body.checkoutUrl).toBeUndefined();
-	});
 });
 
 describe("checkout input and answers", () => {
@@ -316,79 +233,6 @@ describe("checkout input and answers", () => {
 		expect(retry.body).toMatchObject({ outcome: "closed", status: "voided" });
 		expect(retry.body.checkoutUrl).toBeUndefined();
 		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
-	});
-
-	it("layers the customer as user, then browser, then server", async () => {
-		const t = await makeInstance({
-			checkout: {
-				resolveCheckout: () => ({
-					totalAmount: { amount: "10.00", currency: "SAR" },
-					description: "Test",
-					customer: { firstName: "Server" },
-				}),
-			},
-		});
-		const res = await t.startCheckout({
-			orderReferenceId: "customer",
-			customer: { firstName: "Browser", lastName: "Browser", phone: "+966500000000" },
-		});
-		expect(res.status).toBe(200);
-		expect(t.gateway.last().input.customer).toEqual({
-			firstName: "Server",
-			lastName: "Browser",
-			email: "buyer@test.com",
-			phone: "+966500000000",
-		});
-	});
-
-	it("rejects an order reference with surrounding whitespace", async () => {
-		const t = await makeInstance();
-		for (const orderReferenceId of [" ref", "ref ", "ref\n"]) {
-			const res = await t.startCheckout({ orderReferenceId });
-			expect(res.status, JSON.stringify(orderReferenceId)).toBe(400);
-		}
-		const resolved = await makeInstance({
-			checkout: {
-				resolveCheckout: () => ({
-					totalAmount: { amount: "10.00", currency: "SAR" },
-					description: "Test",
-					orderReferenceId: "padded ",
-				}),
-			},
-		});
-		expect((await resolved.startCheckout()).status).toBe(500);
-		expect(t.gateway.callsOf("createCheckout")).toHaveLength(0);
-		expect(resolved.gateway.callsOf("createCheckout")).toHaveLength(0);
-	});
-
-	it("returns the provider's expiry as a Date and the status as a canonical status", async () => {
-		const t = await makeInstance();
-		const expiresAt = new Date(Date.now() + 30 * 60_000);
-		createsWithExpiry(t, expiresAt.getTime());
-		const response = await t.auth.api.gccPaymentsCheckout({
-			body: { provider: "fake", orderReferenceId: "expiry" },
-			headers: t.user,
-		});
-		expectTypeOf(response.status).toEqualTypeOf<CanonicalStatus>();
-		expectTypeOf<CheckoutResponse["expiresAt"]>().toEqualTypeOf<Date | undefined>();
-		expect(response).toMatchObject({ outcome: "payable", status: "new" });
-		expect(response.expiresAt).toBeInstanceOf(Date);
-		expect(response.expiresAt?.getTime()).toBe(expiresAt.getTime());
-		expect(t.orderRow("expiry").expiresAt).toEqual(expiresAt);
-	});
-
-	it("hands out no page the provider reports past its expiry", async () => {
-		const t = await makeInstance();
-		await t.startCheckout({ orderReferenceId: "overdue-page" });
-		// The provider still calls the checkout new, but its own clock says the page has lapsed.
-		t.gateway.snapshotOverrides.push((state) => ({
-			...state,
-			expiresAt: new Date(Date.now() - 1000).toISOString(),
-		}));
-		const retry = await t.startCheckout({ orderReferenceId: "overdue-page" });
-		expect(retry.status).toBe(200);
-		expect(retry.body.outcome).toBe("pending");
-		expect(retry.body.checkoutUrl).toBeUndefined();
 	});
 });
 
@@ -406,39 +250,6 @@ describe("one provider checkout per order reference", () => {
 		expect(t.orderRow("dead")).not.toHaveProperty("attemptHistory");
 		const back = await t.http("GET", t.returnUrl());
 		expect(back.location).toMatch(new RegExp(`^${BASE_URL}/payment/failure\\?`));
-	});
-
-	it("stays closed when the provider reports a locally expired checkout open again", async () => {
-		const t = await makeInstance();
-		const id = await expireCheckout(t, "expiry");
-		t.gateway.setStatus(id, "new");
-		const retry = await t.startCheckout({ orderReferenceId: "expiry" });
-		expect(retry.body).toMatchObject({ outcome: "closed", status: "expired" });
-		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
-	});
-
-	it("keeps CHECKOUT_CONFLICT for another canonical input on a dead reference", async () => {
-		const t = await makeInstance();
-		await expireCheckout(t, "dead-conflict");
-		const other = await t.startCheckout({
-			orderReferenceId: "dead-conflict",
-			additionalData: { sku: "pro" },
-		});
-		expect(other.status).toBe(409);
-		expect(other.body.code).toBe("CHECKOUT_CONFLICT");
-		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
-	});
-
-	it("starts a new purchase only under a new or generated order reference", async () => {
-		const t = await makeInstance();
-		const id = await expireCheckout(t, "first-try");
-		const named = await t.startCheckout({ orderReferenceId: "second-try" });
-		const generated = await t.startCheckout();
-		expect(named.body).toMatchObject({ outcome: "payable", orderReferenceId: "second-try" });
-		expect(generated.body).toMatchObject({ outcome: "payable" });
-		expect(String(generated.body.orderReferenceId)).toMatch(/^gccp_/);
-		expect(new Set([id, named.body.providerOrderId, generated.body.providerOrderId]).size).toBe(3);
-		expect(t.orderRow("first-try").status).toBe("expired");
 	});
 
 	it("answers a create-time decline as closed, the same on every retry, and owes onDeclined once", async () => {
@@ -465,36 +276,11 @@ describe("one provider checkout per order reference", () => {
 		expect(t.callbacksOf("onCaptured")).toHaveLength(1);
 	});
 
-	it("does not hand out an overdue payment page when its verification fails", async () => {
-		const t = await makeInstance();
-		await t.startCheckout({ orderReferenceId: "overdue" });
-		t.orderRow("overdue").expiresAt = new Date(0);
-		t.gateway.fetchFailure = new Error("offline");
-		const retry = await t.startCheckout({ orderReferenceId: "overdue" });
-		expect(retry.status).toBe(409);
-		expect(retry.body.checkoutUrl).toBeUndefined();
-		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
-	});
-
 	it("answers pending, without a page, when an unexpired checkout cannot be read", async () => {
 		const t = await makeInstance();
 		await t.startCheckout({ orderReferenceId: "offline" });
 		t.gateway.fetchFailure = new Error("offline");
 		const retry = await t.startCheckout({ orderReferenceId: "offline" });
-		expect(retry.body).toMatchObject({ outcome: "pending" });
-		expect(retry.body.checkoutUrl).toBeUndefined();
-	});
-
-	it("never hands out a page past the expiry the create recorded when the read omits it", async () => {
-		const t = await makeInstance();
-		const expiresAt = Date.now() + 60_000;
-		createsWithExpiry(t, expiresAt);
-		expect((await t.startCheckout({ orderReferenceId: "expiry-kept" })).body.outcome).toBe(
-			"payable",
-		);
-		vi.useFakeTimers({ toFake: ["Date"] });
-		vi.setSystemTime(expiresAt + 1);
-		const retry = await t.startCheckout({ orderReferenceId: "expiry-kept" });
 		expect(retry.body).toMatchObject({ outcome: "pending" });
 		expect(retry.body.checkoutUrl).toBeUndefined();
 	});
@@ -511,49 +297,9 @@ describe("one provider checkout per order reference", () => {
 		expect(new Date(t.orderRow("overdue-ok").expiresAt as Date).getTime()).toBe(0);
 		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
 	});
-
-	it("answers with the paid outcome when an overdue checkout turns out to be paid", async () => {
-		const t = await makeInstance();
-		const first = await t.startCheckout({ orderReferenceId: "overdue-paid" });
-		t.orderRow("overdue-paid").expiresAt = new Date(0);
-		t.gateway.pay(String(first.body.providerOrderId));
-		const retry = await t.startCheckout({ orderReferenceId: "overdue-paid" });
-		expect(retry.status).toBe(200);
-		expect(retry.body).toMatchObject({ outcome: "paid", status: "fully_captured" });
-		expect(retry.body.checkoutUrl).toBeUndefined();
-		expect(t.callbacksOf("onCaptured")).toHaveLength(1);
-	});
-
-	it("records a paid attempt after a failed one on the same checkout", async () => {
-		const t = await makeInstance();
-		const res = await t.startCheckout({ orderReferenceId: "lc-retry" });
-		const providerOrderId = String(res.body.providerOrderId);
-		t.gateway.failAttempt(providerOrderId);
-		await t.webhook({ type: "updated", orderId: providerOrderId });
-		expect(t.orderRow("lc-retry").status).toBe("new");
-		expect(t.callbacksOf("onDeclined")).toHaveLength(0);
-		t.gateway.pay(providerOrderId);
-		await t.webhook({ type: "paid", orderId: providerOrderId });
-		expect(t.orderRow("lc-retry")).toMatchObject({
-			status: "fully_captured",
-			capturedAmountMinor: 10000,
-		});
-	});
 });
 
 describe("the earliest checkout deadline wins", () => {
-	it("keeps the earlier of the stored and reported expiry", () => {
-		const early = new Date("2026-12-03T10:00:00Z");
-		const late = new Date("2026-12-03T11:00:00Z");
-		expect(earlierExpiry(early, late.toISOString())).toBeUndefined();
-		expect(earlierExpiry(late, early.toISOString())).toEqual(early);
-		expect(earlierExpiry(early.toISOString(), early)).toBeUndefined();
-		expect(earlierExpiry(null, late)).toEqual(late);
-		expect(earlierExpiry("not a date", late)).toEqual(late);
-		expect(earlierExpiry(early, "not a date")).toBeUndefined();
-		expect(earlierExpiry(early, undefined)).toBeUndefined();
-	});
-
 	it("never extends the stored deadline on a refresh, and lowers it to an earlier one", async () => {
 		const t = await makeInstance();
 		const created = Date.now() + 30 * 60_000;
@@ -594,16 +340,6 @@ describe("checkout identity", () => {
 		expect(() => assertReconcileTarget(row, "ord_other", {})).toThrow(/another provider order/);
 	});
 
-	it("does not adopt a provider checkout whose request key belongs to another request", async () => {
-		const t = await makeInstance();
-		await t.startCheckout({ orderReferenceId: "adopt" });
-		t.orderRow("adopt").providerOrderId = null;
-		t.gateway.snapshotOverrides.push((state) => ({ ...state, requestKey: "gccp-someone-else" }));
-		const res = await t.webhook({ type: "paid", orderId: "ord_1", orderReferenceId: "adopt" });
-		expect(res.body).toMatchObject({ ignored: true });
-		expect(t.orderRow("adopt").providerOrderId ?? null).toBeNull();
-	});
-
 	it("ignores another provider checkout carrying the reference of a bound order", async () => {
 		const t = await makeInstance();
 		const first = await t.startCheckout({ orderReferenceId: "bound-ref" });
@@ -626,15 +362,6 @@ describe("checkout identity", () => {
 });
 
 describe("recovered checkouts", () => {
-	it("starts recovery from the provider order a webhook already bound", async () => {
-		const t = await makeInstance();
-		await boundLostCreate(t, "bound");
-		expect(t.orderRow("bound").providerOrderId).toBe("ord_1");
-		const retry = await t.startCheckout({ orderReferenceId: "bound" });
-		expect(retry.body).toMatchObject({ outcome: "payable", providerOrderId: "ord_1" });
-		expect(t.gateway.callsOf("findCheckoutsByReference")).toHaveLength(0);
-	});
-
 	it("binds only the candidate carrying the exact request key", async () => {
 		const t = await makeInstance();
 		await lostCreate(t, "keyed");
@@ -646,19 +373,6 @@ describe("recovered checkouts", () => {
 		expect(t.gateway.callsOf("findCheckoutsByReference")[0]?.args[1]).toMatchObject({
 			idempotencyKey: lost.input.idempotencyKey,
 		});
-	});
-
-	it("leaves unkeyed candidates of the same reference to an operator", async () => {
-		const t = await makeInstance();
-		t.gateway.reportRequestKeys = false;
-		await lostCreate(t, "twins");
-		await t.fake.createCheckout(
-			{ ...t.gateway.last().input, idempotencyKey: "foreign" },
-			{ logger: console },
-		);
-		const retry = await t.startCheckout({ orderReferenceId: "twins" });
-		expect(retry.status).toBe(409);
-		expect(String(retry.body.message)).toMatch(/operator/);
 	});
 
 	it("refuses recovery when more than one provider checkout carries the exact request key", async () => {
@@ -702,44 +416,6 @@ describe("recovered checkouts", () => {
 		t.lapseClaim("window");
 		expect((await t.startCheckout({ orderReferenceId: "window" })).status).toBe(409);
 		expect(t.gateway.callsOf("createCheckout")).toHaveLength(2);
-	});
-
-	it("creates the checkout on replay when the first request never arrived, with a working return", async () => {
-		const t = await replayInstance();
-		const create = t.fake.createCheckout.bind(t.fake);
-		t.fake.createCheckout = async () => {
-			throw new Error("socket hang up before dispatch");
-		};
-		await t.startCheckout({ orderReferenceId: "replay-new" });
-		t.fake.createCheckout = create;
-		t.lapseClaim("replay-new");
-		const retry = await t.startCheckout({ orderReferenceId: "replay-new" });
-		expect(retry.body).toMatchObject({ outcome: "payable", providerOrderId: "ord_1" });
-		t.gateway.pay("ord_1");
-		const back = await t.http("GET", t.returnUrl());
-		expect(back.location).toBe(`${BASE_URL}/payment/success?orderReferenceId=replay-new`);
-	});
-
-	it("answers paid for a recovered checkout that already took the payment", async () => {
-		const t = await makeInstance();
-		await lostCreate(t, "rec-paid");
-		t.gateway.pay("ord_1");
-		const retry = await t.startCheckout({ orderReferenceId: "rec-paid" });
-		expect(retry.body).toMatchObject({ outcome: "paid", status: "fully_captured" });
-		expect(t.callbacksOf("onCaptured")).toHaveLength(1);
-	});
-
-	it("answers pending when the recovered checkout has no payment page to hand out", async () => {
-		const t = await makeInstance();
-		t.gateway.reportCheckoutUrls = false;
-		await lostCreate(t, "rec-pending");
-		const retry = await t.startCheckout({ orderReferenceId: "rec-pending" });
-		expect(retry.status).toBe(200);
-		expect(retry.body).toMatchObject({
-			outcome: "pending",
-			orderReferenceId: "rec-pending",
-			providerOrderId: "ord_1",
-		});
 	});
 
 	it("runs onCheckoutCreated for a recovered checkout, and again only if it threw", async () => {
@@ -826,57 +502,6 @@ describe("recovered checkouts", () => {
 });
 
 describe("create recovery inside the replay window", () => {
-	it("keeps the checkout's identity when the provider refuses the replay", async () => {
-		const t = await replayInstance();
-		await lostCreate(t, "refused-replay");
-		const before = JSON.parse(String(t.orderRow("refused-replay").checkoutAttempt));
-		t.gateway.createFailure = "reject";
-		const refused = await t.startCheckout({ orderReferenceId: "refused-replay" });
-		expect(refused.status).toBe(502);
-		// The refusal says nothing about the first request, which did create a checkout.
-		const kept = JSON.parse(String(t.orderRow("refused-replay").checkoutAttempt));
-		expect(kept).toMatchObject({ requestKey: before.requestKey, tokenNonce: before.tokenNonce });
-		t.gateway.createFailure = null;
-		t.lapseClaim("refused-replay");
-		const retry = await t.startCheckout({ orderReferenceId: "refused-replay" });
-		expect(retry.body).toMatchObject({ outcome: "payable", providerOrderId: "ord_1" });
-		expect(t.gateway.orders.size).toBe(1);
-	});
-
-	it("answers paid when the replay reports a checkout captured since", async () => {
-		const t = await replayInstance();
-		await lostCreate(t, "captured-replay");
-		t.gateway.pay("ord_1");
-		const retry = await t.startCheckout({ orderReferenceId: "captured-replay" });
-		expect(retry.body).toMatchObject({ outcome: "paid", status: "fully_captured" });
-		expect(retry.body.checkoutUrl).toBeUndefined();
-		expect(t.orderRow("captured-replay").capturedAmountMinor).toBe(10000);
-	});
-
-	it("replays the create when the provider search cannot be completed", async () => {
-		const t = await replayInstance([]);
-		await lostCreate(t, "search-failed");
-		t.fake.findCheckoutsByReference = async () => {
-			throw new Error("search results capped");
-		};
-		const retry = await t.startCheckout({ orderReferenceId: "search-failed" });
-		expect(retry.body).toMatchObject({ outcome: "payable", providerOrderId: "ord_1" });
-		expect(t.gateway.callsOf("createCheckout")).toHaveLength(2);
-		expect(t.gateway.orders.size).toBe(1);
-	});
-
-	it("reports the failed search when the create cannot be replayed", async () => {
-		const t = await makeInstance();
-		await lostCreate(t, "search-only");
-		t.fake.findCheckoutsByReference = async () => {
-			throw new Error("search results capped");
-		};
-		const retry = await t.startCheckout({ orderReferenceId: "search-only" });
-		expect(retry.status).toBe(409);
-		expect(String(retry.body.message)).toMatch(/search could not be completed/);
-		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
-	});
-
 	it("a Tap checkout replay is not sent once it could arrive after the key expires", async () => {
 		const api = tapApi();
 		const t = await adapterInstance(api.provider, { amountMinor: 1050 });

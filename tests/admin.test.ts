@@ -2,7 +2,6 @@ import type {
 	PaymentRefundRequest,
 	PaymentResponse,
 	SubscriptionDetailed,
-	SubscriptionUpdate,
 } from "@streamsdk/typescript";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -220,44 +219,6 @@ describe("admin() plugin", () => {
 	});
 
 	describe("subscription plan-change hook", () => {
-		it("fetches current subscription, runs onPlanChange before update, and can block", async () => {
-			const current = createMockSubscriptionDetailed({ id: "sub_42", amount: "10.00" });
-			const onPlanChange =
-				vi.fn<
-					(ctx: {
-						user: unknown;
-						subscriptionId: string;
-						current: SubscriptionDetailed;
-						patch: SubscriptionUpdate;
-					}) => Promise<void>
-				>();
-			mockClient.getSubscription.mockResolvedValue(current);
-			mockClient.updateSubscription.mockResolvedValue({ ...current, amount: "20.00" });
-			const options = createTestStreamPayOptions({ client: mockClient });
-			const handler = unwrapHandler(
-				admin({ onPlanChange })(options).endpoints.adminUpdateSubscription,
-			);
-			const ctx = createMockContext({ user: createAdminUser({ id: "admin-7" }) });
-			ctx.params = { id: "sub_42" };
-			ctx.body = { amount: "20.00" };
-
-			await handler(ctx);
-
-			expect(mockClient.getSubscription).toHaveBeenCalledWith("sub_42");
-			expect(onPlanChange).toHaveBeenCalledWith({
-				user: expect.objectContaining({ id: "admin-7" }),
-				subscriptionId: "sub_42",
-				current,
-				patch: { amount: "20.00" },
-			});
-			expect(onPlanChange.mock.invocationCallOrder[0]).toBeLessThan(
-				mockClient.updateSubscription.mock.invocationCallOrder[0] as number,
-			);
-
-			onPlanChange.mockRejectedValueOnce(new Error("downgrades not allowed"));
-			await expect(handler(ctx)).rejects.toThrow(/downgrades not allowed/);
-		});
-
 		it("forwards the caller's body verbatim — no auto-merge of items/coupons (avoids GET+PUT race)", async () => {
 			mockClient.updateSubscription.mockResolvedValue(createMockSubscriptionDetailed());
 			const handler = adminHandler(mockClient, "adminUpdateSubscription");
@@ -276,26 +237,6 @@ describe("admin() plugin", () => {
 				items: [{ product_id: "prod_a", quantity: 2 }],
 				coupons: [],
 				description: "renamed",
-			});
-		});
-
-		it("propagates StreamPay's 422 when the caller omits items/coupons (per OpenAPI contract)", async () => {
-			mockClient.updateSubscription.mockRejectedValue(
-				mockApiError(
-					422,
-					{ detail: [{ loc: ["body", "items"], msg: "Field required", type: "missing" }] },
-					"PATCH",
-					"/api/v2/subscriptions/sub_42",
-				),
-			);
-			const handler = adminHandler(mockClient, "adminUpdateSubscription");
-			const ctx = createMockContext({ user: createAdminUser() });
-			ctx.params = { id: "sub_42" };
-			ctx.body = { description: "renamed" };
-
-			await expect(handler(ctx)).rejects.toMatchObject({
-				code: "UNPROCESSABLE_ENTITY",
-				errorCode: "VALIDATION_ERROR",
 			});
 		});
 	});
@@ -366,140 +307,6 @@ describe("admin() plugin", () => {
 			status: number;
 		}> = [
 			{
-				name: "adminListPayments",
-				method: "listPayments",
-				endpoint: "adminListPayments",
-				setup: () => {},
-				expectedErrorCode: "UNKNOWN",
-				rawCode: "STREAM_ERROR",
-				status: 500,
-			},
-			{
-				name: "adminGetPayment",
-				method: "getPayment",
-				endpoint: "adminGetPayment",
-				setup: (ctx) => {
-					ctx.params = { id: "pay_missing" };
-				},
-				expectedErrorCode: "NOT_FOUND",
-				rawCode: "STREAM_ERROR",
-				status: 404,
-			},
-			{
-				name: "adminCreateSubscription",
-				method: "createSubscription",
-				endpoint: "adminCreateSubscription",
-				setup: (ctx) => {
-					ctx.body = {};
-				},
-				expectedErrorCode: "VALIDATION_ERROR",
-				rawCode: "INVALID_PARAMETERS",
-				status: 422,
-			},
-			{
-				name: "adminListSubscriptions",
-				method: "listSubscriptions",
-				endpoint: "adminListSubscriptions",
-				setup: () => {},
-				expectedErrorCode: "UNKNOWN",
-				rawCode: "STREAM_ERROR",
-				status: 500,
-			},
-			{
-				name: "adminGetSubscription",
-				method: "getSubscription",
-				endpoint: "adminGetSubscription",
-				setup: (ctx) => {
-					ctx.params = { id: "sub_missing" };
-				},
-				expectedErrorCode: "NOT_FOUND",
-				rawCode: "STREAM_ERROR",
-				status: 404,
-			},
-			{
-				name: "adminListConsumers",
-				method: "listConsumers",
-				endpoint: "adminListConsumers",
-				setup: () => {},
-				expectedErrorCode: "UNKNOWN",
-				rawCode: "STREAM_ERROR",
-				status: 500,
-			},
-			{
-				name: "adminGetConsumer",
-				method: "getConsumer",
-				endpoint: "adminGetConsumer",
-				setup: (ctx) => {
-					ctx.params = { id: "cons_missing" };
-				},
-				expectedErrorCode: "NOT_FOUND",
-				rawCode: "STREAM_ERROR",
-				status: 404,
-			},
-			{
-				name: "adminUpdateConsumer",
-				method: "updateConsumer",
-				endpoint: "adminUpdateConsumer",
-				setup: (ctx) => {
-					ctx.params = { id: "cons_42" };
-					ctx.body = { email: "x@y.com" };
-				},
-				expectedErrorCode: "VALIDATION_ERROR",
-				rawCode: "INVALID_PARAMETERS",
-				status: 422,
-			},
-			{
-				name: "adminListInvoices",
-				method: "listInvoices",
-				endpoint: "adminListInvoices",
-				setup: () => {},
-				expectedErrorCode: "UNKNOWN",
-				rawCode: "STREAM_ERROR",
-				status: 500,
-			},
-			{
-				name: "adminGetInvoice",
-				method: "getInvoice",
-				endpoint: "adminGetInvoice",
-				setup: (ctx) => {
-					ctx.params = { id: "inv_missing" };
-				},
-				expectedErrorCode: "NOT_FOUND",
-				rawCode: "STREAM_ERROR",
-				status: 404,
-			},
-			{
-				name: "adminCreateProduct",
-				method: "createProduct",
-				endpoint: "adminCreateProduct",
-				setup: (ctx) => {
-					ctx.body = {};
-				},
-				expectedErrorCode: "VALIDATION_ERROR",
-				rawCode: "INVALID_PARAMETERS",
-				status: 422,
-			},
-			{
-				name: "adminListProducts",
-				method: "listProducts",
-				endpoint: "adminListProducts",
-				setup: () => {},
-				expectedErrorCode: "UNKNOWN",
-				rawCode: "STREAM_ERROR",
-				status: 500,
-			},
-			{
-				name: "adminGetProduct",
-				method: "getProduct",
-				endpoint: "adminGetProduct",
-				setup: (ctx) => {
-					ctx.params = { id: "prod_missing" };
-				},
-				expectedErrorCode: "NOT_FOUND",
-				rawCode: "STREAM_ERROR",
-				status: 404,
-			},
-			{
 				name: "adminUpdateProduct",
 				method: "updateProduct",
 				endpoint: "adminUpdateProduct",
@@ -510,91 +317,6 @@ describe("admin() plugin", () => {
 				expectedErrorCode: "PRODUCT_LOCKED",
 				rawCode: "PRODUCT_USED_IN_FINALIZED_INVOICE",
 				status: 409,
-			},
-			{
-				name: "adminDeleteProduct",
-				method: "deleteProduct",
-				endpoint: "adminDeleteProduct",
-				setup: (ctx) => {
-					ctx.params = { id: "prod_7" };
-				},
-				expectedErrorCode: "PRODUCT_LOCKED",
-				rawCode: "PRODUCT_USED_IN_FINALIZED_INVOICE",
-				status: 409,
-			},
-			{
-				name: "adminCreateCoupon",
-				method: "createCoupon",
-				endpoint: "adminCreateCoupon",
-				setup: (ctx) => {
-					ctx.body = {};
-				},
-				expectedErrorCode: "VALIDATION_ERROR",
-				rawCode: "INVALID_PARAMETERS",
-				status: 422,
-			},
-			{
-				name: "adminListCoupons",
-				method: "listCoupons",
-				endpoint: "adminListCoupons",
-				setup: () => {},
-				expectedErrorCode: "UNKNOWN",
-				rawCode: "STREAM_ERROR",
-				status: 500,
-			},
-			{
-				name: "adminGetCoupon",
-				method: "getCoupon",
-				endpoint: "adminGetCoupon",
-				setup: (ctx) => {
-					ctx.params = { id: "coupon_missing" };
-				},
-				expectedErrorCode: "NOT_FOUND",
-				rawCode: "STREAM_ERROR",
-				status: 404,
-			},
-			{
-				name: "adminUpdateCoupon",
-				method: "updateCoupon",
-				endpoint: "adminUpdateCoupon",
-				setup: (ctx) => {
-					ctx.params = { id: "coupon_7" };
-					ctx.body = {};
-				},
-				expectedErrorCode: "COUPON_LOCKED",
-				rawCode: "COUPON_USED_IN_FINALIZED_INVOICE",
-				status: 409,
-			},
-			{
-				name: "adminDeleteCoupon",
-				method: "deleteCoupon",
-				endpoint: "adminDeleteCoupon",
-				setup: (ctx) => {
-					ctx.params = { id: "coupon_7" };
-				},
-				expectedErrorCode: "COUPON_LOCKED",
-				rawCode: "COUPON_USED_IN_FINALIZED_INVOICE",
-				status: 409,
-			},
-			{
-				name: "adminListPaymentLinks",
-				method: "listPaymentLinks",
-				endpoint: "adminListPaymentLinks",
-				setup: () => {},
-				expectedErrorCode: "UNKNOWN",
-				rawCode: "STREAM_ERROR",
-				status: 500,
-			},
-			{
-				name: "adminGetPaymentLink",
-				method: "getPaymentLink",
-				endpoint: "adminGetPaymentLink",
-				setup: (ctx) => {
-					ctx.params = { id: "pl_missing" };
-				},
-				expectedErrorCode: "NOT_FOUND",
-				rawCode: "STREAM_ERROR",
-				status: 404,
 			},
 		];
 

@@ -53,17 +53,6 @@ export function webhookPayload(name: string): Record<string, unknown> {
 	return JSON.parse(webhookFixture(name).rawBody) as Record<string, unknown>;
 }
 
-export const WEBHOOK_FIXTURES = [
-	"charge-captured-sar",
-	"charge-captured-kwd",
-	"charge-failed",
-	"charge-abandoned-legacy-notifier",
-	"charge-abandoned-merchant-notifier",
-	"charge-cancelled",
-	"refund-sar",
-	"refund-kwd",
-] as const;
-
 export function webhookRequest(
 	source: WebhookFixture,
 	overrides: { headers?: Record<string, string | null>; rawBody?: string } = {},

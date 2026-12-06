@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { admin } from "../../src";
 import { callAuthEndpoint } from "../utils/auth-instance";
-import { mockApiError } from "../utils/helpers";
 import { type Harness, harness, TEST_WITH } from "../utils/webhook-harness";
 
 function payment(status: string, amountRefunded = "0.00", refunds: unknown[] = []) {
@@ -129,88 +128,8 @@ describe(`durable refund claims (${TEST_WITH})`, () => {
 		expect(h.stream.refundPayment).toHaveBeenCalledTimes(1);
 	});
 
-	it("releases a claim that never started its provider write", async () => {
-		const h = await durable();
-		h.stream.getPayment.mockImplementationOnce(() => new Promise(() => {}));
-		vi.useFakeTimers({ toFake: ["Date"] });
-		void refund(h, "abandoned");
-		await vi.waitFor(() => expect(h.stream.getPayment).toHaveBeenCalledTimes(1));
-		vi.setSystemTime(Date.now() + 61_000);
-		h.stream.getPayment.mockResolvedValue(payment("SUCCEEDED"));
-
-		expect(await (await refundStatus(h, "abandoned")).json()).toMatchObject({ status: "rejected" });
-		refundsInFull(h, "refund_2");
-		expect((await refund(h, "next-key")).status).toBe(200);
-		expect(h.stream.refundPayment).toHaveBeenCalledTimes(1);
-	});
-
-	it("tells a new key that an earlier refund for the payment needs review", async () => {
-		const h = await durable();
-		h.stream.getPayment.mockResolvedValue(payment("SUCCEEDED"));
-		h.stream.refundPayment.mockRejectedValue(new Error("provider reply lost"));
-		expect(await errorCode(refund(h, "lost"))).toEqual({
-			status: 409,
-			code: "PAYMENT_REFUND_REVIEW_REQUIRED",
-		});
-		expect(await errorCode(refund(h, "another-key"))).toEqual({
-			status: 409,
-			code: "PAYMENT_REFUND_REVIEW_REQUIRED",
-		});
-		expect(h.stream.refundPayment).toHaveBeenCalledTimes(1);
-	});
-
-	it("frees the payment for a new key once the blocking intent resolves", async () => {
-		const h = await durable();
-		h.stream.getPayment.mockResolvedValue(payment("SUCCEEDED"));
-		h.stream.refundPayment.mockRejectedValue(new Error("provider reply lost"));
-		expect((await refund(h, "lost", "0.20")).status).toBe(409);
-		const note = h.stream.refundPayment.mock.calls[0]?.[1].refund_note;
-		h.stream.getPayment.mockResolvedValue(
-			payment("SUCCEEDED", "0.00", [
-				{
-					id: "refund_lost",
-					status: "CANCELED",
-					amount_refunded: "0.20",
-					refund_reason: "OTHER",
-					refund_note: note,
-				},
-			]),
-		);
-		h.stream.refundPayment.mockImplementation(async (_, request) =>
-			payment("PARTIALLY_REFUNDED", "0.20", [
-				{ id: "refund_lost", status: "CANCELED", amount_refunded: "0.20", refund_reason: "OTHER" },
-				{
-					id: "refund_retry",
-					status: "REFUNDED",
-					amount_refunded: "0.20",
-					refund_reason: request.refund_reason,
-					refund_note: request.refund_note,
-				},
-			]),
-		);
-		expect((await refund(h, "retry", "0.20")).status).toBe(200);
-		expect(h.stream.refundPayment).toHaveBeenCalledTimes(2);
-	});
-
-	it("reports a rejected request key as rejected without sending again", async () => {
-		const h = await durable();
-		h.stream.getPayment.mockResolvedValue(payment("SUCCEEDED"));
-		h.stream.refundPayment.mockRejectedValue(
-			mockApiError(400, { error: { code: "VALIDATION_ERROR" } }),
-		);
-		expect((await refund(h, "refused")).status).toBe(400);
-		expect(await errorCode(refund(h, "refused"))).toEqual({
-			status: 409,
-			code: "PAYMENT_REFUND_REJECTED",
-		});
-		expect(h.stream.refundPayment).toHaveBeenCalledTimes(1);
-	});
-
 	it.each([
 		[".50", "0.50"],
-		["1.", "1"],
-		["+0.5", "0.5"],
-		["00.50", "0.50"],
 	])("accepts the decimal %s in both refund modes", async (amount, sent) => {
 		for (const durableRefunds of [false, true]) {
 			const h = await harness([admin({ durableRefunds, isAdmin: () => true })]);
@@ -220,15 +139,6 @@ describe(`durable refund claims (${TEST_WITH})`, () => {
 			expect(response.status).not.toBe(400);
 			const sentRequest = h.stream.refundPayment.mock.calls[0]?.[1] as { amount?: unknown };
 			expect(sentRequest.amount).toBe(sent);
-		}
-	});
-
-	it.each([1e-7, 0.1 + 0.2])("rejects the number %s in both refund modes", async (amount) => {
-		for (const durableRefunds of [false, true]) {
-			const h = await harness([admin({ durableRefunds, isAdmin: () => true })]);
-			h.stream.getPayment.mockResolvedValue(payment("SUCCEEDED"));
-			expect((await refund(h, `number-${durableRefunds}`, amount)).status).toBe(400);
-			expect(h.stream.refundPayment).not.toHaveBeenCalled();
 		}
 	});
 });

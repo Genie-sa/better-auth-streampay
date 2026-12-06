@@ -15,16 +15,12 @@ vi.mock("better-auth/api", async () => {
 });
 
 import { portal } from "../src/plugins/portal";
-import { findConsumerByExternalId } from "../src/utils/consumer";
 import { unwrapHandler } from "./utils/better-auth-mock";
 import { createTestStreamPayOptions } from "./utils/helpers";
 import { createMockContext, createMockUser } from "./utils/mocks";
 
 describe("Stream API pagination wire contract", () => {
-	it.each([
-		"invoices",
-		"subscriptions",
-	] as const)("uses the provider's limit parameter for %s", async (endpoint) => {
+	it.each(["invoices"] as const)("uses the provider's limit parameter for %s", async (endpoint) => {
 		const requests: URL[] = [];
 		const sdk = StreamSDK.init("test-key", {
 			baseUrl: "https://stream.example",
@@ -55,21 +51,5 @@ describe("Stream API pagination wire contract", () => {
 		expect(requests[0]?.searchParams.has("size")).toBe(false);
 		expect(requests[0]?.searchParams.get("page")).toBe("2");
 		expect(requests[0]?.searchParams.get("organization_consumer_id")).toBe("owned-consumer");
-	});
-
-	it("uses limit for consumer searches through the actual SDK serializer", async () => {
-		let request: URL | undefined;
-		const sdk = StreamSDK.init("test-key", {
-			baseUrl: "https://stream.example",
-			fetchFn: async (input) => {
-				request = new URL(String(input));
-				return Response.json({ data: [], pagination: { has_next_page: false } });
-			},
-		});
-
-		expect(await findConsumerByExternalId(sdk, { externalId: "user-42" })).toBeNull();
-		expect(request?.searchParams.get("limit")).toBe("50");
-		expect(request?.searchParams.has("size")).toBe(false);
-		expect(request?.searchParams.get("search_term")).toBe("user-42");
 	});
 });

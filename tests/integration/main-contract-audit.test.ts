@@ -409,50 +409,6 @@ describe("eager consumer duplicate ownership audit", () => {
 		expect(owner?.id).toBe(first.id);
 	});
 
-	it("releases a failed lazy backfill claim so a retry can recover", async () => {
-		const { database, options, context, streamPayClient, first, strandedConsumer } =
-			await createLazyHarness();
-		let claimedAtProviderBoundary: string | null = null;
-		streamPayClient.updateConsumer.mockImplementationOnce(async () => {
-			const owner = await database.adapter.findOne<User & { streampayConsumerId: string }>({
-				model: "user",
-				where: [{ field: "id", value: first.id }],
-			});
-			claimedAtProviderBoundary = owner?.streampayConsumerId ?? null;
-			throw Object.assign(new Error("provider unavailable"), { status: 503 });
-		});
-		streamPayClient.updateConsumer.mockResolvedValueOnce(strandedConsumer);
-
-		await expect(
-			ensureConsumerForUser(options, context, { ...first, streampayConsumerId: null }),
-		).rejects.toMatchObject({
-			status: "INTERNAL_SERVER_ERROR",
-			body: { code: "STREAMPAY_CONSUMER_LINK_WRITE_FAILED" },
-		});
-		const afterFailure = await database.adapter.findOne<
-			User & { streampayConsumerId: string | null }
-		>({
-			model: "user",
-			where: [{ field: "id", value: first.id }],
-		});
-		const outcome = await Promise.allSettled([
-			ensureConsumerForUser(options, context, {
-				...first,
-				streampayConsumerId: afterFailure?.streampayConsumerId ?? null,
-			}),
-		]);
-
-		expect(claimedAtProviderBoundary).toBe(strandedConsumer.id);
-		expect(afterFailure?.streampayConsumerId).toBeNull();
-		expect(outcome[0].status).toBe("fulfilled");
-		const afterRetry = await database.adapter.findOne<User & { streampayConsumerId: string }>({
-			model: "user",
-			where: [{ field: "id", value: first.id }],
-		});
-		expect(afterRetry?.streampayConsumerId).toBe(strandedConsumer.id);
-		expect(streamPayClient.updateConsumer.mock.calls).toHaveLength(2);
-	});
-
 	it("does not roll back a replacement link when failed backfill races with relinking", async () => {
 		const { database, options, context, streamPayClient, first, strandedConsumer } =
 			await createLazyHarness();

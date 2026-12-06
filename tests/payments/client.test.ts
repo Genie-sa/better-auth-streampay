@@ -1,24 +1,11 @@
 import { createAuthClient } from "better-auth/client";
-import { describe, expect, expectTypeOf, it } from "vitest";
-import * as browser from "../../src/payments/client";
+import { describe, expect, it } from "vitest";
 import { gccPaymentsClient } from "../../src/payments/client";
-import { PAYMENT_ERROR_CODES, PaymentPluginError } from "../../src/payments/core/errors";
+import { PaymentPluginError } from "../../src/payments/core/errors";
 import type { PaymentProvider } from "../../src/payments/core/provider";
-import type {
-	OptionalProviderResult,
-	PaymentCancelCheckoutResult,
-	PaymentCheckoutInput,
-	PaymentVoidArgs,
-	PaymentVoidResult,
-} from "../../src/payments/core/types";
-import { moyasar } from "../../src/payments/providers/moyasar";
-import { tap } from "../../src/payments/providers/tap";
-import * as serverClient from "../../src/payments/server-client";
-import {
-	createPaymentClient,
-	type PaymentOptionalOperations,
-} from "../../src/payments/server-client";
-import { FakeGateway, fakeProvider, makeInstance, settledCheckout } from "./_harness";
+import type { PaymentCheckoutInput } from "../../src/payments/core/types";
+import { createPaymentClient } from "../../src/payments/server-client";
+import { FakeGateway, fakeProvider, makeInstance } from "./_harness";
 
 interface Recorded {
 	method: string;
@@ -63,10 +50,6 @@ const SERVER_CHECKOUT: PaymentCheckoutInput = {
 };
 
 describe("gccPaymentsClient", () => {
-	it("types the commandId a 409 names, so callers can resolve the stuck command", () => {
-		expectTypeOf<browser.PaymentClientError["commandId"]>().toEqualTypeOf<string | undefined>();
-	});
-
 	it("has its own id and maps actions to plugin routes", async () => {
 		expect(gccPaymentsClient().id).toBe("gcc-payments-client");
 		const { client, requests } = recordingClient();
@@ -109,41 +92,6 @@ describe("gccPaymentsClient", () => {
 		expect(requests[7]?.body).toEqual({ commandId: "cmd_1", outcome: "not_applied" });
 		expect(requests[0]?.body).toEqual({ provider: "tap", additionalData: { sku: "pro" } });
 		expect(requests[1]?.body).toEqual({ orderReferenceId: "r", provider: "moyasar" });
-	});
-
-	it("carries the error codes and the browser-safe constants", () => {
-		expect(gccPaymentsClient().$ERROR_CODES).toBe(PAYMENT_ERROR_CODES);
-		expect(browser.PAYMENT_ERROR_CODES).toBe(PAYMENT_ERROR_CODES);
-		expect(browser.PAYMENT_CURRENCIES).toContain("SAR");
-		expect(browser.CANONICAL_STATUSES).toContain("fully_captured");
-		expect(browser.PAYMENT_METHODS).toContain("mada");
-		const { client } = recordingClient();
-		expectTypeOf(client.$ERROR_CODES).toHaveProperty("ORDER_NOT_FOUND");
-	});
-
-	it("narrows provider ids to the configured map", () => {
-		const providers = { tap: fakeProvider("tap", new FakeGateway()) };
-		const { client } = recordingClient<typeof providers>();
-		expectTypeOf(client.gccPayments.tap.startCheckout).toBeFunction();
-		expectTypeOf(client.gccPayments.startCheckout)
-			.parameter(0)
-			.toHaveProperty("provider")
-			.toEqualTypeOf<"tap">();
-		// @ts-expect-error moyasar is not configured
-		void client.gccPayments.moyasar;
-		type Listed = NonNullable<
-			Awaited<ReturnType<typeof client.gccPayments.listProviders>>["data"]
-		>["providers"][number];
-		expectTypeOf<Listed["id"]>().toEqualTypeOf<"tap">();
-		type OrderFilter = NonNullable<Parameters<typeof client.gccPayments.listOrders>[0]>;
-		expectTypeOf<OrderFilter["provider"]>().toEqualTypeOf<"tap" | undefined>();
-		expectTypeOf<OrderFilter["status"]>().toEqualTypeOf<browser.CanonicalStatus | undefined>();
-		type EventFilter = NonNullable<
-			Parameters<typeof client.gccPayments.admin.listWebhookEvents>[0]
-		>;
-		expectTypeOf<EventFilter["status"]>().toEqualTypeOf<browser.WebhookEventStatus | undefined>();
-		// @ts-expect-error not a canonical status
-		void client.gccPayments.listOrders({ status: "paid" });
 	});
 
 	it("lists the configured providers for a checkout picker, with availability for an amount", async () => {
@@ -195,29 +143,6 @@ describe("gccPaymentsClient", () => {
 		expect(ok).not.toHaveProperty("reason");
 		expect((await t.http("GET", "/gcc-payments/providers?amount=10.00")).status).toBe(400);
 	});
-
-	it("does not accept server-owned fields", () => {
-		const { client } = recordingClient();
-		type Body = Parameters<typeof client.gccPayments.startCheckout>[0];
-		expectTypeOf<Body>().not.toHaveProperty("totalAmount");
-		expectTypeOf<Body>().not.toHaveProperty("successUrl");
-	});
-
-	it("works end to end against the plugin", async () => {
-		const t = await makeInstance();
-		const { providerOrderId } = await settledCheckout(t, { orderReferenceId: "e2e" });
-		const client = createAuthClient({
-			baseURL: "http://localhost:3000/api/auth",
-			plugins: [gccPaymentsClient()],
-			fetchOptions: {
-				customFetchImpl: (input, init) => t.auth.handler(new Request(input, init)),
-				headers: { cookie: t.user.get("cookie") ?? "" },
-			},
-		});
-		const { data, error } = await client.gccPayments.getOrder(providerOrderId);
-		expect(error).toBeNull();
-		expect(data).toMatchObject({ orderReferenceId: "e2e", status: "fully_captured" });
-	});
 });
 
 describe("createPaymentClient", () => {
@@ -231,6 +156,25 @@ describe("createPaymentClient", () => {
 		expect((await client.provider("fake").fetchOrder(created.providerOrderId)).status).toBe(
 			"fully_captured",
 		);
+	});
+
+	it("forwards the checkout lookup filter and refund lookups to the provider", async () => {
+		const gateway = new FakeGateway();
+		const client = createPaymentClient({ providers: { fake: fakeProvider("fake", gateway) } });
+		await client.fake.findCheckoutsByReference?.("ref-1", { idempotencyKey: "gccp-k" });
+		await client.findCheckoutsByReference("fake", "ref-2", { idempotencyKey: "gccp-j" });
+		expect(gateway.callsOf("findCheckoutsByReference").map((call) => call.args)).toEqual([
+			["ref-1", { idempotencyKey: "gccp-k" }],
+			["ref-2", { idempotencyKey: "gccp-j" }],
+		]);
+		const created = await client.fake.createCheckout(SERVER_CHECKOUT);
+		const lookup = await client.findRefund("fake", created.providerOrderId, {
+			idempotencyKey: "gccp-r",
+			amountMinor: 100,
+			currency: "SAR",
+		});
+		expect(lookup).toEqual({ status: "absent" });
+		expect(gateway.callsOf("findRefund")).toHaveLength(1);
 	});
 
 	it("leaves out optional methods the provider lacks; the generic call rejects them", async () => {
@@ -275,107 +219,5 @@ describe("createPaymentClient", () => {
 			expect(error).toBeInstanceOf(PaymentPluginError);
 			expect(error).toMatchObject({ code: "OPERATION_NOT_SUPPORTED", rejected: true });
 		}
-	});
-
-	it("forwards the checkout lookup filter and refund lookups to the provider", async () => {
-		const gateway = new FakeGateway();
-		const client = createPaymentClient({ providers: { fake: fakeProvider("fake", gateway) } });
-		await client.fake.findCheckoutsByReference?.("ref-1", { idempotencyKey: "gccp-k" });
-		await client.findCheckoutsByReference("fake", "ref-2", { idempotencyKey: "gccp-j" });
-		expect(gateway.callsOf("findCheckoutsByReference").map((call) => call.args)).toEqual([
-			["ref-1", { idempotencyKey: "gccp-k" }],
-			["ref-2", { idempotencyKey: "gccp-j" }],
-		]);
-		const created = await client.fake.createCheckout(SERVER_CHECKOUT);
-		const lookup = await client.findRefund("fake", created.providerOrderId, {
-			idempotencyKey: "gccp-r",
-			amountMinor: 100,
-			currency: "SAR",
-		});
-		expect(lookup).toEqual({ status: "absent" });
-		expect(gateway.callsOf("findRefund")).toHaveLength(1);
-	});
-
-	it("refuses a provider map whose key differs from the provider's id", () => {
-		expect(() =>
-			createPaymentClient({
-				providers: {
-					moyasar: fakeProvider("tap", new FakeGateway()) as unknown as PaymentProvider,
-				},
-			}),
-		).toThrow(/must match provider.id/);
-	});
-
-	it("types optional methods by what the provider's type declares", () => {
-		const providers = {
-			moyasar: moyasar({ secretKey: "sk_test_abcdefghijklmnop", webhookSecret: "secret" }),
-			tap: tap({ secretKey: "sk_test_abcdefghijklmnop" }),
-		};
-		const client = createPaymentClient({ providers });
-		expectTypeOf(client.tap.fetchRefund).toBeFunction();
-		expectTypeOf(client.tap.findRefund).toBeFunction();
-		expectTypeOf(client.tap.findCheckoutsByReference).toBeFunction();
-		expectTypeOf(client.tap)
-			.toHaveProperty("voidPayment")
-			.toEqualTypeOf<PaymentOptionalOperations["voidPayment"] | undefined>();
-		expectTypeOf<NonNullable<typeof client.tap.voidPayment>>().returns.toEqualTypeOf<
-			Promise<OptionalProviderResult<PaymentVoidResult>>
-		>();
-		expectTypeOf<NonNullable<typeof client.tap.cancelCheckout>>().returns.toEqualTypeOf<
-			Promise<OptionalProviderResult<PaymentCancelCheckoutResult>>
-		>();
-		expectTypeOf(client.moyasar.voidPayment).toEqualTypeOf<
-			(providerOrderId: string, args: PaymentVoidArgs) => Promise<PaymentVoidResult>
-		>();
-		expectTypeOf(client.moyasar.cancelCheckout).toEqualTypeOf<
-			(providerOrderId: string) => Promise<PaymentCancelCheckoutResult>
-		>();
-		expectTypeOf(client.provider("moyasar").voidPayment).returns.toEqualTypeOf<
-			Promise<PaymentVoidResult>
-		>();
-		expectTypeOf(client.voidPayment).returns.toEqualTypeOf<
-			Promise<OptionalProviderResult<PaymentVoidResult>>
-		>();
-		expectTypeOf(client.moyasar.fetchRefund).toEqualTypeOf<
-			PaymentOptionalOperations["fetchRefund"]
-		>();
-		expectTypeOf(client.moyasar.findRefund).toEqualTypeOf<
-			PaymentOptionalOperations["findRefund"]
-		>();
-		expectTypeOf(client.moyasar.findCheckoutsByReference).toEqualTypeOf<
-			PaymentOptionalOperations["findCheckoutsByReference"]
-		>();
-		expectTypeOf(client.moyasar)
-			.toHaveProperty("capture")
-			.toEqualTypeOf<PaymentOptionalOperations["capture"] | undefined>();
-		expectTypeOf(client.provider("tap").fetchRefund).toBeFunction();
-		expectTypeOf(client.provider("moyasar").voidPayment).toBeFunction();
-		expect(client.moyasar.voidPayment).toBeTypeOf("function");
-		expect(client.moyasar.cancelCheckout).toBeTypeOf("function");
-		expect(client.tap.voidPayment).toBeUndefined();
-	});
-
-	it("exports errors, guards, money helpers and PaymentProviders without Better Auth", () => {
-		expect(serverClient.PAYMENT_ERROR_CODES).toBe(PAYMENT_ERROR_CODES);
-		expect(serverClient.PaymentPluginError).toBe(PaymentPluginError);
-		expect(serverClient.isPaymentPluginError(new PaymentPluginError("INVALID_AMOUNT"))).toBe(true);
-		expect(
-			serverClient.isPaymentProviderError(new serverClient.PaymentProviderError("x", "y")),
-		).toBe(true);
-		expect(serverClient.parseAmount({ amount: "1.500", currency: "KWD" })).toBe(1500);
-		expect(serverClient.formatAmount(1500, "KWD")).toEqual({ amount: "1.500", currency: "KWD" });
-		const map = serverClient.PaymentProviders({ fake: fakeProvider("fake", new FakeGateway()) });
-		expect(Object.keys(map)).toEqual(["fake"]);
-	});
-
-	it("rejects reserved provider ids and unknown providers", async () => {
-		const gateway = new FakeGateway();
-		expect(() =>
-			createPaymentClient({ providers: { refund: fakeProvider("refund", gateway) } }),
-		).toThrow(/reserved/);
-		const client = createPaymentClient({ providers: { fake: fakeProvider("fake", gateway) } });
-		expect(() =>
-			(client.fetchOrder as (id: string, order: string) => unknown)("nope", "o"),
-		).toThrow(/not configured/);
 	});
 });

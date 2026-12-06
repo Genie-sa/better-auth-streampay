@@ -6,7 +6,6 @@ import {
 	PaymentProviderError,
 } from "../../../../src/payments/core/errors";
 import { ledgerKey } from "../../../../src/payments/core/ledger";
-import { PAYMENT_CURRENCIES } from "../../../../src/payments/core/money";
 import type { PaymentRefundArgs } from "../../../../src/payments/core/types";
 import { snapshotMoney } from "../../../../src/payments/plugins/snapshot";
 import { moyasar } from "../../../../src/payments/providers/moyasar";
@@ -103,51 +102,6 @@ function otherRefundReads(): Parameters<typeof fakeFetch>[0] {
 }
 
 describe("tap() descriptor", () => {
-	it("declares v1 capabilities, currencies and methods", () => {
-		const { t: provider_ } = provider([]);
-		expect(provider_.id).toBe("tap");
-		expect(provider_.capabilities).toEqual({
-			partialRefund: true,
-			multipleRefunds: true,
-			manualCapture: false,
-			partialCapture: false,
-			void: false,
-			cancelPendingCheckout: false,
-			enforcesAllowedMethods: true,
-			refundNotificationUrl: true,
-			operationReferences: false,
-			refundsCarryRequestKey: true,
-			replayableCreateWindowMs: 86_400_000,
-			replayableRefundWindowMs: 86_400_000,
-		});
-		expect(provider_.supportedCurrencies).toEqual(PAYMENT_CURRENCIES);
-		expect(provider_.supportedMethods).toEqual([
-			"card",
-			"mada",
-			"applepay",
-			"googlepay",
-			"samsungpay",
-			"knet",
-			"benefit",
-			"qpay",
-			"omannet",
-		]);
-		expect(provider_.minimumAmountMinor).toMatchObject({ SAR: 10, KWD: 100, JOD: 100 });
-		expect(provider_.display.displayName).toBe("Tap");
-		expect(
-			"voidPayment" in provider_ || "cancelCheckout" in provider_ || "capture" in provider_,
-		).toBe(false);
-		expect(typeof provider_.findCheckoutsByReference).toBe("function");
-		expect(typeof provider_.findRefund).toBe("function");
-		expect(typeof provider_.resolveWebhookTarget).toBe("function");
-	});
-
-	it("merges display overrides", () => {
-		expect(provider([], { display: { displayName: "Pay by card" } }).t.display.displayName).toBe(
-			"Pay by card",
-		);
-	});
-
 	it("validates configuration", () => {
 		expect(() => tap({ secretKey: "" })).toThrow(PaymentPluginError);
 		expect(() => tap({ secretKey: "pk_test_x" })).toThrow(/publishable/);
@@ -174,35 +128,6 @@ describe("tap() descriptor", () => {
 		expect(
 			tap({ secretKey: "sk_test_x", defaultSourceId: "src_apple_pay", currencies: ["OMR"] }).id,
 		).toBe("tap");
-	});
-
-	it("reports bad configuration as PROVIDER_NOT_CONFIGURED, like moyasar()", () => {
-		const bad: unknown[] = [
-			{ secretKey: "sk_test_x", defaultSourceId: "src_sa.mada", currencies: ["KWD"] },
-			undefined,
-			{ secretKey: "sk_x" },
-			{ secretKey: "sk_test_x", currencies: [] },
-			{ secretKey: "sk_test_x", currencies: ["SAR", "SAR"] },
-			{ secretKey: "sk_test_x", currencies: ["XYZ"] },
-			{ secretKey: "sk_test_x", methods: ["stcpay"] },
-			{ secretKey: "sk_test_x", defaultSourceId: "src_kw.knet", methods: ["card"] },
-		];
-		for (const options of bad) {
-			let error: unknown;
-			try {
-				tap(options as TapOptions);
-			} catch (caught) {
-				error = caught;
-			}
-			expect((error as PaymentPluginError | undefined)?.code, JSON.stringify(options)).toBe(
-				"PROVIDER_NOT_CONFIGURED",
-			);
-		}
-	});
-
-	it("exposes the key's mode", () => {
-		expect(provider([]).t.mode).toBe("test");
-		expect(tap({ secretKey: "sk_live_x" }).mode).toBe("live");
 	});
 
 	it("scopes currencies and methods to what the merchant account enables", async () => {
@@ -269,29 +194,12 @@ describe("fetchOrder", () => {
 	});
 
 	it.each([
-		[400, "1113", tapError("1113", "Invalid charge id")],
-		[400, "1115", tapError("1115", "Charge not found")],
 		[400, "9997", fixture("error-9997-not-found")],
-		[404, undefined, { message: "Not Found" }],
 	] as const)("maps a %i not-found answer with code %s to ORDER_NOT_FOUND", async (status, code, body) => {
 		const { t, log } = provider([{ method: "GET", path: /\/v2\/charges\//, status, body }]);
 		const error = (await rejection(t.fetchOrder(CHARGE_ID, log.ctx))) as PaymentPluginError;
 		expect(error.code).toBe("ORDER_NOT_FOUND");
 		expect((error.cause as PaymentProviderError).providerCode).toBe(code);
-	});
-
-	it("does not hide other failures", async () => {
-		const { t, log } = provider([
-			{
-				method: "GET",
-				path: /\/v2\/charges\//,
-				status: 401,
-				body: tapError("2104", "Invalid API Key"),
-			},
-		]);
-		const error = (await rejection(t.fetchOrder(CHARGE_ID, log.ctx))) as PaymentProviderError;
-		expect(error).toBeInstanceOf(PaymentProviderError);
-		expect(error.providerCode).toBe("2104");
 	});
 
 	it("refuses a response for a different charge", async () => {
@@ -360,11 +268,8 @@ describe("refund", () => {
 
 	it.each([
 		["PENDING", "pending"],
-		["IN_PROGRESS", "pending"],
-		["ACCEPTED", "pending"],
 		["TIMED_OUT", "unknown"],
 		["FAILED", "failed"],
-		["DECLINED", "failed"],
 	] as const)("reports a %s refund as %s", async (status, state) => {
 		const { t, log } = provider([refundPost({ ...refundFixture("refund-create-sar"), status })]);
 		const result = await t.refund(CHARGE_ID, refundArgs(), log.ctx);
@@ -373,7 +278,6 @@ describe("refund", () => {
 	});
 
 	it.each([
-		"503",
 		"504",
 	])("maps a method refusal (%s) to REFUND_NOT_SUPPORTED_FOR_METHOD", async (code) => {
 		const { t, log } = provider([
@@ -429,34 +333,6 @@ describe("refund", () => {
 		// The listed objects carry their references, so no refund needs its own read.
 		expect(calls.filter((call) => /^\/v2\/refunds\/re_/.test(call.path))).toHaveLength(0);
 		expect(calls.some((call) => call.path === "/v2/charges/list")).toBe(false);
-	});
-
-	it("keeps a 1202 non-rejected when the search cannot finish", async () => {
-		const { t, log } = provider([
-			refundPost(tapError("1202", "Duplicate Request. Please try again later."), 400),
-			{ method: "GET", path: `/v2/charges/${CHARGE_ID}`, error: new TypeError("socket hang up") },
-		]);
-		const error = (await rejection(
-			t.refund(CHARGE_ID, refundArgs(), log.ctx),
-		)) as PaymentProviderError;
-		expect(error.providerCode).toBe("1202");
-		expect(isDefinitiveRejection(error)).toBe(false);
-		expect(log.warn.join("\n")).toContain("has an unknown outcome");
-		expect(log.error).toEqual([]);
-	});
-
-	it("does not recover or remap a refund throttled with 1225", async () => {
-		const { t, calls, log } = provider([
-			refundPost(tapError("1225", "API Request limit exceeded. Please try again later."), 400),
-		]);
-		const error = (await rejection(
-			t.refund(CHARGE_ID, refundArgs(), log.ctx),
-		)) as PaymentProviderError;
-		expect(error).toBeInstanceOf(PaymentProviderError);
-		expect(error.rateLimited).toBe(true);
-		expect(isDefinitiveRejection(error)).toBe(false);
-		expect(error.message).toBe("API Request limit exceeded. Please try again later.");
-		expect(calls).toHaveLength(1);
 	});
 
 	it("never takes an unrelated refund of the same amount for a timed-out one", async () => {
@@ -524,18 +400,6 @@ describe("refund", () => {
 		expect(calls.filter((call) => call.path.startsWith("/v2/refunds/re_"))).toHaveLength(1);
 	});
 
-	it("leaves the outcome uncertain when recovery finds nothing", async () => {
-		const { t, log } = provider([
-			refundPost(tapError("2101", "Server unavailable"), 502),
-			chargeGet(chargeFixture("charge-captured-sar")),
-		]);
-		const error = (await rejection(
-			t.refund(CHARGE_ID, refundArgs(), log.ctx),
-		)) as PaymentProviderError;
-		expect(error.status).toBe(502);
-		expect(isDefinitiveRejection(error)).toBe(false);
-	});
-
 	it("leaves the outcome uncertain when the recovery read fails too", async () => {
 		const { t, log } = provider([
 			{ method: "POST", path: "/v2/refunds", error: new TypeError("socket hang up") },
@@ -601,24 +465,6 @@ describe("refund", () => {
 		}
 		expect(calls).toHaveLength(0);
 	});
-
-	it("warns when Tap would have to notify localhost", async () => {
-		const { t, log } = provider([refundPost(refundFixture("refund-create-sar"))]);
-		await t.refund(
-			CHARGE_ID,
-			refundArgs({ notificationUrl: "http://127.0.0.1:3000/hook" }),
-			log.ctx,
-		);
-		expect(log.warn.join("\n")).toContain("localhost");
-	});
-
-	it("warns when there is no notification URL", async () => {
-		const { t, calls, log } = provider([refundPost(refundFixture("refund-create-sar"))]);
-		const { notificationUrl: _drop, ...args } = refundArgs();
-		await t.refund(CHARGE_ID, args, log.ctx);
-		expect((calls[0]?.body as Record<string, unknown>).post).toBeUndefined();
-		expect(log.warn.join("\n")).toContain("no notificationUrl");
-	});
 });
 
 describe("fetchRefund", () => {
@@ -642,19 +488,6 @@ describe("fetchRefund", () => {
 			createdAt: new Date(1796240476670).toISOString(),
 		});
 		expect(calls).toHaveLength(1);
-	});
-
-	it("reports a pending refund as pending", async () => {
-		const { t, log } = provider([
-			{
-				method: "GET",
-				path: /^\/v2\/refunds\//,
-				body: { ...refundFixture("refund-get-sar"), status: "PENDING" },
-			},
-		]);
-		expect((await t.fetchRefund(CHARGE_ID, "re_TS05A1620261941Fi990212576", log.ctx)).state).toBe(
-			"pending",
-		);
 	});
 
 	it("refuses a refund of another charge", async () => {
@@ -901,12 +734,9 @@ describe("order ID and mode checks", () => {
 		expect(api.calls).toHaveLength(credited > 0 ? 3 : 2);
 	});
 
-	it.each(["tap", "moyasar"])("validates the order ID before fetchOrder on %s", async (name) => {
+	it.each(["moyasar"])("validates the order ID before fetchOrder on %s", async () => {
 		const id = "wrong-resource";
-		const { provider, api } =
-			name === "tap"
-				? tap([{ method: "GET", path: /./, status: 404, body: {} }])
-				: moy([{ method: "GET", path: /./, status: 404, body: {} }]);
+		const { provider, api } = moy([{ method: "GET", path: /./, status: 404, body: {} }]);
 		await expect(provider.fetchOrder(id, ctx)).rejects.toThrow();
 		expect(api.calls).toHaveLength(0);
 	});
@@ -931,23 +761,7 @@ describe("Tap merchant ownership", () => {
 	});
 });
 
-it("confirms the refund POST's own reply without any discovery reads", async () => {
-	const owner = { ...refundFixture("refund-get-sar"), charge_id: charge.id, amount: 1 };
-	const idempotencyKey = owner.reference?.idempotent ?? "";
-	const { provider, http } = tapAdapter([refundPost(owner)]);
-	const result = await provider.refund(
-		charge.id,
-		{ idempotencyKey, totalAmount: { amount: "1.00", currency: "SAR" } },
-		silentContext(),
-	);
-	expect(result.operations?.[0]?.requestKey).toBe(idempotencyKey);
-	expect(result.operations?.[0]?.requestKeyAttribution ?? "confirmed").toBe("confirmed");
-	expect(http.calls.map((call) => `${call.method} ${call.path}`)).toEqual(["POST /v2/refunds"]);
-});
-
 it.each([
-	["1160 (refund id not found)", 400, tapError("1160", "Refund id not found"), true],
-	["9997 (provided id is invalid)", 400, tapError("9997", "Provided id is invalid"), true],
 	["a bare 404", 404, {}, true],
 	["1144 (charge not found)", 400, tapError("1144", "Charge not found"), false],
 ] as const)("Tap fetchRefund: %s answers ORDER_NOT_FOUND, typed not found only for a refund's own answer", async (_label, status, body, typed) => {

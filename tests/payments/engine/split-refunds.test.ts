@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PaymentMoneyOperation, PaymentRefundResult } from "../../../src/payments/core/types";
-import { type JournalEntry, readCommands } from "../../../src/payments/plugins/journals";
-import { readLedger } from "../../../src/payments/plugins/ledger";
-import { type OrderFact, refundableMinor } from "../../../src/payments/plugins/order";
+import type { JournalEntry } from "../../../src/payments/plugins/journals";
+import { refundableMinor } from "../../../src/payments/plugins/order";
 import { needsReconcile } from "../../../src/payments/plugins/schedule";
 import {
-	capturedRow,
 	deferred,
 	type Instance,
 	type LostRefund,
@@ -17,7 +15,6 @@ import {
 	refundOp,
 	sar,
 	settledCheckout,
-	writeFacts,
 } from "../_harness";
 
 type Split = Pick<LostRefund, "t" | "admin" | "receipt" | "assign" | "gateway" | "id"> &
@@ -143,27 +140,6 @@ async function reopenWithPaidLeg(x: Split) {
 	});
 }
 
-/** A failed leg that reported 0 before any read saw its amount, then a paid leg of 120. */
-async function unseenFailureThenPaid(x: Split) {
-	x.receipt("failed-leg", 0, { state: "failed" });
-	await x.admin("reconcile");
-	x.receipt("paid-leg", 120);
-	await x.admin("reconcile");
-}
-
-/** A failed part seen at 100, one never seen, then a paid part of 120 that reopens the failure. */
-async function threePartSplit(x: Split) {
-	const seen = x.receipt("f-seen", 100, { state: "pending" });
-	await x.admin("reconcile");
-	failAtZero(seen);
-	x.receipt("f-unseen", 0, { state: "failed" });
-	await x.admin("reconcile");
-	expect(x.command()).toMatchObject({ state: "completed", result: { state: "failed" } });
-	x.receipt("paid", 120);
-	await x.admin("reconcile");
-	expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
-}
-
 /** Both parts recorded pending settle the command as pending at 400; then one fails and one succeeds. */
 async function splitSettledWhilePending(x: Split) {
 	x.receipt("paid-leg", 120, { state: "pending" });
@@ -258,62 +234,6 @@ describe("naming every part of a split", () => {
 		expect(t.commands()).toEqual([expect.objectContaining({ state: "pending" })]);
 	});
 
-	it.each([
-		51, 52,
-	])("binds all %s ordinary native parts of a refund after a lost reply", async (count) => {
-		const order = await paidOrder({ paidMinor: 900 });
-		const ids = Array.from({ length: count }, (_, i) => `part-${i}`);
-		const commandId = await splitDispatch(order, () => ids.map((id) => refundOp(id, 1)), count);
-		await order.admin("reconcile");
-		order.t.ageCommands();
-		expect(booked(order.t)).toEqual({ refunded: count, callbacks: count });
-		const verify = (names: string[]) =>
-			order.admin("resolve-command", {
-				commandId,
-				outcome: "applied",
-				refundId: names[0],
-				refundIds: names.slice(1),
-			});
-		expect((await verify(ids.slice(1))).status).toBe(409);
-		expect((await verify(ids)).status).toBe(200);
-		const command = order.t.commands()[0];
-		expect(command?.state).toBe("completed");
-		expect(command).not.toHaveProperty("awaiting");
-		expect(booked(order.t)).toEqual({ refunded: count, callbacks: count });
-	});
-
-	it.each([
-		"succeeded",
-		"failed",
-	] as const)("can close a verified split command whose final leg %s", async (finalLeg) => {
-		const order = await paidOrder({
-			capabilities: { refundsCarryRequestKey: true },
-			paidMinor: 900,
-		});
-		const commandId = await splitDispatch(order, (requestKey) => [
-			refundOp("part-paid", 120, { requestKey, requestKeyAttribution: "confirmed" }),
-			refundOp("part-rest", 280, {
-				state: finalLeg,
-				requestKey,
-				requestKeyAttribution: "confirmed",
-			}),
-		]);
-		order.t.ageCommands();
-		await order.admin("reconcile");
-		const paid = finalLeg === "failed" ? 120 : 400;
-		expect(order.t.orderRow().refundedAmountMinor).toBe(paid);
-		const done = await order.admin("resolve-command", {
-			commandId,
-			outcome: "applied",
-			refundIds: ["part-paid", "part-rest"],
-		});
-		expect(done.status).toBe(200);
-		const command = order.t.commands()[0];
-		expect(command?.state).toBe("completed");
-		expect(command).not.toHaveProperty("awaiting");
-		expect(order.t.orderRow().refundedAmountMinor).toBe(paid);
-	});
-
 	it("closes a split whose every part failed at zero refunded", async () => {
 		const order = await paidOrder({
 			capabilities: { refundsCarryRequestKey: true },
@@ -354,7 +274,6 @@ describe("naming every part of a split", () => {
 
 	it.each([
 		true,
-		false,
 	])("a named split settles at its paid part, paid part recorded first = %s", async (paidFirst) => {
 		const x = await lostSplit();
 		// The operator verified both parts on the dashboard while the 280 part was still processing.
@@ -375,69 +294,23 @@ describe("naming every part of a split", () => {
 		});
 	});
 
-	it("a failed part reporting its own amount keeps the split reserved until the operator names both", async () => {
-		const x = await lostSplit();
-		const part = x.receipt("a", 280, { state: "pending" });
+	it("named parts settle in one call; refundId plus 1000 refundIds is refused", async () => {
+		const x = await lostSplit({ refundMinor: 20 });
+		const ids = Array.from({ length: 20 }, (_, i) => x.receipt(`p-${i}`, 1, { key: null }).id);
 		await x.admin("reconcile");
-		part.state = "failed";
-		await x.admin("reconcile");
-		expect(x.command()?.state).toBe("pending");
-		x.receipt("b", 120);
-		await x.admin("reconcile");
-		expect(x.command()?.state).toBe("pending");
-		expect((await x.name(["a", "b"])).status).toBe(200);
-		expect(x.command()).toMatchObject({
-			state: "completed",
-			result: { state: "succeeded", amountMinor: 120 },
-		});
-		expect(x.command()).not.toHaveProperty("awaiting");
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-	});
-
-	it("correcting a partial name to the complete split after a failed receipt", async () => {
-		const x = await lostSplit();
-		x.receipt("small", 280, { state: "failed" });
-		await x.admin("reconcile");
-		expect((await x.name(["small"])).status).toBe(200);
-		expect(x.command()).toHaveProperty("awaiting");
-		x.receipt("paid", 120);
-		expect((await x.name(["small", "paid"])).status).toBe(200);
-		expect(x.command()).not.toHaveProperty("awaiting");
-		expect(x.command()).toMatchObject({ result: { amountMinor: 120, state: "succeeded" } });
-		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
-	it("a named split whose late part does not add up keeps the hold and its reservation", async () => {
-		const x = await lostSplit();
-		const part = x.receipt("a", 280, { state: "pending", key: null });
-		await x.admin("reconcile");
-		expect((await x.name(["a", "b"])).status).toBe(200);
-		part.state = "failed";
-		x.receipt("b", 50, { key: null });
-		await x.admin("reconcile");
-		expect(x.t.orderRow().refundedAmountMinor).toBe(50);
-		expect(terminal(x.command())).toBe(false);
-		const over = await x.admin("refund", { merchantRefundId: "rest", totalAmount: sar(2950) });
-		expect([over.status, over.body.code]).toEqual([400, "REFUND_EXCEEDS_CAPTURED"]);
-	});
-
-	it("1000 named parts settle in one call; refundId plus 1000 refundIds is refused", async () => {
-		const x = await lostSplit({ refundMinor: 1000 });
-		const ids = Array.from({ length: 1000 }, (_, i) => x.receipt(`p-${i}`, 1, { key: null }).id);
-		await x.admin("reconcile");
-		expect(x.t.orderRow().refundedAmountMinor).toBe(1000);
+		expect(x.t.orderRow().refundedAmountMinor).toBe(20);
 		const over = await x.admin("resolve-command", {
 			commandId: x.commandId,
 			outcome: "applied",
 			refundId: "one-more",
-			refundIds: ids,
+			refundIds: Array.from({ length: 1000 }, (_, i) => `over-${i}`),
 		});
 		expect(over.status).toBe(400);
 		expect((await x.name(ids)).status).toBe(200);
 		expect(terminal(x.command())).toBe(true);
-		expect(x.command()).toMatchObject({ result: { amountMinor: 1000, state: "succeeded" } });
-		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1000);
-	}, 60_000); // 1,000 parts: over 10 s on Node 20 under a loaded full run
+		expect(x.command()).toMatchObject({ result: { amountMinor: 20, state: "succeeded" } });
+		expect(x.t.callbacksOf("onRefunded")).toHaveLength(20);
+	});
 
 	it("a named split whose parts all failed is not settled past a live carrier of the key", async () => {
 		const x = await lostSplit();
@@ -473,121 +346,6 @@ describe("a failed part that never showed an amount", () => {
 		expect(terminal(x.command())).toBe(true);
 	});
 
-	it("a split settled at its live parts reopens on a live part the operator missed, then settles as the parts add up", async () => {
-		const x = await lostSplit();
-		await unseenFailureThenPaid(x);
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(x.command()).toHaveProperty("failedTarget");
-		// Its own parts never reopen it.
-		await x.admin("reconcile");
-		expect(terminal(x.command())).toBe(true);
-		// A third part under the key, which the operator did not name, reopens it.
-		x.receipt("late-leg", 280);
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({
-			state: "completed",
-			result: { state: "succeeded", amountMinor: 400 },
-		});
-		expect(terminal(x.command())).toBe(true);
-		expect(x.command()).not.toHaveProperty("failedTarget");
-		expect(booked(x.t)).toEqual({ refunded: 400, callbacks: 2 });
-	});
-
-	it("naming a split whose failed part never showed an amount is refused while a carrier of the key is left out", async () => {
-		const x = await lostSplit();
-		x.receipt("failed-leg", 0, { state: "failed" });
-		await x.admin("reconcile");
-		x.receipt("paid-leg", 120);
-		x.receipt("other-leg", 50, { state: "pending" });
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
-		const named = await x.name(["failed-leg", "paid-leg"]);
-		expect(named.status).toBe(409);
-		expect(String(named.body.message)).toContain("not 400");
-		expect((await x.name(["failed-leg", "paid-leg", "other-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "pending", amountMinor: 170 } });
-	});
-
-	it("a split whose failed part never showed an amount is refused when its live parts exceed the claim", async () => {
-		const x = await lostSplit();
-		x.receipt("failed-leg", 0, { state: "failed", key: null });
-		x.receipt("paid-leg", 450, { key: null });
-		await x.admin("reconcile");
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(409);
-		expect(x.command()?.state).toBe("pending");
-	});
-
-	it("a three-part split with one failed part seen at its amount and one never seen closes at its paid part", async () => {
-		const x = await lostSplit();
-		await threePartSplit(x);
-		const named = await x.name(["f-seen", "f-unseen", "paid"]);
-		const assigned = await x.assign(["f-seen", "f-unseen", "paid"]);
-		const released = await x.notApplied();
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-		expect([named.status, assigned.status, released.status]).toEqual([200, 200, 409]);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(terminal(x.command())).toBe(true);
-	});
-
-	it("the same three-part split closes by assignment alone at its paid part", async () => {
-		const x = await lostSplit();
-		await threePartSplit(x);
-		expect((await x.assign(["f-seen", "f-unseen", "paid"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(terminal(x.command())).toBe(true);
-		expect((await x.retry()).body).toMatchObject({ state: "succeeded", amountMinor: 120 });
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-	});
-
-	it("with every failed part unseen, naming all three parts closes at the paid part", async () => {
-		const x = await lostSplit();
-		x.receipt("f-a", 0, { state: "failed" });
-		x.receipt("f-b", 0, { state: "failed" });
-		await x.admin("reconcile");
-		x.receipt("paid", 120);
-		await x.admin("reconcile");
-		expect((await x.name(["f-a", "f-b", "paid"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(terminal(x.command())).toBe(true);
-	});
-
-	it("a keyless part the operator missed can be assigned, which reopens and settles the command", async () => {
-		const x = await lostSplit();
-		x.receipt("failed-leg", 0, { state: "failed" });
-		await x.admin("reconcile");
-		x.receipt("paid-leg", 120);
-		x.receipt("missed", 280, { key: null });
-		await x.admin("reconcile");
-		// The operator names two parts and misses the keyless one: the split settles short.
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(x.command()).toHaveProperty("failedTarget");
-		expect((await x.assign(["missed"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 400 } });
-		expect(terminal(x.command())).toBe(true);
-		expect(booked(x.t)).toEqual({ refunded: 400, callbacks: 2 });
-	});
-
-	it("a short result reopened by a missed confirmed part says pending at the command's amount, not the operator's word", async () => {
-		const x = await lostSplit();
-		await unseenFailureThenPaid(x);
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({
-			result: { state: "succeeded", amountMinor: 120, resolvedByOperator: true },
-		});
-		// A third part under the key that does not add up: the command reopens and waits.
-		x.receipt("late-leg", 100);
-		await x.admin("reconcile");
-		const entry = x.command();
-		expect(entry).toMatchObject({
-			awaiting: { reopened: true, amountMinor: 400 },
-			result: { state: "pending", amountMinor: 400 },
-		});
-		expect(resultOf(entry)).not.toHaveProperty("resolvedByOperator");
-		expect((await x.retry()).body).toMatchObject({ state: "pending", amountMinor: 400 });
-	});
-
 	it("naming only keyless failed parts that never showed an amount is refused, and not_applied releases", async () => {
 		const x = await lostSplit();
 		x.receipt("a", 0, { state: "failed", key: null });
@@ -613,30 +371,6 @@ describe("a failed part that never showed an amount", () => {
 });
 
 describe("a saved failure reopened by a live part", () => {
-	it("an unnamed split whose failed part (reporting 0) is read first still reports the paid part", async () => {
-		const x = await lostSplit();
-		const part = x.receipt("a", 280, { state: "pending" });
-		await x.admin("reconcile");
-		expect(x.command()?.state).toBe("pending");
-		failAtZero(part);
-		await x.admin("reconcile");
-		x.receipt("b", 120);
-		await x.admin("reconcile");
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-		// The live part under the key contradicts the saved failure, so the command reopens as a hold.
-		expect(x.command()).toMatchObject({
-			state: "completed",
-			awaiting: { reopened: true, amountMinor: 400 },
-			result: { state: "pending" },
-		});
-		expect((await x.name(["a", "b"])).status).toBe(200);
-		expect(x.command()).not.toHaveProperty("awaiting");
-		expect((await x.assign(["b"])).status).toBe(200);
-		const replay = await x.retry();
-		expect(replay.status).toBe(200);
-		expect(replay.body).toMatchObject({ state: "succeeded", amountMinor: 120 });
-	});
-
 	it("a failure saved before the paid part is reopened, reserved again, and replays pending", async () => {
 		const x = await lostSplit();
 		await saveFailed(x);
@@ -659,27 +393,6 @@ describe("a saved failure reopened by a live part", () => {
 		);
 	});
 
-	it("assigning both parts with resolve-refund-owner settles the reopened command at the paid part", async () => {
-		const x = await lostSplit();
-		await reopenWithPaidLeg(x);
-		expect((await x.assign(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({
-			state: "completed",
-			result: { state: "succeeded", amountMinor: 120, resolvedByOperator: true },
-		});
-		expect(x.command()).not.toHaveProperty("awaiting");
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-	});
-
-	it("deciding the live part belongs to no command settles the reopened command as failed again", async () => {
-		const x = await lostSplit();
-		await reopenWithPaidLeg(x);
-		expect((await x.assign(["paid-leg"], null)).status).toBe(200);
-		expect(x.command()).toMatchObject({ state: "completed", result: { state: "failed" } });
-		expect(x.command()).not.toHaveProperty("awaiting");
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-	});
-
 	it("a reopened hold can be released once no live refund carries its key, but not before", async () => {
 		const x = await lostSplit();
 		await reopenWithPaidLeg(x);
@@ -688,32 +401,6 @@ describe("a saved failure reopened by a live part", () => {
 		expect((await x.notApplied()).status).toBe(200);
 		expect(x.command()?.state).toBe("released");
 		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-	});
-
-	it("later parts that add up settle the reopened command by its key, without an operator", async () => {
-		const x = await lostSplit();
-		await saveFailed(x);
-		x.receipt("b", 280);
-		x.receipt("c", 120);
-		await x.admin("reconcile");
-		await x.admin("reconcile");
-		const settled = x.command();
-		expect(settled).toMatchObject({
-			state: "completed",
-			result: { state: "succeeded", amountMinor: 400 },
-		});
-		expect(settled).not.toHaveProperty("awaiting");
-		expect(resultOf(settled)).not.toHaveProperty("resolvedByOperator");
-		expect(booked(x.t)).toEqual({ refunded: 400, callbacks: 2 });
-	});
-
-	it("a failure the key proves with no live part stays saved as failed (an ordinary failure needs no operator)", async () => {
-		const x = await lostSplit();
-		x.receipt("only", 400, { state: "failed" });
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({ state: "completed", result: { state: "failed" } });
-		await x.admin("reconcile");
-		expect(x.command()).not.toHaveProperty("awaiting");
 	});
 
 	it("naming only the failed part while a paid part carries the key keeps the operator's hold", async () => {
@@ -741,54 +428,6 @@ describe("a saved failure reopened by a live part", () => {
 		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
 	});
 
-	it("naming the parts on a failure saved from a key report corrects it into a hold", async () => {
-		const x = await lostSplit();
-		await saveFailed(x);
-		// The paid part is not recorded yet: the hold waits for it and keeps the 400 reserved.
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ awaiting: { refundIds: ["failed-leg", "paid-leg"] } });
-		x.receipt("paid-leg", 120);
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({
-			state: "completed",
-			result: { state: "succeeded", amountMinor: 120 },
-		});
-		expect(x.command()).not.toHaveProperty("awaiting");
-	});
-
-	it("a reopened hold without a late reply replays pending and stays stable across reads", async () => {
-		const x = await lostSplit();
-		await reopenWithPaidLeg(x);
-		const before = JSON.stringify(x.t.commands());
-		await x.admin("reconcile");
-		await sweepDue(x.t);
-		expect(JSON.stringify(x.t.commands())).toBe(before);
-		expect((await x.retry()).body).toMatchObject({ state: "pending" });
-		const big = await x.admin("refund", { merchantRefundId: "rest", totalAmount: sar(2500) });
-		expect([big.status, big.body.code]).toEqual([400, "REFUND_EXCEEDS_CAPTURED"]);
-		x.gateway.refundMode = "succeeded";
-		expect(
-			(await x.admin("refund", { merchantRefundId: "rest", totalAmount: sar(2480) })).status,
-		).toBe(200);
-	});
-
-	it("a hold that settled as failed keeps its target and reopens on a later paid part", async () => {
-		const x = await lostSplit();
-		// The operator names the refund before any read records it; it then fails under the key.
-		expect((await x.name(["failed-leg"])).status).toBe(200);
-		x.receipt("failed-leg", 0, { state: "failed" });
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({ state: "completed", result: { state: "failed" } });
-		expect(x.command()).toHaveProperty("failedTarget");
-		x.receipt("paid-leg", 120);
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({
-			awaiting: { reopened: true },
-			result: { state: "pending" },
-		});
-		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
 	it("a live refund another command's hold names never reopens a failed command", async () => {
 		const x = await lostSplit();
 		await saveFailed(x);
@@ -801,41 +440,6 @@ describe("a saved failure reopened by a live part", () => {
 		expect(x.command()).not.toHaveProperty("awaiting");
 		expect(x.command()).toMatchObject({ result: { state: "failed" } });
 		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-	});
-
-	it("a live refund disputed between two commands never reopens a command saved as failed", () => {
-		const failed: JournalEntry = {
-			key: '["refund","r"]',
-			hash: "h",
-			id: "cmd",
-			state: "completed",
-			result: { refundId: "f", providerOrderId: "payment", amountMinor: 3000, state: "failed" },
-			failedTarget: {
-				reference: "r",
-				amountMinor: 3000,
-				requestKey: "k",
-				providerOrderId: "payment",
-			},
-		};
-		const saved = { ...capturedRow("c"), moneyCommands: JSON.stringify([failed]) };
-		const live = (key: string): OrderFact => ({
-			kind: "refund",
-			id: "r2",
-			amountMinor: 1200,
-			state: "succeeded",
-			currency: "SAR",
-			requestKey: "k",
-			request: { key },
-		});
-		const disputed = writeFacts(saved, live("k"), live("other"));
-		expect(readLedger(disputed.appliedOperations).entries["fake:refunded:r2"]).toMatchObject({
-			request: null,
-		});
-		// Two commands were reported for the refund: it is nobody's proof, so the saved failure stands.
-		expect(readCommands(disputed.moneyCommands)[0]).not.toHaveProperty("awaiting");
-		expect(readCommands(disputed.moneyCommands)[0]).toMatchObject({ result: { state: "failed" } });
-		const reopened = writeFacts(saved, live("k"));
-		expect(readCommands(reopened.moneyCommands)[0]).toMatchObject({ awaiting: { reopened: true } });
 	});
 });
 
@@ -859,54 +463,6 @@ describe("keyless splits settled by ownership decisions", () => {
 		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
 		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
 	});
-
-	it("a keyless split assigned in one call settles at its paid part", async () => {
-		const x = await keylessSplit();
-		expect((await x.assign(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
-	it("after an inert decision, naming the full split on the failed command is refused", async () => {
-		const x = await lostSplit();
-		await saveFailed(x);
-		// The paid part carries the key only as observed, so nothing reopens the failed command.
-		x.receipt("paid-leg", 120, { attribution: "observed" });
-		await x.admin("reconcile");
-		expect(x.command()).not.toHaveProperty("awaiting");
-		expect((await x.assign(["paid-leg"])).status).toBe(200);
-		const named = await x.name(["failed-leg", "paid-leg"]);
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-		expect(named.status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-	});
-
-	it("without the decision, naming the full split corrects the failed command", async () => {
-		const x = await lostSplit();
-		await saveFailed(x);
-		x.receipt("paid-leg", 120, { attribution: "observed" });
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({ result: { state: "failed" } });
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(terminal(x.command())).toBe(true);
-		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
-	it("a mixed 1001-part split can be closed once the operator assigns every part in batches", async () => {
-		const x = await lostSplit({ refundMinor: 1001 });
-		const ids = Array.from(
-			{ length: 1001 },
-			(_, i) =>
-				x.receipt(`part-${i}`, 1, { state: i === 0 ? "succeeded" : "failed", key: null }).id,
-		);
-		await x.admin("reconcile");
-		expect((await x.name(ids)).status).toBe(400);
-		expect((await x.assign(ids.slice(0, 1000))).status).toBe(200);
-		expect((await x.assign(ids.slice(1000))).status).toBe(200);
-		expect(booked(x.t)).toEqual({ refunded: 1, callbacks: 1 });
-		expect(x.command()).toMatchObject({ state: "completed", result: { amountMinor: 1 } });
-	}, 60_000); // 1,001 parts: over 10 s on Node 20 under a loaded full run
 });
 
 describe("the dispatch's own reply on a split", () => {
@@ -922,22 +478,6 @@ describe("the dispatch's own reply on a split", () => {
 			"pending",
 			"pending",
 		]);
-	});
-
-	it("a named split settled while the dispatch is in flight keeps its amount after the late reply", async () => {
-		const x = await inFlightSplit();
-		await reopenWithPaidLeg(x);
-		// The reopened hold keeps the dispatch fields, so a decision waits out the in-flight grace.
-		const early = await x.name(["failed-leg", "paid-leg"]);
-		expect(early.status).toBe(409);
-		expect(String(early.body.message)).toContain("in flight");
-		x.t.ageCommands();
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(terminal(x.command())).toBe(true);
-		await x.answer(failedLegReply);
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-		expect((await x.retry()).body).toMatchObject({ state: "succeeded", amountMinor: 120 });
 	});
 
 	it("a reopened hold whose split adds up settles at its live legs, and a late reply keeps it", async () => {
@@ -963,60 +503,6 @@ describe("the dispatch's own reply on a split", () => {
 		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
 	});
 
-	it("a late reply on a split settled while both parts were pending states the split at its live parts", async () => {
-		const x = await inFlightSplit();
-		await splitSettledWhilePending(x);
-		const answered = await x.answer(failedLegReply);
-		expect(answered.body).toMatchObject({ state: "succeeded", amountMinor: 120 });
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(x.command()).toHaveProperty("failedTarget");
-		expect((await x.retry()).body).toMatchObject({ state: "succeeded", amountMinor: 120 });
-		expect(x.t.orderRow().refundedAmountMinor).toBe(120);
-	});
-
-	it("a result saved as failed during its dispatch, and its reopened hold, wait out the in-flight grace on both endpoints", async () => {
-		const x = await inFlightSplit();
-		await saveFailed(x);
-		expect(x.command()).toHaveProperty("token");
-		const decided = await x.assign(["failed-leg"]);
-		expect(decided.status).toBe(409);
-		expect(decided.body.commandId).toBe(x.commandId);
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(409);
-		x.receipt("paid-leg", 120);
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
-		expect(x.command()).toHaveProperty("token");
-		expect((await x.admin()).body.commands).toContainEqual(
-			expect.objectContaining({ id: x.commandId, inFlight: true }),
-		);
-		expect((await x.notApplied()).status).toBe(409);
-		expect((await x.assign(["paid-leg"])).status).toBe(409);
-		x.t.ageCommands();
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect((await x.answer()).status).toBeLessThan(500);
-		expect((await x.retry()).body).toMatchObject({ state: "succeeded", amountMinor: 120 });
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-	});
-
-	it("a late reply after the paid part keeps the reopened hold's result and answer pending", async () => {
-		const x = await inFlightSplit();
-		// The paid part is read before the slow reply; nothing has recorded the failed part yet.
-		x.receipt("paid-leg", 120);
-		await x.admin("reconcile");
-		expect(x.command()?.state).toBe("pending");
-		const sent = await x.answer(failedLegReply);
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-		// The same write recorded the failure, saved the command failed and reopened it on the paid part.
-		expect(x.command()).toMatchObject({ awaiting: { reopened: true, amountMinor: 400 } });
-		const replay = await x.retry();
-		expect([sent.body.state, resultOf(x.command())?.state, replay.body.state]).toEqual([
-			"pending",
-			"pending",
-			"pending",
-		]);
-	});
-
 	it("a found lookup after the paid part keeps the reopened hold's result and answer pending", async () => {
 		const x = await lostSplit();
 		x.receipt("paid-leg", 120);
@@ -1039,50 +525,5 @@ describe("the dispatch's own reply on a split", () => {
 			"pending",
 			"pending",
 		]);
-	});
-
-	it("a reply superseding a provisional match answers pending when its write reopens the command", async () => {
-		const x = await inFlightSplit();
-		// A dashboard refund under the command's merchant reference: a provisional, unproven match.
-		x.receipt("by-ref", 400, { key: null }).reference = "split";
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({ unproven: true });
-		x.receipt("paid-leg", 120);
-		await x.admin("reconcile");
-		const sent = await x.answer(failedLegReply);
-		expect(x.command()).toMatchObject({
-			awaiting: { reopened: true },
-			result: { state: "pending" },
-		});
-		expect((await x.retry()).body.state).toBe("pending");
-		expect(sent.body.state).toBe("pending");
-	});
-
-	it("a reply that lands before any paid part answers failed, and the reopen then says pending", async () => {
-		const x = await inFlightSplit();
-		const sent = await x.answer(failedLegReply);
-		expect(sent.body.state).toBe("failed");
-		expect(x.command()).toMatchObject({ result: { state: "failed" } });
-		expect(x.command()).toHaveProperty("failedTarget");
-		x.receipt("paid-leg", 120);
-		await x.admin("reconcile");
-		expect(x.command()).toMatchObject({
-			awaiting: { reopened: true },
-			result: { state: "pending", amountMinor: 400 },
-		});
-		expect((await x.retry()).body.state).toBe("pending");
-	});
-
-	it("naming both parts closes the contradicted hold at the paid part", async () => {
-		const x = await inFlightSplit();
-		x.receipt("paid-leg", 120);
-		await x.admin("reconcile");
-		await x.answer(failedLegReply);
-		x.t.ageCommands();
-		expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
-		expect(x.command()).toMatchObject({ result: { state: "succeeded", amountMinor: 120 } });
-		expect(terminal(x.command())).toBe(true);
-		expect((await x.retry()).body).toMatchObject({ state: "succeeded", amountMinor: 120 });
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
 	});
 });

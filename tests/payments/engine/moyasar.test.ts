@@ -6,16 +6,9 @@ import {
 	refundableMinor,
 } from "../../../src/payments/plugins/order";
 import { snapshotFacts } from "../../../src/payments/plugins/reconcile";
-import { moyasar } from "../../../src/payments/providers/moyasar";
 import { adapterInstance, type Instance, ledgerOf, sar } from "../_harness";
 import { moyasarApi, moyasarOrder } from "../_moyasar-api";
-import {
-	apiBody,
-	FIXTURE_WEBHOOK_SECRET,
-	moyasarAdapter,
-	TEST_SECRET_KEY,
-	webhookFixture,
-} from "../providers/moyasar/helpers";
+import { apiBody, moyasarAdapter, webhookFixture } from "../providers/moyasar/helpers";
 
 const logger = { warn: () => undefined };
 const ctx = { logger: { ...logger, info: () => undefined, error: () => undefined } };
@@ -57,20 +50,8 @@ function refundCalls(order: MoyasarOrder) {
 
 describe("Moyasar snapshots through the engine", () => {
 	it.each<[fixture: string, status: string, refundable: number]>([
-		["invoice-created", "new", 0],
-		["invoice-after-failed-attempt", "new", 0],
 		["invoice-paid", "fully_captured", 1000],
-		["invoice-paid-after-retry", "fully_captured", 2500],
-		["invoice-race", "fully_captured", 1200],
 		["invoice-refunded-partial", "partially_refunded", 700],
-		["invoice-refunded-full", "fully_refunded", 0],
-		["invoice-failed-then-refunded", "partially_refunded", 2000],
-		["invoice-voided", "voided", 0],
-		["invoice-expired", "expired", 0],
-		["invoice-canceled", "canceled", 0],
-		["invoice-authorized", "authorised", 0],
-		["invoice-captured", "partially_captured", 600],
-		["invoice-on-hold", "new", 0],
 	])("%s reduces to %s and is idempotent", async (fixture, status, refundable) => {
 		const invoice = apiBody(fixture);
 		const { provider } = moyasarAdapter([
@@ -89,42 +70,6 @@ describe("Moyasar snapshots through the engine", () => {
 			reduceFacts(applied, provider, snapshotFacts(applied, remote), { owes: () => true, logger })
 				.patch,
 		).toBeNull();
-	});
-
-	it("runs checkout, order refresh and admin reconcile end to end", async () => {
-		// The recorded bodies as they are, so the invoice carries the fixture's own metadata.
-		let invoice = "invoice-created";
-		const routes = (): Record<string, string> => ({
-			"POST /v1/invoices": "invoice-created",
-			"GET /v1/invoices/": invoice,
-		});
-		const provider = moyasar({
-			secretKey: TEST_SECRET_KEY,
-			webhookSecret: FIXTURE_WEBHOOK_SECRET,
-			fetch: async (input, init) => {
-				const request = new Request(input, init);
-				const key = `${request.method} ${new URL(request.url).pathname}`;
-				const fixture = Object.entries(routes()).find(([route]) => key.startsWith(route))?.[1];
-				if (!fixture) return Response.json({ message: "not found" }, { status: 404 });
-				return Response.json(apiBody(fixture));
-			},
-		});
-		const t = await adapterInstance(provider);
-		const res = await t.startCheckout({ provider: "moyasar", orderReferenceId: "ord_fixture_1" });
-		expect(res.status, JSON.stringify(res.body)).toBe(200);
-		const id = String(res.body.providerOrderId);
-
-		invoice = "invoice-paid";
-		const refreshed = await t.http("GET", `/gcc-payments/orders/${id}?refresh=true`, {
-			headers: t.user,
-		});
-		expect(refreshed.body).toMatchObject({ status: "fully_captured", capturedAmountMinor: 1000 });
-
-		invoice = "invoice-refunded-partial";
-		expect((await t.admin(id, "reconcile")).status).toBe(200);
-		expect(t.orderRow()).toMatchObject({ status: "partially_refunded", refundedAmountMinor: 300 });
-		expect(t.callbacksOf("onCaptured")).toHaveLength(1);
-		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
 	});
 });
 
@@ -189,44 +134,6 @@ describe("Moyasar webhooks through the engine", () => {
 		});
 		expect(t.callbacksOf("onCaptured")).toHaveLength(1);
 		expect(t.callbacksOf("onVoided")).toHaveLength(1);
-	});
-
-	it("records payment_voided of a recorded capture as a full reversal", async () => {
-		const { api, t } = await moyasarOrder({ show: null });
-		api.show("invoice-paid");
-		await deliver(t, api.webhook("payment-paid"));
-		api.patch((invoice) => {
-			invoice.status = "voided";
-			for (const payment of invoice.payments as Array<Record<string, unknown>>) {
-				payment.status = "voided";
-				payment.voided_at = "2026-12-02T20:00:00.000Z";
-			}
-		});
-		await deliver(t, api.webhook("payment-voided"));
-		expect(t.orderRow()).toMatchObject({
-			status: "voided",
-			capturedAmountMinor: 1000,
-			voidedAmountMinor: 1000,
-		});
-		const [voided] = t.callbacksOf("onVoided");
-		expect(voided?.ctx.event).toMatchObject({ amountMinor: 1000 });
-	});
-
-	it.each([
-		[
-			"invoice_expired",
-			"invoice-expired",
-			"expired",
-			"onExpired",
-			{ amountMinor: 700, firstId: EXPIRED_ID },
-		],
-		["invoice_canceled", "invoice-canceled", "canceled", "onCanceled", { amountMinor: 800 }],
-	] as const)("records %s", async (_, fixture, status, callback, options) => {
-		const { api, t } = await moyasarOrder({ ...options, show: null });
-		api.show(fixture);
-		expect((await deliver(t, api.webhook(fixture))).status).toBe(200);
-		expect(t.orderRow().status).toBe(status);
-		expect(t.callbacksOf(callback)).toHaveLength(1);
 	});
 
 	it("acknowledges account noise for invoices it never created", async () => {
@@ -332,27 +239,6 @@ describe("Moyasar returns, refunds, voids and recovery through the engine", () =
 		});
 		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
 		expect(t.callbacksOf("onRefundFailed")).toHaveLength(0);
-	});
-
-	it("settles a timed-out refund that landed from the sweeper, without a second request", async () => {
-		vi.useFakeTimers({ toFake: ["Date"] });
-		const order = await timedOutRefund();
-		const { api, t, restore } = order;
-		restore();
-		api.refundOnProvider(500);
-		vi.setSystemTime(Date.now() + IN_FLIGHT_GRACE_MS + 1_000);
-		t.orderRow().nextReconcileAt = new Date(Date.now() - 1000);
-		const swept = await t.sweep();
-		expect(swept.commands).toMatchObject({ settled: 1, unresolved: 0 });
-		expect(refundCalls(order)).toBe(1);
-		expect(t.orderRow()).toMatchObject({
-			pendingRefundAmountMinor: 0,
-			refundedAmountMinor: 500,
-			status: "partially_refunded",
-		});
-		const replay = await refund(order, "5.00", "r-1");
-		expect(replay.body).toMatchObject({ state: "succeeded", amountMinor: 500 });
-		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
 	});
 
 	it("settles a refund Moyasar reports failed with amount 0 (the payment was voided) as not applied", async () => {

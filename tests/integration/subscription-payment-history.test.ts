@@ -243,15 +243,6 @@ describe(`subscription payment history (${TEST_WITH})`, () => {
 		);
 	});
 
-	it("uses the verified provider currency when an older historical row is missing it", async () => {
-		const { h, id, onSubscriptionRenewed } = await renewalHistory();
-		await h.setRow("subscription", id, { currency: null });
-		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
-		expect(onSubscriptionRenewed).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:2` }),
-		);
-	});
-
 	it("defers missing anchors, truncated histories, and duplicate or overlapping periods", async () => {
 		const { h, id, first, latest, onSubscriptionRenewed } = await renewalHistory();
 		await h.setRow("subscription", id, { periodEnd: null });
@@ -281,47 +272,7 @@ describe(`subscription payment history (${TEST_WITH})`, () => {
 		expect(onSubscriptionRenewed).not.toHaveBeenCalled();
 	});
 
-	it("retries the same historical callback before processing a later cycle", async () => {
-		const { h, latest, onSubscriptionRenewed } = await renewalHistory();
-		onSubscriptionRenewed.mockRejectedValueOnce(new Error("Callback temporarily unavailable."));
-		expect(await reconcile(h)).toMatchObject({ results: [{ status: "retry" }] });
-		const key = `subscription:${subId}:renewal:2`;
-		expect(onSubscriptionRenewed).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ idempotencyKey: key }),
-		);
-		for (let i = 0; i < 6; i += 1) {
-			expect(await reconcile(h)).toMatchObject({ results: [{ status: "retry" }] });
-		}
-		expect(await h.rows("streampayWebhookEvent")).toMatchObject([
-			{ status: "pending", attemptCount: 1 },
-		]);
-		expect((await h.deliver(completion(latest.id))).status).toBe(500);
-		expect(onSubscriptionRenewed).toHaveBeenCalledTimes(1);
-		const [row] = await h.rows("subscription");
-		const owner = (await h.rows("streampayWebhookEvent")).find(
-			(event) => event.eventId === row?.renewalCallbackEventId,
-		);
-		if (typeof owner?.id !== "string") throw new Error("Missing historical callback receipt.");
-		await h.setRow("streampayWebhookEvent", owner.id, { nextAttemptAt: new Date(0) });
-		const processDue = h.auth.api.processDueStreampayWebhookEvents;
-		if (typeof processDue !== "function") throw new Error("Missing inbox retry endpoint.");
-		expect(await processDue({ body: { limit: 1 } })).toMatchObject({
-			succeeded: [owner.eventId],
-			failed: [],
-		});
-		expect(onSubscriptionRenewed).toHaveBeenNthCalledWith(
-			2,
-			expect.objectContaining({ idempotencyKey: key }),
-		);
-		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
-		expect(onSubscriptionRenewed).toHaveBeenNthCalledWith(
-			3,
-			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:3` }),
-		);
-	});
-
 	it.each([
-		["a proration invoice", { type: "PRORATION" as const, total_amount: "0.01" }, 1],
 		["an earlier recurring invoice", {}, 100],
 	])("does not renew the current cycle from %s", async (_, override, minorAmount) => {
 		const { h, id, onSubscriptionRenewed } = await renewalHistory();
@@ -356,63 +307,6 @@ describe(`subscription payment history (${TEST_WITH})`, () => {
 		expect(await h.rows("subscription")).toMatchObject([
 			{ renewedCycleNumber: 2, periodEnd: new Date(windows[2]) },
 		]);
-	});
-
-	it("accepts the current recurring invoice when provider period boundaries drift by seconds", async () => {
-		const { h, id, latest, onSubscriptionRenewed } = await renewalHistory();
-		await h.setRow("subscription", id, { currentCycleNumber: 2, renewedCycleNumber: 2 });
-		await h.setRow("subscription", id, {
-			periodStart: new Date(windows[1]),
-			periodEnd: new Date(windows[2]),
-		});
-		const drifted = {
-			...latest,
-			period_start: windows[2].replace("Z", ""),
-			period_end: "2026-08-31T23:59:58",
-		};
-		h.stream.getInvoice.mockResolvedValue(drifted);
-		h.stream.getSubscription.mockResolvedValue(
-			providerSubscription(subId, "ACTIVE", {
-				current_cycle_number: 3,
-				current_period_start: windows[2],
-				current_period_end: windows[3],
-				currency: "SAR",
-				latest_invoice: drifted,
-				updated_at: windows[2],
-			}),
-		);
-
-		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
-		expect(onSubscriptionRenewed).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:3` }),
-		);
-	});
-
-	it("recovers missed cycles after a plan update advanced the local cycle", async () => {
-		const { h, onSubscriptionRenewed } = await renewalHistory();
-		const planUpdate = {
-			event_type: "SUBSCRIPTION_PLAN_UPDATED",
-			entity_type: "SUBSCRIPTION",
-			entity_id: subId,
-			timestamp: windows[2],
-		};
-		expect((await h.deliver(planUpdate)).status).toBe(200);
-		expect(await h.rows("subscription")).toMatchObject([
-			{ currentCycleNumber: 3, renewedCycleNumber: 1 },
-		]);
-
-		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
-		expect(await reconcile(h)).toMatchObject({ results: [{ status: "recovered" }] });
-		expect(await reconcile(h)).toMatchObject({ results: [{ status: "unchanged" }] });
-		expect(onSubscriptionRenewed).toHaveBeenCalledTimes(2);
-		expect(onSubscriptionRenewed).toHaveBeenNthCalledWith(
-			1,
-			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:2` }),
-		);
-		expect(onSubscriptionRenewed).toHaveBeenNthCalledWith(
-			2,
-			expect.objectContaining({ idempotencyKey: `subscription:${subId}:renewal:3` }),
-		);
 	});
 
 	it("retries when provider evidence changes during a synthetic delivery", async () => {

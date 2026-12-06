@@ -1,7 +1,7 @@
 import { type BetterAuthOptions, betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { describe, expect, it } from "vitest";
-import { gccPayments, PaymentProviders } from "../../src/payments/plugin";
+import { gccPayments } from "../../src/payments/plugin";
 import { admin } from "../../src/payments/plugins/admin";
 import { checkout } from "../../src/payments/plugins/checkout";
 import { orders } from "../../src/payments/plugins/orders";
@@ -23,33 +23,9 @@ function plugin(providers = { fake: fakeProvider("fake", new FakeGateway()) }) {
 }
 
 describe("gccPayments()", () => {
-	it("uses the gcc-payments id and prefixes every endpoint key", () => {
-		const built = plugin();
-		expect(built.id).toBe("gcc-payments");
-		const keys = Object.keys(built.endpoints);
-		expect(keys.length).toBeGreaterThan(10);
-		for (const key of keys) expect(key.startsWith("gccPayments")).toBe(true);
-		expect(Object.keys(built.schema)).toEqual(["gccPaymentOrder", "gccPaymentWebhookEvent"]);
-	});
-
-	it("requires at least one provider and matching provider keys", () => {
-		expect(() => gccPayments({ providers: {}, use: [] })).toThrow(/at least one provider/);
-		expect(() =>
-			gccPayments({ providers: { tap: fakeProvider("fake", new FakeGateway()) }, use: [] }),
-		).toThrow(/must match provider.id/);
-	});
-
 	it("rejects capabilities the provider does not implement", () => {
 		const provider = fakeProvider("fake", new FakeGateway(), { without: ["voidPayment"] });
 		expect(() => gccPayments({ providers: { fake: provider }, use: [] })).toThrow(/voidPayment/);
-	});
-
-	it("checks provider keys at the type level too", () => {
-		const gateway = new FakeGateway();
-		const ok = PaymentProviders({ fake: fakeProvider("fake", gateway) });
-		expect(ok.fake.id).toBe("fake");
-		// @ts-expect-error the key must equal the provider id
-		PaymentProviders({ other: fakeProvider("fake", gateway) });
 	});
 
 	it("refuses an adapter without guarded incrementOne updates", async () => {

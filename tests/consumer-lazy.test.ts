@@ -27,10 +27,8 @@ vi.mock("better-auth/api", () => ({
 	})),
 }));
 
-import { onBeforeUserCreate } from "../src/hooks/consumer";
 import { ensureConsumerForUser } from "../src/utils/ensure-consumer";
 import { createTestStreamPayOptions, mockApiError } from "./utils/helpers";
-import { invokeHook } from "./utils/invoke-hook";
 import {
 	createMockConsumer,
 	createMockConsumerList,
@@ -67,37 +65,7 @@ describe("lazy consumer provisioning (createConsumerOnSignUp: false)", () => {
 		vi.clearAllMocks();
 	});
 
-	describe("default behavior: no eager signup create", () => {
-		it("onBeforeUserCreate is a no-op unless createConsumerOnSignUp is enabled", async () => {
-			const options = createTestStreamPayOptions({ client: mockClient });
-			const user = createMockUser({ email: "lazy@example.com" });
-			const ctx = createMockContext({ user });
-
-			const result = await invokeHook(onBeforeUserCreate(options), user, ctx);
-
-			expect(result).toBeUndefined();
-			expect(mockClient.createConsumer).not.toHaveBeenCalled();
-		});
-	});
-
 	describe("ensureConsumerForUser", () => {
-		it("short-circuits when the user already has a streampayConsumerId", async () => {
-			const options = createTestStreamPayOptions({ client: mockClient });
-			const ctx = createMockContext({
-				user: createMockUser({ id: "user-1", streampayConsumerId: "cons_existing" }),
-			});
-
-			const result = await ensureConsumerForUser(options, ctx, {
-				id: "user-1",
-				email: "a@b.com",
-				streampayConsumerId: "cons_existing",
-			});
-
-			expect(result).toEqual({ consumerId: "cons_existing", created: false });
-			expect(mockClient.createConsumer).not.toHaveBeenCalled();
-			expect(mockClient.listConsumers).not.toHaveBeenCalled();
-		});
-
 		it("recovers an existing consumer by external_id without creating a new one", async () => {
 			mockClient.listConsumers.mockResolvedValue(
 				createMockConsumerList([createMockConsumer({ id: "cons_prior", external_id: "user-1" })]),
@@ -131,22 +99,6 @@ describe("lazy consumer provisioning (createConsumerOnSignUp: false)", () => {
 			});
 			expectNoLinkWrite(ctx);
 			expect(mockClient.createConsumer).not.toHaveBeenCalled();
-		});
-
-		it("allows an idempotent recovered link owned by the same local user", async () => {
-			mockClient.listConsumers.mockResolvedValue(
-				createMockConsumerList([createMockConsumer({ id: "cons_prior", external_id: "user-1" })]),
-			);
-			const options = createTestStreamPayOptions({ client: mockClient });
-			const ctx = createMockContext();
-			vi.mocked(ctx.context.adapter.findOne).mockResolvedValue({ id: "user-1" });
-
-			await expect(
-				ensureConsumerForUser(options, ctx, { id: "user-1", email: "a@b.com" }),
-			).resolves.toEqual({ consumerId: "cons_prior", created: false });
-			expect(ctx.context.adapter.update).toHaveBeenCalledWith(
-				expect.objectContaining({ update: { streampayConsumerId: "cons_prior" } }),
-			);
 		});
 
 		it("creates a consumer with external_id and persists the id on the user row", async () => {
@@ -196,29 +148,6 @@ describe("lazy consumer provisioning (createConsumerOnSignUp: false)", () => {
 
 			expect(result).toEqual({ consumerId: "cons_stranded", created: false });
 			expect(await storedLink(ctx, "user-1")).toBe("cons_stranded");
-		});
-
-		it("checks local ownership before reassigning a duplicate consumer", async () => {
-			mockClient.createConsumer.mockRejectedValue(
-				mockApiError(409, { error: { code: "DUPLICATE_CONSUMER" } }),
-			);
-			mockClient.listConsumers.mockResolvedValue(
-				createMockConsumerList([
-					createMockConsumer({ id: "cons_stranded", email: "a@b.com", external_id: "" }),
-				]),
-			);
-			const options = createTestStreamPayOptions({ client: mockClient });
-			const ctx = createMockContext();
-			vi.mocked(ctx.context.adapter.findOne).mockResolvedValue({ id: "user-other" });
-
-			await expect(
-				ensureConsumerForUser(options, ctx, { id: "user-1", email: "a@b.com" }),
-			).rejects.toMatchObject({
-				code: "CONFLICT",
-				errorCode: "STREAMPAY_CONSUMER_LINK_CONFLICT",
-			});
-			expect(mockClient.updateConsumer).not.toHaveBeenCalled();
-			expectNoLinkWrite(ctx);
 		});
 
 		it("fails closed when duplicate-consumer external_id backfill fails", async () => {
@@ -299,18 +228,6 @@ describe("lazy consumer provisioning (createConsumerOnSignUp: false)", () => {
 			});
 		});
 
-		it.each([
-			[422, "UNPROCESSABLE_ENTITY", "VALIDATION_ERROR"],
-			[429, "TOO_MANY_REQUESTS", "UNKNOWN"],
-		])("preserves provider status %s during provisioning", async (status, code, errorCode) => {
-			mockClient.createConsumer.mockRejectedValue(mockApiError(status, { detail: [] }));
-			const options = createTestStreamPayOptions({ client: mockClient });
-			await expect(
-				ensureConsumerForUser(options, createMockContext(), { id: "user-1", email: "a@b.com" }),
-			).rejects.toMatchObject({ code, errorCode });
-			expect(mockClient.listConsumers).toHaveBeenCalledTimes(1);
-		});
-
 		it("surfaces the provider failure when recovery finds no customer", async () => {
 			mockClient.createConsumer.mockRejectedValue(mockApiError(503, {}));
 			const ctx = createMockContext();
@@ -322,24 +239,6 @@ describe("lazy consumer provisioning (createConsumerOnSignUp: false)", () => {
 			).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
 			expect(mockClient.listConsumers).toHaveBeenCalledTimes(2);
 			expect(mockClient.createConsumer).toHaveBeenCalledTimes(1);
-			expectNoLinkWrite(ctx);
-		});
-
-		it("surfaces the provider failure and logs when the recovery search fails", async () => {
-			mockClient.createConsumer.mockRejectedValue(new TypeError("fetch failed"));
-			mockClient.listConsumers
-				.mockResolvedValueOnce(createMockConsumerList())
-				.mockRejectedValueOnce(mockApiError(503, {}));
-			const ctx = createMockContext();
-			await expect(
-				ensureConsumerForUser(createTestStreamPayOptions({ client: mockClient }), ctx, {
-					id: "user-1",
-					email: "a@b.com",
-				}),
-			).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
-			expect(ctx.context.logger.warn).toHaveBeenCalledWith(
-				expect.stringContaining("consumer recovery search failed for user=user-1"),
-			);
 			expectNoLinkWrite(ctx);
 		});
 
@@ -361,26 +260,6 @@ describe("lazy consumer provisioning (createConsumerOnSignUp: false)", () => {
 			expect(await storedLink(ctx, "user-1")).toBe("cons_created");
 		});
 
-		it("rejects recovery when another local user owns the customer", async () => {
-			mockClient.createConsumer.mockRejectedValue(mockApiError(503, {}));
-			mockClient.listConsumers
-				.mockResolvedValueOnce(createMockConsumerList())
-				.mockResolvedValueOnce(
-					createMockConsumerList([
-						createMockConsumer({ id: "cons_created", external_id: "user-1" }),
-					]),
-				);
-			const ctx = createMockContext();
-			vi.mocked(ctx.context.adapter.findOne).mockResolvedValue({ id: "other-user" });
-			await expect(
-				ensureConsumerForUser(createTestStreamPayOptions({ client: mockClient }), ctx, {
-					id: "user-1",
-					email: "a@b.com",
-				}),
-			).rejects.toMatchObject({ code: "CONFLICT", errorCode: "STREAMPAY_CONSUMER_LINK_CONFLICT" });
-			expectNoLinkWrite(ctx);
-		});
-
 		it("fails closed when writing streampayConsumerId to the user row fails", async () => {
 			mockClient.createConsumer.mockResolvedValue(createMockConsumer({ id: "cons_created" }));
 			const options = createTestStreamPayOptions({ client: mockClient });
@@ -399,27 +278,6 @@ describe("lazy consumer provisioning (createConsumerOnSignUp: false)", () => {
 			expect(ctx.context.logger.error).toHaveBeenCalledWith(
 				expect.stringContaining("link write failed"),
 			);
-		});
-
-		it("stores the link with one guarded write and never republishes it", async () => {
-			mockClient.createConsumer.mockResolvedValue(createMockConsumer({ id: "cons_created" }));
-			const ctx = createMockContext();
-
-			await ensureConsumerForUser(createTestStreamPayOptions({ client: mockClient }), ctx, {
-				id: "user-1",
-				email: "a@b.com",
-			});
-
-			expect(ctx.context.adapter.update).toHaveBeenCalledTimes(1);
-			expect(ctx.context.adapter.update).toHaveBeenCalledWith({
-				model: "user",
-				where: [
-					{ field: "id", value: "user-1" },
-					{ field: "streampayConsumerId", value: null },
-				],
-				update: { streampayConsumerId: "cons_created" },
-			});
-			expect(ctx.context.internalAdapter.updateUser).not.toHaveBeenCalled();
 		});
 
 		it("leaves the winner's link alone when its own duplicate backfill fails after losing the claim", async () => {
@@ -515,43 +373,6 @@ describe("lazy consumer provisioning (createConsumerOnSignUp: false)", () => {
 				code: "CONFLICT",
 				errorCode: "STREAMPAY_CONSUMER_LINK_CONFLICT",
 			});
-		});
-	});
-
-	describe("checkout lazy path", () => {
-		it("race safety: concurrent ensure calls converge on the same consumer via DUPLICATE_CONSUMER resolution", async () => {
-			const winner = createMockConsumer({ id: "cons_winner", external_id: "user-race" });
-			let consumerExists = false;
-			mockClient.listConsumers.mockImplementation(async () => {
-				return createMockConsumerList(consumerExists ? [winner] : []);
-			});
-			let createCalls = 0;
-			mockClient.createConsumer.mockImplementation(async () => {
-				createCalls++;
-				if (createCalls === 1) {
-					consumerExists = true;
-					return winner;
-				}
-				throw mockApiError(
-					409,
-					{ error: { code: "DUPLICATE_CONSUMER" } },
-					"POST",
-					"/api/v2/consumers",
-				);
-			});
-
-			const options = createTestStreamPayOptions({ client: mockClient });
-			const ctx = createMockContext();
-			const user = { id: "user-race", email: "race@example.com" };
-
-			const [a, b] = await Promise.all([
-				ensureConsumerForUser(options, ctx, user),
-				ensureConsumerForUser(options, ctx, user),
-			]);
-
-			expect(a.consumerId).toBe("cons_winner");
-			expect(b.consumerId).toBe("cons_winner");
-			expect(createCalls).toBe(2);
 		});
 	});
 

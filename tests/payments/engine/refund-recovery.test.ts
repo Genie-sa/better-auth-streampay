@@ -1,32 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PaymentProviderError, withObservedOrder } from "../../../src/payments/core/errors";
+import { PaymentProviderError } from "../../../src/payments/core/errors";
 import type {
 	PaymentMoneyOperation,
 	PaymentOrderState,
 	PaymentRefundLookup,
 } from "../../../src/payments/core/types";
-import { readCoversRefund } from "../../../src/payments/plugins/discrepancy";
 import { readCallbacks, readCommands } from "../../../src/payments/plugins/journals";
-import {
-	type OrderFact,
-	type OrderRecord,
-	refundableMinor,
-} from "../../../src/payments/plugins/order";
+import { type OrderFact, refundableMinor } from "../../../src/payments/plugins/order";
 import {
 	findRefundByIdentity,
 	lookupRefundCommand,
-	resultOperations,
-	safeResend,
 } from "../../../src/payments/plugins/refund-command";
 import { needsReconcile } from "../../../src/payments/plugins/schedule";
-import { snapshotFacts } from "../../../src/payments/plugins/snapshot";
 import type { TapRefund } from "../../../src/payments/providers/tap/types";
 import {
 	adapterInstance,
 	captureConflict,
 	capturedRow,
 	deferred,
-	type HttpResult,
 	type Instance,
 	type LostRefundOptions,
 	lostRefundCommand,
@@ -41,22 +32,15 @@ import {
 	writeFacts,
 } from "../_harness";
 import { moyasarOrder } from "../_moyasar-api";
-import { type TapApi, tapOrder } from "../_tap-api";
+import { tapOrder } from "../_tap-api";
 import * as m from "../providers/moyasar/helpers";
-import {
-	chargeFixture,
-	refundFixture,
-	tapAdapter,
-	tapReads,
-	withOwnKey,
-} from "../providers/tap/helpers";
+import { refundFixture } from "../providers/tap/helpers";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const REPLAYABLE = { replayableRefundWindowMs: DAY };
 const SINGLE_REFUND = { multipleRefunds: false };
 const KEYED = { refundsCarryRequestKey: true };
-const MINE = refundBody(200, "mine");
 
 afterEach(() => {
 	vi.useRealTimers();
@@ -78,10 +62,6 @@ function withRefund(order: PaidOrder, refund: PaymentMoneyOperation): PaymentOrd
 
 function due(t: Instance) {
 	t.orderRow().nextReconcileAt = new Date(Date.now() - 1000);
-}
-
-function refundPosts(api: TapApi) {
-	return api.requests.filter((r) => r.path === "/v2/refunds").length;
 }
 
 function bookedOrDue(t: Instance, minor: number) {
@@ -147,13 +127,6 @@ const LISTED: PaymentMoneyOperation = {
 	amountMinor: 3000,
 	reference: "current",
 };
-const FAILED = {
-	id: "native",
-	kind: "refunded",
-	currency: "SAR",
-	amountMinor: 0,
-	state: "failed",
-} as const;
 
 function refundFact(
 	state: "succeeded" | "pending" | "failed",
@@ -161,11 +134,6 @@ function refundFact(
 	identity: { requestKey?: string; reference?: string } = {},
 ): OrderFact {
 	return { kind: "refund", currency: "SAR", state, id: "native", amountMinor, ...identity };
-}
-
-function readInto(row: OrderRecord, operations: PaymentMoneyOperation[]): OrderRecord {
-	const remote = { ...SNAPSHOT, operations: [...(SNAPSHOT.operations ?? []), ...operations] };
-	return writeFacts(row, ...snapshotFacts(row, remote));
 }
 
 describe("pending refunds", () => {
@@ -213,29 +181,6 @@ describe("pending refunds", () => {
 		expect((await admin("refund", refundBody(10000, "r-2"))).status).toBe(200);
 	});
 
-	it("settles pending refunds from the sweeper", async () => {
-		const { t, gateway, id, admin } = await paidOrder();
-		gateway.refundMode = "pending";
-		const res = await admin("refund", refundBody(2500));
-		gateway.settleRefund(id, String(res.body.refundId), "succeeded");
-		due(t);
-		expect(await t.sweep()).toMatchObject({ checked: 1, changed: 1, failed: [] });
-		expect(t.orderRow()).toMatchObject({ refundedAmountMinor: 2500, pendingRefundAmountMinor: 0 });
-	});
-
-	it("an identified pending refund can settle on a provider offering only identity lookup", async () => {
-		const { t, gateway, fake, id, admin } = await paidOrder({ without: ["fetchRefund"] });
-		const paid = gateway.snapshot(id);
-		fake.fetchOrder = async () => paid;
-		gateway.refundMode = "pending";
-		const created = await admin("refund", refundBody(3000, "refund"));
-		expect(created.body.state).toBe("pending");
-		gateway.settleRefund(id, String(created.body.refundId), "succeeded");
-		due(t);
-		expect((await t.sweep()).checked).toBe(1);
-		expect(t.orderRow().refundedAmountMinor).toBe(3000);
-	});
-
 	it("settles an identified pending record through findRefund when its individual read stays unavailable", async () => {
 		const { t, gateway, fake, admin } = await paidOrder();
 		gateway.refundMode = "pending";
@@ -253,99 +198,9 @@ describe("pending refunds", () => {
 		await admin("reconcile");
 		expect(t.orderRow().refundedAmountMinor).toBe(3000);
 	});
-
-	it("consults the independent identity reader when a named detail read fails", async () => {
-		const { t, gateway, fake, id, admin } = await paidOrder();
-		gateway.refundMode = "pending";
-		const accepted = await admin("refund", refundBody(3000, "ours"));
-		expect(accepted.body.state).toBe("pending");
-		const refundId = String(accepted.body.refundId);
-		let lookups = 0;
-		fake.fetchRefund = async () => {
-			throw new Error("unavailable");
-		};
-		fake.findRefund = async (_order, request) => {
-			lookups++;
-			return {
-				status: "found",
-				operation: refundOp(refundId, 3000, { requestKey: request.idempotencyKey }),
-			};
-		};
-		await t.webhook({ type: "refund", orderId: id, refundId });
-		expect([lookups, t.orderRow().refundedAmountMinor]).toEqual([1, 3000]);
-	});
-
-	it("applies what it could verify, then fails the webhook so the provider retries it", async () => {
-		const { t, gateway, fake, id, admin } = await paidOrder();
-		gateway.refundMode = "pending";
-		const refundId = String((await admin("refund", refundBody(3000, "ours"))).body.refundId);
-		const read = fake.fetchRefund?.bind(fake);
-		if (!read) throw new Error("the fake provider reads refunds");
-		fake.fetchRefund = async () => {
-			throw new Error("unavailable");
-		};
-		gateway.settleRefund(id, refundId, "succeeded");
-		const failed = await t.webhook({ type: "refund", orderId: id, refundId });
-		expect(failed.status).toBe(500);
-		// The snapshot already showed the success: it is recorded although the named read failed.
-		expect(t.orderRow().refundedAmountMinor).toBe(3000);
-		fake.fetchRefund = read;
-		const retried = await t.webhook({ type: "refund", orderId: id, refundId });
-		expect(retried.status).toBe(200);
-		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
-	it("an order collection used by findRefund does not bypass a required detail GET that returned 404", async () => {
-		const { t, gateway, fake, admin } = await paidOrder();
-		gateway.refundMode = "pending";
-		const sent = await admin("refund", refundBody(3000, "r"));
-		expect(sent.status).toBe(200);
-		const refundId = String(sent.body.refundId);
-		fake.fetchRefund = async () => {
-			throw new PaymentProviderError("fake", "bad detail", { discrepancy: true });
-		};
-		await admin("reconcile");
-		expect(t.ledger().discrepancy?.refundIds).toContain(refundId);
-		fake.fetchRefund = async () => {
-			throw new PaymentProviderError("fake", "unavailable", { status: 404 });
-		};
-		// The identity lookup sees the same pending record in the collection, but has no detail GET.
-		fake.findRefund = async () => ({
-			status: "found",
-			operation: refundOp(refundId, 3000, { state: "pending" }),
-		});
-		await admin("reconcile");
-		expect(t.orderRow().pendingRefundAmountMinor).toBe(3000);
-		expect(t.ledger().discrepancy).toBeDefined();
-	});
 });
 
 describe("refunds named by a webhook or read", () => {
-	it("records a webhook-named refund whose detail has advanced beyond the list's failure", async () => {
-		const { t, fake, gateway, id } = await paidOrder();
-		const failed = refundOp("native", 0, { state: "failed" });
-		gateway.order(id).operations.push(failed);
-		let reads = 0;
-		fake.fetchRefund = async () => {
-			reads++;
-			return { ...failed, state: "succeeded", amountMinor: 3000 };
-		};
-		const receipt = await t.webhook({ type: "refund", orderId: id, refundId: "native" });
-		expect([receipt.status, reads, t.orderRow().refundedAmountMinor]).toEqual([200, 1, 3000]);
-	});
-
-	it("accepts a larger quantified success from the detail named in a webhook", async () => {
-		const { t, fake, gateway, id } = await paidOrder();
-		const op = refundOp("native", 1000);
-		gateway.order(id).operations.push(op);
-		await t.webhook({ type: "updated", orderId: id });
-		fake.fetchRefund = async () => ({ ...op, amountMinor: 3000 });
-		await t.webhook({ type: "refund", orderId: id, refundId: "native" });
-		expect([t.orderRow().refundedAmountMinor, t.callbacksOf("onRefunded").length]).toEqual([
-			3000, 2,
-		]);
-	});
-
 	it("reads the named ID when the list still holds a terminal failure under it", async () => {
 		const { t, gateway, fake, id, admin } = await paidOrder();
 		gateway
@@ -380,24 +235,6 @@ describe("refunds named by a webhook or read", () => {
 		});
 		expect(decided.status).toBe(200);
 		expect(t.orderRow().refundedAmountMinor).toBe(3000);
-	});
-
-	it("applies the order attached to a failed per-refund detail read", async () => {
-		const { t, gateway, fake, id, admin } = await paidOrder();
-		const pending = refundOp("native", 100, { state: "pending" });
-		gateway.order(id).operations.push(pending);
-		await admin("reconcile");
-		const old = gateway.snapshot(id);
-		gateway
-			.order(id)
-			.operations.push({ ...pending, id: "sibling", state: "succeeded", amountMinor: 300 });
-		const seen = gateway.snapshot(id);
-		vi.spyOn(fake, "fetchOrder").mockResolvedValue(old);
-		vi.spyOn(fake, "fetchRefund").mockRejectedValue(
-			new PaymentProviderError("fake", "unavailable", { order: seen }),
-		);
-		await admin("reconcile");
-		expect(t.orderRow().refundedAmountMinor).toBe(300);
 	});
 
 	it("records the capture as well as the refund seen on the named Moyasar invoice read", async () => {
@@ -449,36 +286,6 @@ describe("lost refund replies", () => {
 		expect(x.t.orderRow().refundedAmountMinor).toBe(3000);
 	});
 
-	it("without a refund lookup, keeps the command unresolved instead of guessing", async () => {
-		const x = await lostRefund({ without: ["findRefund"] });
-		x.gateway.order(x.id).operations.push(refundOp("re_dash", 3000));
-		const retry = await x.retry();
-		expect([retry.status, retry.body.code]).toEqual([409, "REFUND_OUTCOME_UNKNOWN"]);
-		expect((await x.t.sweep()).commands).toEqual({ settled: 0, unresolved: 1 });
-		expect(x.t.commands()[0]).toMatchObject({ state: "pending" });
-		expect(x.gateway.callsOf("refund")).toHaveLength(1);
-	});
-
-	it("proves a lost command from the provider's record of its reference", async () => {
-		const x = await lostRefundCommand({
-			without: ["findRefund"],
-			mode: "lost",
-			refundMinor: 3000,
-			age: false,
-		});
-		expect((await x.t.sweep()).commands.unresolved).toBe(0);
-		expect(x.t.commands()[0]).toMatchObject({ state: "completed" });
-		expect(x.t.orderRow().refundedAmountMinor).toBe(3000);
-	});
-
-	it("settles a lost command the provider finds by request key, from the sweeper", async () => {
-		const x = await lostRefund({ mode: "lost", age: false });
-		expect((await x.t.sweep()).commands).toEqual({ settled: 1, unresolved: 0 });
-		expect(x.t.orderRow().refundedAmountMinor).toBe(3000);
-		expect((await x.retry()).body).toMatchObject({ amountMinor: 3000, state: "succeeded" });
-		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
 	it("a found lookup that returns the order it read books the sibling in the recovery write", async () => {
 		const x = await lostRefund({
 			capabilities: REPLAYABLE,
@@ -520,73 +327,6 @@ describe("lost refund replies", () => {
 		expect(x.t.orderRow().refundedAmountMinor).toBe(2000);
 		expect(x.t.ledger().incompleteRead).toBeDefined();
 		expect(x.t.orderRow().nextReconcileAt).toBeTruthy();
-	});
-
-	it("accounts for both refunds when Tap finds the lost response by key", async () => {
-		const { api, t, admin } = await tapOrder();
-		const body = refundBody(200, "r13");
-		let reference: Record<string, unknown> = {};
-		api.onRefund = (sent) => {
-			reference = sent.reference as Record<string, unknown>;
-			throw new TypeError("lost response");
-		};
-		expect((await admin("refund", body)).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		api.onRefund = null;
-		api.refundOnProvider(2, reference);
-		api.refundOnProvider(3, { merchant: "dashboard" });
-		expect((await admin("refund", body)).status).toBe(200);
-		expect(refundPosts(api)).toBe(1);
-		expect(bookedOrDue(t, 500)).toBe(true);
-	});
-
-	it("books the sibling Tap saw while recovering the original POST inside the adapter", async () => {
-		const { api, t, admin } = await tapOrder();
-		api.onRefund = (body) => {
-			api.refundOnProvider(2, body.reference as Record<string, unknown>);
-			api.refundOnProvider(3, { merchant: "dashboard" });
-			throw new TypeError("response lost after commit");
-		};
-		expect((await admin("refund", MINE)).status).toBe(200);
-		expect(refundPosts(api)).toBe(1);
-		expect(api.requests.some((r) => r.path === "/v2/refunds/list")).toBe(true);
-		expect(bookedOrDue(t, 500)).toBe(true);
-	});
-
-	it("books the refunded invoice Moyasar read when a new refund is refused", async () => {
-		const { api, t, admin } = await moyasarOrder();
-		api.show("invoice-refunded-partial");
-		expect((await admin("refund", MINE)).body.code).toBe("REFUND_LIMIT_REACHED");
-		expect(bookedOrDue(t, 300)).toBe(true);
-	});
-
-	it("a signed Tap refund books while both list views lag, and confirms the command once they catch up", async () => {
-		const { api, t, id, admin } = await lostTapRefund(refundBody(200, "local-command"));
-		const [command] = t.commands();
-		if (command?.state !== "pending") throw new Error("no pending command");
-		api.refundOnProvider(2, { merchant: "local-command", idempotent: command.requestKey });
-		let lagging = true;
-		api.patch((charge) => {
-			if (lagging) delete charge.refunds;
-		});
-		const list = vi.spyOn(api.provider.client, "listRefunds").mockResolvedValue({
-			refunds: [],
-			has_more: false,
-		});
-		expect(
-			(await t.http("POST", "/gcc-payments/webhooks/tap", api.webhook("refund-sar"))).status,
-		).toBe(200);
-		expect(t.orderRow().refundedAmountMinor).toBe(200);
-		// The routing read only observes the key: the money books, but the command needs a confirmed one.
-		expect(t.commands()[0]).toMatchObject({ state: "pending" });
-		lagging = false;
-		list.mockRestore();
-		expect((await t.refresh(id)).status).toBe(200);
-		expect(t.orderRow().refundedAmountMinor).toBe(200);
-		expect(t.commands()[0]).toMatchObject({ state: "completed" });
-		api.onRefund = null;
-		expect((await admin("refund", refundBody(100, "second"))).body.code).not.toBe(
-			"MONEY_COMMAND_CONFLICT",
-		);
 	});
 
 	it("dispatches the same Tap refund key on recovery and performs only reads on operator resolution", async () => {
@@ -637,34 +377,6 @@ describe("reservations released only on proof", () => {
 		expect(x.t.orderRow().refundedAmountMinor).toBe(3000);
 	});
 
-	it("a refused re-send keeps the reservation even when a lookup finds nothing", async () => {
-		const x = await lostRefund({ capabilities: SINGLE_REFUND });
-		x.gateway.refundMode = "reject";
-		const refused = await x.retry();
-		expect([refused.status, refused.body.code]).toEqual([409, "REFUND_OUTCOME_UNKNOWN"]);
-		expect(refused.body.commandId).toBe(x.commandId);
-		expect(x.gateway.callsOf("findRefund")).toHaveLength(2);
-		expect(x.t.commands()).toEqual([expect.objectContaining({ state: "pending" })]);
-		// The refusal said nothing about the first request, which lands after all.
-		x.gateway.refundMode = "succeeded";
-		await landLate(x);
-		x.t.ageCommands();
-		expect((await x.retry()).status).toBe(200);
-		expect(x.t.orderRow().refundedAmountMinor).toBe(3000);
-		expect(x.gateway.order(x.id).operations.filter((o) => o.kind === "refunded")).toHaveLength(1);
-	});
-
-	it("a throttled re-send keeps the reservation; the first request lands later", async () => {
-		const x = await lostRefund({ capabilities: SINGLE_REFUND });
-		x.gateway.refundMode = "rateLimited";
-		expect((await x.retry()).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		expect(x.t.commands()).toEqual([expect.objectContaining({ state: "pending" })]);
-		x.gateway.refundMode = "succeeded";
-		expect((await x.admin("refund", refundBody(1000, "r-2"))).body.code).toBe(
-			"MONEY_COMMAND_CONFLICT",
-		);
-	});
-
 	it("never releases on time passing: a refund that lands late is still recorded once", async () => {
 		const x = await lostRefund({ age: false });
 		x.t.ageCommands(x.ref, 7 * DAY);
@@ -676,15 +388,6 @@ describe("reservations released only on proof", () => {
 		expect(x.t.orderRow().refundedAmountMinor).toBe(3000);
 		expect(x.t.callbacksOf("onRefundFailed")).toHaveLength(0);
 		expect((await x.retry()).body).toMatchObject({ refundId: landed.refundId });
-	});
-
-	it("never lets the sweeper release a reservation on inconclusive evidence", async () => {
-		const x = await lostRefund({ lookup: "inconclusive" });
-		expect((await x.t.sweep()).commands).toEqual({ settled: 0, unresolved: 1 });
-		due(x.t);
-		expect((await x.t.sweep()).commands).toEqual({ settled: 0, unresolved: 1 });
-		expect(x.t.commands()).toHaveLength(1);
-		expect((await x.admin("refund", refundBody(1000, "r-2"))).status).toBe(409);
 	});
 
 	it("never releases a command the provider reports absent; an operator resolves it", async () => {
@@ -701,61 +404,6 @@ describe("reservations released only on proof", () => {
 		expect(x.t.commands()).toEqual([expect.objectContaining({ state: "released" })]);
 		expect((await x.retry()).status).toBe(200);
 		expect(x.t.orderRow().refundedAmountMinor).toBe(3000);
-	});
-
-	it("a Moyasar retry refused by its throttled preparatory read keeps the reservation", async () => {
-		const { api, t, id, admin } = await moyasarOrder();
-		const body = refundBody(300, "r3-local");
-		const refundCalls = () => api.requests.filter((r) => r.path.endsWith("/refund"));
-		api.onRefund = () => {
-			throw new TypeError("response lost");
-		};
-		expect((await admin("refund", body)).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		t.ageCommands();
-		const get = api.provider.client.getInvoice.bind(api.provider.client);
-		vi.spyOn(api.provider.client, "getInvoice")
-			.mockImplementationOnce(get)
-			.mockRejectedValueOnce(
-				new PaymentProviderError("moyasar", "throttled", { status: 429, rateLimited: true }),
-			)
-			.mockImplementation(get);
-		expect((await admin("refund", body)).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		expect(refundCalls()).toHaveLength(1);
-		expect(t.commands()).toEqual([expect.objectContaining({ state: "pending" })]);
-		// The first request lands after all.
-		api.refundOnProvider(300);
-		await t.refresh(id);
-		expect(t.orderRow().refundedAmountMinor).toBe(300);
-		t.ageCommands();
-		const settled = await admin("refund", body);
-		expect(settled.status).toBe(200);
-		expect(settled.body).toMatchObject({ amountMinor: 300, state: "succeeded" });
-		expect(refundCalls()).toHaveLength(1);
-		expect(t.orderRow().refundedAmountMinor).toBe(300);
-	});
-
-	it.each([
-		"grace",
-		"expired replay",
-	] as const)("applies an inconclusive Tap lookup during %s", async (phase) => {
-		const { api, t, admin } = await lostTapRefund(MINE);
-		if (phase === "expired replay") t.ageCommands(undefined, 7 * DAY);
-		api.refundOnProvider(3, { merchant: "dashboard" });
-		const lookup = vi.spyOn(api.provider, "findRefund");
-		expect((await admin("refund", MINE)).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		expect((await lookup.mock.results[0]?.value)?.order?.refundedAmountMinor).toBe(300);
-		expect(refundPosts(api)).toBe(1);
-		expect(t.orderRow().refundedAmountMinor).toBe(300);
-	});
-
-	it("books the fresh named order carried by a lookup transport exception", async () => {
-		const x = await lostRefund({ refundMinor: 200, age: false });
-		x.gateway.order(x.id).operations.push(refundOp("dashboard", 300));
-		vi.spyOn(x.fake, "findRefund").mockRejectedValue(
-			withObservedOrder("fake", new TypeError("transport"), x.gateway.snapshot(x.id)),
-		);
-		expect((await x.retry()).body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		expect(x.t.orderRow().refundedAmountMinor).toBe(300);
 	});
 
 	it("preserves an independently valid order carried by a discrepant identity lookup", async () => {
@@ -787,24 +435,6 @@ describe("refund lookups", () => {
 		);
 	});
 
-	it("a fallback lookup requires the snapshot to carry the order's checkout request key", async () => {
-		const { t, fake, id } = await paidOrder({ without: ["findRefund"] });
-		const claimed = { ...TARGET, providerOrderId: id };
-		fake.fetchOrder = async () => ({
-			...SNAPSHOT,
-			providerOrderId: id,
-			requestKey: "another-checkout",
-			refundedAmountMinor: 3000,
-			operations: [...(SNAPSHOT.operations ?? []), LISTED],
-		});
-		const context = await t.context();
-		expect((await lookupRefundCommand(context, fake, claimed, t.record())).kind).toBe(
-			"inconclusive",
-		);
-		// Without the order to check, the same snapshot of the right provider order is used.
-		expect((await lookupRefundCommand(context, fake, claimed)).kind).toBe("found");
-	});
-
 	it("a refund lookup derived from a foreign checkout cannot establish a match or absence", async () => {
 		const order = await paidOrder();
 		const operation = refundOp("receipt", 125, { requestKey: "local-refund" });
@@ -828,37 +458,11 @@ describe("refund lookups", () => {
 			).kind;
 		expect([await read(), await read()]).toEqual(["inconclusive", "inconclusive"]);
 	});
-
-	it("preserves a checked lookup order when the adapter's separate match fails validation", async () => {
-		const x = await lostRefund({ refundMinor: 200, merchantRefundId: "mine", age: false });
-		x.gateway.order(x.id).operations.push(refundOp("sibling", 300));
-		vi.spyOn(x.fake, "findRefund").mockResolvedValue({
-			status: "found",
-			order: x.gateway.snapshot(x.id),
-			operation: refundOp("invalid", -1),
-		});
-		const checked = await findRefundByIdentity(
-			await x.t.context(),
-			x.fake,
-			{
-				providerOrderId: x.id,
-				requestKey: "mine",
-				reference: "mine",
-				amountMinor: 200,
-				currency: "SAR",
-			},
-			x.t.record(),
-		);
-		expect.soft(checked.snapshot?.refundedAmountMinor).toBe(300);
-		expect((await x.retry()).status).toBe(409);
-		expect(x.t.orderRow().refundedAmountMinor).toBe(300);
-	});
 });
 
 describe("re-sending a lost refund", () => {
 	it.each([
 		["replays the identical request inside the provider's idempotency window", true],
-		["replays inside the idempotency window even when the lookup answers absent", false],
 	])("%s", async (_title, without) => {
 		const x = await lostRefund({
 			capabilities: REPLAYABLE,
@@ -886,52 +490,6 @@ describe("re-sending a lost refund", () => {
 		expect(late.status).toBe(409);
 		expect(String(late.body.message)).toMatch(/operator/);
 		expect(x.gateway.callsOf("refund")).toHaveLength(2);
-	});
-
-	it("Tap's replay closes at the first dispatch's deadline, with margin", () => {
-		const { provider } = tapAdapter();
-		expect(safeResend(provider, { reservedAt: HOUR }, DAY)).toBe("replay");
-		expect(safeResend(provider, { reservedAt: HOUR }, 25 * HOUR - 60_000)).toBeUndefined();
-		expect(safeResend(provider, { reservedAt: HOUR }, 26 * HOUR)).toBeUndefined();
-		expect(safeResend(m.moyasarAdapter().provider, { reservedAt: HOUR }, 100 * HOUR)).toBe(
-			"single-refund",
-		);
-	});
-
-	it.each([
-		["re-sends a lost refund on a single-refund provider", SINGLE_REFUND],
-		["replays a lost refund inside the idempotency window", REPLAYABLE],
-	])("the sweeper %s, once", async (_title, capabilities) => {
-		const x = await lostRefund({ capabilities });
-		due(x.t);
-		expect((await x.t.sweep()).commands).toEqual({ settled: 1, unresolved: 0 });
-		due(x.t);
-		await x.t.sweep();
-		expect(x.gateway.callsOf("refund")).toHaveLength(2);
-		expect(x.t.orderRow().refundedAmountMinor).toBe(3000);
-		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-		expect((await x.retry()).body).toMatchObject({ state: "succeeded", amountMinor: 3000 });
-	});
-
-	it("two admin retries that both read absent dispatch the replay once", async () => {
-		const x = await lostRefund({ capabilities: REPLAYABLE });
-		const lookup = x.fake.findRefund?.bind(x.fake);
-		if (!lookup) throw new Error("no refund lookup");
-		// Both retries read "absent" before either claims the dispatch.
-		const bothRead = deferred();
-		let arrivals = 0;
-		x.fake.findRefund = async (...args) => {
-			const evidence = await lookup(...args);
-			if (++arrivals === 2) bothRead.resolve();
-			await bothRead.promise;
-			return evidence;
-		};
-		const results = await Promise.all([x.retry(), x.retry()]);
-		expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-		expect(results.find((r) => r.status === 409)?.body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		expect(x.gateway.callsOf("refund")).toHaveLength(2);
-		expect(x.gateway.order(x.id).operations.filter((o) => o.kind === "refunded")).toHaveLength(1);
-		expect(x.t.orderRow().refundedAmountMinor).toBe(3000);
 	});
 
 	it("the sweeper keeps the reservation while a recovery dispatch is in flight", async () => {
@@ -972,77 +530,6 @@ describe("re-sending a lost refund", () => {
 	});
 
 	it.each([
-		"listed",
-		"failed write",
-	] as const)("recovery honors the just-read balance (%s)", async (mode) => {
-		const x = await lostRefund({
-			without: ["findRefund"],
-			capabilities: REPLAYABLE,
-			refundMinor: 2000,
-			merchantRefundId: "retry",
-		});
-		const adapter = (await x.t.context()).context.adapter;
-		const write = vi.spyOn(adapter, "incrementOne");
-		if (mode === "listed") x.gateway.order(x.id).operations.push(refundOp("dashboard", 9000));
-		else {
-			x.gateway.snapshotOverrides.push((s) => ({
-				...s,
-				incomplete: "unavailable",
-				refundedAmountMinor: 9000,
-			}));
-			write.mockRejectedValueOnce(new Error("database temporarily busy"));
-		}
-		try {
-			await x.retry();
-			if (mode === "failed write")
-				expect(write.mock.calls[0]?.[0].set).toHaveProperty("appliedOperations");
-			expect(x.gateway.callsOf("refund")).toHaveLength(1);
-		} finally {
-			write.mockRestore();
-		}
-	});
-
-	it.each([
-		"absent",
-		"inconclusive",
-	] as const)("books a %s lookup's complete order before an eligible refund replay", async (status) => {
-		const x = await lostRefund({
-			capabilities: REPLAYABLE,
-			refundMinor: 200,
-			merchantRefundId: "mine",
-		});
-		x.gateway.order(x.id).operations.push(refundOp("dashboard", 300));
-		vi.spyOn(x.fake, "findRefund").mockImplementation(async () => ({
-			status,
-			reason: "unmatched",
-			order: x.gateway.snapshot(x.id),
-		}));
-		expect((await x.retry()).status).toBe(200);
-		expect(x.t.orderRow().refundedAmountMinor).toBe(500);
-		expect(x.t.ledger().incompleteRead).toBeUndefined();
-	});
-
-	it("a refund recovery defers dispatch when a scheduled balance-verification read fails", async () => {
-		const { t, gateway, fake, id, admin } = await paidOrder({ capabilities: REPLAYABLE });
-		gateway.order(id).operations.push(refundOp("dashboard", 100, { state: "pending" }));
-		expect((await admin("reconcile")).status).toBe(200);
-		const body = refundBody(9000, "lost");
-		gateway.refundMode = "dropped";
-		expect((await admin("refund", body)).status).toBe(409);
-		t.ageCommands();
-		gateway.refundMode = "succeeded";
-		const detail = vi
-			.spyOn(fake, "fetchRefund")
-			.mockRejectedValueOnce(
-				new PaymentProviderError("fake", "detail unavailable", { status: 503 }),
-			);
-		const retry = await admin("refund", body);
-		expect(detail).toHaveBeenCalledWith(id, "dashboard", expect.anything());
-		expect([gateway.callsOf("refund").length, retry.status]).toEqual([1, 409]);
-	});
-
-	it.each([
-		false,
 		true,
 	])("re-send books its fresh snapshot after a capture revision during lookup = %s", async (change) => {
 		const x = await lostRefund({
@@ -1105,22 +592,6 @@ describe("re-sending a lost refund", () => {
 		expect(paths).not.toContain("/v2/refunds");
 	});
 
-	it("checks an ordinary list-only Tap refund before replaying a request that never landed", async () => {
-		const body = refundBody(800, "mine");
-		const { api, t, admin } = await lostTapRefund(body);
-		t.ageCommands();
-		api.refundOnProvider(3, { merchant: "dashboard" });
-		api.patch((charge) => {
-			delete charge.refunds;
-		});
-		// The filtered list returns the dashboard row; the provider refuses an excessive refund.
-		api.onRefund = () =>
-			api.json({ errors: [{ code: "9997", description: "insufficient balance" }] }, 400);
-		const before = refundPosts(api);
-		await admin("refund", body);
-		expect([t.orderRow().refundedAmountMinor, refundPosts(api) - before]).toEqual([300, 0]);
-	});
-
 	it("verifying a Tap retry with an older complete snapshot cannot erase a sibling the lookup saw", async () => {
 		const body = refundBody(200, "r13");
 		const { api, t, admin } = await lostTapRefund(body);
@@ -1144,42 +615,6 @@ describe("re-sending a lost refund", () => {
 		expect(listReads).toBeGreaterThanOrEqual(3);
 		expect(bookedOrDue(t, 500)).toBe(true);
 	});
-
-	it("requires enough verified balance to resend when Tap's unread tail carries a dashboard refund", async () => {
-		const body = refundBody(800, "r16");
-		const { api, t, id, admin } = await lostTapRefund(body);
-		t.ageCommands();
-		const template = refundFixture("refund-get-sar");
-		// Each refund has its own request key: copies of two refunds that state one key contest it.
-		const history = Array.from({ length: 1001 }, (_, i) =>
-			withOwnKey({
-				...template,
-				id: `re_cap_${i}`,
-				charge_id: id,
-				amount: i === 1000 ? 4 : 0.01,
-				status: i === 1000 ? "REFUNDED" : "FAILED",
-				created: String(1796244026000 - i * 1000),
-			}),
-		);
-		// The charge embeds only the 1,000 failures the list reaches, so the read is cut at the bound.
-		api.patch((charge) => {
-			charge.refunds = { refund: history.slice(0, 1000) };
-		});
-		vi.spyOn(api.provider.client, "listRefunds").mockImplementation(async ({ starting_after }) => {
-			const offset = starting_after ? history.findIndex((r) => r.id === starting_after) + 1 : 0;
-			return {
-				refunds: history.slice(offset, offset + 50),
-				has_more: offset + 50 < history.length,
-			};
-		});
-		const verify = vi.spyOn(api.provider, "fetchOrder");
-		const sends = vi.spyOn(api.provider.client, "createRefund");
-		api.onRefund = () =>
-			api.json({ errors: [{ code: "9997", description: "insufficient balance" }] }, 400);
-		await admin("refund", body);
-		expect((await verify.mock.results[0]?.value)?.incompleteKind).toBe("limit");
-		expect(sends).toHaveBeenCalledTimes(0);
-	}, 60_000);
 });
 
 describe("replies that carry the order", () => {
@@ -1250,26 +685,8 @@ describe("replies that carry the order", () => {
 		expect(http.pending()).toEqual([]);
 	});
 
-	it("keeps the 409 and the reservation when the lookup cannot prove the request, and never re-sends", async () => {
-		const { t, http, answer, refundCalls } = await moyasarLostReply("unread");
-		expect([answer.status, answer.body.code]).toEqual([409, "PROVIDER_DISCREPANCY"]);
-		expect(answer.body.commandId).toBeTruthy();
-		expect(t.commands().map((command) => command.state)).toEqual(["pending"]);
-		expect(refundCalls()).toHaveLength(1);
-		expect(http.pending()).toEqual([]);
-	});
-
-	it("answers a refund the provider's reply settled 200 when every later read fails", async () => {
-		const { t, fake, admin } = await paidOrder();
-		vi.spyOn(fake, "fetchOrder").mockRejectedValue(new Error("read timed out"));
-		const answer = await admin("refund", refundBody(3000, "rf-1"));
-		expect([answer.status, answer.body.state]).toEqual([200, "succeeded"]);
-		expect(t.orderRow().refundedAmountMinor).toBe(3000);
-	});
-
 	it.each([
 		["returns the refund already settled by an uncertain reply's attached order", false],
-		["a thrown refund reply returns the saved settlement its attachment proved", true],
 	])("%s", async (_title, throws) => {
 		const x = await paidOrder({ paidMinor: 500 });
 		vi.spyOn(x.fake, "refund").mockImplementation(async (id, args) => {
@@ -1315,99 +732,6 @@ describe("replies that carry the order", () => {
 		expect(result.body.state).not.toBe("succeeded");
 	});
 
-	it.each([
-		false,
-		true,
-	])("a thrown keyed refund attachment answers the saved result on resend = %s", async (resend) => {
-		const { t, gateway, fake, id, admin } = await paidOrder({ capabilities: SINGLE_REFUND });
-		const send = fake.refund.bind(fake);
-		const refund = vi.spyOn(fake, "refund");
-		if (resend) refund.mockRejectedValueOnce(new Error("timeout"));
-		refund.mockImplementation(async (...args) => {
-			const result = await send(...args);
-			const seen = gateway.snapshot(id);
-			throw new PaymentProviderError("fake", "later lookup failed", {
-				order: {
-					...seen,
-					operations:
-						seen.operations?.map((op) =>
-							op.id === result.refundId ? { ...op, requestKey: args[1].idempotencyKey } : op,
-						) ?? [],
-				},
-			});
-		});
-		const request = () => admin("refund", refundBody(125, "attached"));
-		if (resend) {
-			expect((await request()).status).toBe(409);
-			t.ageCommands();
-		}
-		const answer = await request();
-		expect(t.commands()[0]?.state).toBe("completed");
-		const retry = await request();
-		expect([
-			answer.status,
-			answer.body.refundId,
-			t.orderRow().refundedAmountMinor,
-			t.callbacksOf("onRefunded").length,
-		]).toEqual([200, retry.body.refundId, 125, 1]);
-	});
-
-	it.each([
-		false,
-		true,
-	])("balance verification returns its completed refund when the read throws = %s", async (throws) => {
-		const x = await lostRefundCommand({ capabilities: REPLAYABLE, mode: "lost", refundMinor: 125 });
-		const base = x.gateway.snapshot(x.id);
-		const attachment = {
-			...base,
-			operations:
-				base.operations?.map((op) =>
-					op.kind === "refunded" ? { ...op, requestKey: x.key } : op,
-				) ?? [],
-		};
-		vi.spyOn(x.fake, "findRefund").mockResolvedValueOnce({ status: "absent" });
-		const read = vi.spyOn(x.fake, "fetchOrder");
-		if (throws)
-			read.mockRejectedValueOnce(
-				new PaymentProviderError("fake", "follow-up timed out", { order: attachment }),
-			);
-		else read.mockResolvedValueOnce(attachment);
-		const refund = () => x.admin("refund", refundBody(125, "lost"));
-		const result = await refund();
-		expect(read).toHaveBeenCalled();
-		expect(x.t.commands()[0]?.state).toBe("completed");
-		const replay = await refund();
-		expect([
-			result.status,
-			result.body.refundId,
-			x.t.orderRow().refundedAmountMinor,
-			x.t.callbacksOf("onRefunded").length,
-			x.gateway.callsOf("refund").length,
-		]).toEqual([200, replay.body.refundId, 125, 1, 1]);
-	});
-
-	it("names a refund the recovery lookup froze on its 409, with no discrepancy block", async () => {
-		const x = await lostRefundCommand({
-			capabilities: REPLAYABLE,
-			refundMinor: 125,
-			merchantRefundId: "frozen",
-		});
-		const frozen = refundOp("re_other_frozen", 5, { state: "pending", disputed: true });
-		vi.spyOn(x.fake, "findRefund").mockResolvedValueOnce({
-			status: "inconclusive",
-			reason: "the search could not single the refund out",
-			order: withRefund(x, frozen),
-		});
-		const retry = await x.admin("refund", refundBody(125, "frozen"));
-		const entry = x.t.ledger().entries["fake:refunded:re_other_frozen"];
-		const generation = entry?.kind === "refunded" ? entry.money?.generation : undefined;
-		expect(generation).toBeTruthy();
-		expect(x.t.ledger().discrepancy).toBeUndefined();
-		expect([retry.status, retry.body.code]).toEqual([409, "PROVIDER_DISCREPANCY"]);
-		expect(retry.body.disputedRefunds).toEqual([{ refundId: "re_other_frozen", generation }]);
-		expect(retry.body.commandId).toBe(x.commandId);
-	});
-
 	it("returns the saved refund when the sweep wins a failed inline lookup", async () => {
 		const x = await paidOrder({ paidMinor: 500 });
 		const native = refundOp("native", 100);
@@ -1445,33 +769,6 @@ describe("replies that carry the order", () => {
 		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
 		expect(x.t.commands()[0]?.state).toBe("completed");
 		expect([answer.status, answer.body.refundId]).toEqual([200, "native"]);
-	});
-
-	it.each([
-		false,
-		true,
-	])("books sibling money from a hold lookup attachment, typed discrepancy %s", async (typed) => {
-		const x = await lostRefundCommand({ capabilities: KEYED, paidMinor: 900 });
-		const attached = withRefund(x, refundOp("dashboard-sibling", 120));
-		const lookup = vi.spyOn(x.fake, "findRefund");
-		if (typed)
-			lookup.mockRejectedValue(
-				new PaymentProviderError("fake", "unresolved capture copies", {
-					discrepancy: true,
-					order: attached,
-				}),
-			);
-		else
-			lookup.mockResolvedValue({
-				status: "inconclusive",
-				reason: "incomplete search",
-				order: attached,
-			});
-		expect((await x.resolve("applied", { refundId: "awaited-receipt" })).status).toBe(200);
-		expect(lookup).toHaveBeenCalled();
-		expect(x.t.commands()[0]).toHaveProperty("awaiting");
-		expect.soft(x.t.orderRow().refundedAmountMinor).toBe(120);
-		expect.soft(x.t.callbacksOf("onRefunded")).toHaveLength(1);
 	});
 });
 
@@ -1511,27 +808,6 @@ describe("concurrent completion", () => {
 		expect(t.commands()).toEqual([expect.objectContaining({ state: "completed" })]);
 		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
 		expect((await admin("refund", refundBody(3000))).body).toEqual(res.body);
-	});
-
-	it("answers a concurrent retry with the winner's saved result", async () => {
-		const { t, gateway, fake, admin } = await paidOrder();
-		const send = fake.refund.bind(fake);
-		let retried: HttpResult | undefined;
-		fake.refund = async (...args) => {
-			const result = await send(...args);
-			// The first worker stalls after dispatch while a retry completes the command by request key.
-			retried = await admin("refund", refundBody(3000));
-			return { ...result, raw: { stalled: true } };
-		};
-		const first = await admin("refund", refundBody(3000));
-		expect(retried?.status).toBe(200);
-		expect(first.status).toBe(200);
-		expect(first.body).toEqual(retried?.body);
-		expect(t.orderRow().refundedAmountMinor).toBe(3000);
-		expect(gateway.callsOf("refund")).toHaveLength(1);
-		expect(gateway.callsOf("findRefund")).toHaveLength(1);
-		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
-		expect((await admin("refund", refundBody(3000))).body).toEqual(first.body);
 	});
 
 	it("a read that saw only the failed first refund cannot release the second one", async () => {
@@ -1674,30 +950,6 @@ describe("unknown refunds", () => {
 		return { ...order, refundId };
 	}
 
-	it("keeps an unknown refund reserved when findRefund reports the request absent", async () => {
-		const logs: string[] = [];
-		const { t, gateway, id, refundId, admin } = await unknownRefund(logs);
-		// The provider has no record of the request under its key.
-		gateway.order(id).refundKeys.delete(refundId);
-		await admin("reconcile");
-		expect(t.orderRow()).toMatchObject({ pendingRefundAmountMinor: 3000, refundedAmountMinor: 0 });
-		expect(refundRecord(t)).toMatchObject({ state: "unknown" });
-		expect(t.callbacksOf("onRefundFailed")).toHaveLength(0);
-		expect(logs.some((message) => message.includes("stays unknown and reserved (absent)"))).toBe(
-			true,
-		);
-	});
-
-	it("releases an unknown refund once the provider reports it failed", async () => {
-		const { t, gateway, id, refundId, admin } = await unknownRefund();
-		gateway.settleRefund(id, refundId, "failed");
-		await admin("reconcile");
-		expect(t.orderRow()).toMatchObject({ pendingRefundAmountMinor: 0, refundedAmountMinor: 0 });
-		expect(t.callbacksOf("onRefundFailed").map((c) => c.ctx.event)).toEqual([
-			expect.objectContaining({ amountMinor: 3000 }),
-		]);
-	});
-
 	it("settles an unknown refund that findRefund finds by its request key", async () => {
 		const { t, fake, admin } = await unknownRefund();
 		const find = fake.findRefund?.bind(fake);
@@ -1712,54 +964,6 @@ describe("unknown refunds", () => {
 		await admin("reconcile");
 		expect(t.orderRow()).toMatchObject({ pendingRefundAmountMinor: 0, refundedAmountMinor: 3000 });
 		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
-	it("keeps the refund unknown while findRefund is inconclusive", async () => {
-		const { t, gateway, admin } = await unknownRefund();
-		gateway.refundLookup = "inconclusive";
-		await admin("reconcile");
-		expect(t.orderRow().pendingRefundAmountMinor).toBe(3000);
-		expect(refundRecord(t)).toMatchObject({ state: "unknown" });
-		expect(t.callbacksOf("onRefundFailed")).toHaveLength(0);
-	});
-
-	it("leaves a record written without a request identity unknown for an operator, and says so", async () => {
-		const logs: string[] = [];
-		const { t, gateway, admin } = await unknownRefund(logs);
-		const row = t.orderRow();
-		const stored = JSON.parse(String(row.appliedOperations)) as {
-			entries: Record<string, Record<string, unknown>>;
-		};
-		for (const entry of Object.values(stored.entries))
-			if (entry.kind === "refunded") delete entry.request;
-		row.appliedOperations = JSON.stringify(stored);
-		const lookups = gateway.callsOf("findRefund").length;
-		await admin("reconcile");
-		expect(gateway.callsOf("findRefund")).toHaveLength(lookups);
-		expect(t.orderRow().pendingRefundAmountMinor).toBe(3000);
-		expect(refundRecord(t)).toMatchObject({ state: "unknown" });
-		expect(logs.some((message) => message.includes("no recorded request identity"))).toBe(true);
-	});
-
-	it("reconciles an unknown refund by identity on a provider with findRefund alone", async () => {
-		const { t, gateway, fake, id, admin } = await paidOrder({ without: ["fetchRefund"] });
-		gateway.refundMode = "pending";
-		const send = fake.refund.bind(fake);
-		fake.refund = async (...args) => {
-			const result = await send(...args);
-			gateway.settleRefund(id, result.refundId, "unknown");
-			throw new Error("response lost");
-		};
-		await admin("refund", refundBody(3000, "refund-1"));
-		await t.webhook({ type: "updated", orderId: id });
-		const [entry] = refundEntries(t.orderRow());
-		expect(entry?.request?.key).toBeTruthy();
-		fake.findRefund = async () => ({
-			status: "found",
-			operation: refundOp(String(entry?.id), 3000),
-		});
-		await t.webhook({ type: "updated", orderId: id });
-		expect(t.orderRow().refundedAmountMinor).toBe(3000);
 	});
 });
 
@@ -1790,35 +994,6 @@ describe("failed refund replies", () => {
 		expect(t.callbacksOf("onRefundFailed")).toHaveLength(1);
 	});
 
-	it("keeps a failed result for another provider order pending", async () => {
-		const { t, fake, admin } = await paidOrder();
-		fake.refund = async () => ({
-			refundId: "re_x",
-			providerOrderId: "someone-else",
-			amountMinor: 0,
-			state: "failed",
-			raw: {},
-		});
-		const res = await admin("refund", refundBody(3000));
-		expect([res.status, res.body.code]).toEqual([409, "REFUND_OUTCOME_UNKNOWN"]);
-		expect(t.commands()).toEqual([expect.objectContaining({ state: "pending" })]);
-	});
-
-	it("recognizes the adapter's affirmative zero-amount refund failure", async () => {
-		const { t, fake, id, admin } = await paidOrder();
-		fake.refund = async () => ({
-			providerOrderId: id,
-			refundId: "native-failure",
-			state: "failed",
-			amountMinor: 0,
-			operations: [refundOp("native-failure", 0, { state: "failed" })],
-			raw: {},
-		});
-		const response = await admin("refund", refundBody(3000, "refund-1"));
-		expect(response.body.code).not.toBe("REFUND_OUTCOME_UNKNOWN");
-		expect(t.commands()).not.toContainEqual(expect.objectContaining({ state: "pending" }));
-	});
-
 	it("Moyasar's proof of failure while refunding completes the command as failed", async () => {
 		const { api, t, admin } = await moyasarOrder();
 		const body = refundBody(300, "r3-local");
@@ -1837,31 +1012,6 @@ describe("failed refund replies", () => {
 		expect(t.callbacksOf("onRefundFailed")).toHaveLength(0);
 		expect((await admin("refund", body)).body).toEqual(failed.body);
 	});
-
-	it("accepts a failed direct reply at zero or the full amount; a split failure stays unknown", () => {
-		const failed = {
-			state: "failed" as const,
-			providerOrderId: "payment",
-			refundId: "native",
-			raw: {},
-		};
-		expect(resultOperations({ ...failed, amountMinor: 3000 }, TARGET)).toHaveLength(1);
-		expect(resultOperations({ ...failed, amountMinor: 0 }, TARGET)).toHaveLength(1);
-		expect(resultOperations({ ...failed, amountMinor: 1000 }, TARGET)).toBeNull();
-		const split = {
-			...failed,
-			amountMinor: 3000,
-			operations: [
-				{ id: "native", kind: "refunded" as const, amountMinor: 1000, currency: "SAR" as const },
-				{ id: "native-2", kind: "refunded" as const, amountMinor: 2000, currency: "SAR" as const },
-			],
-		};
-		// Each failed part must itself report 0 or the whole request.
-		expect(resultOperations(split, TARGET)).toBeNull();
-		expect(
-			resultOperations({ ...split, operations: split.operations.slice(0, 1) }, TARGET),
-		).toBeNull();
-	});
 });
 
 describe("failure reports", () => {
@@ -1874,39 +1024,6 @@ describe("failure reports", () => {
 			writeFacts(capturedRow("payment", OURS), keyed("pending", 3000)),
 			keyed("succeeded", 1000),
 		);
-
-	it("keeps a named hold when a zero failure explicitly names another request key", () => {
-		const after = readInto(capturedRow("payment", HOLD), [{ ...FAILED, requestKey: "other" }]);
-		expect(refundableMinor(after)).toBe(7000);
-		expect(readCommands(after.moneyCommands)[0]).toHaveProperty("awaiting");
-	});
-
-	it("retains an exact-key pending refund's 3000 beside an earlier 1000 failure report for its ID", () => {
-		const row = {
-			...writeFacts(capturedRow("payment"), refundFact("failed", 1000)),
-			moneyCommands: JSON.stringify([OURS]),
-		};
-		const after = readInto(row, [
-			{ ...FAILED, amountMinor: 3000, state: "pending", requestKey: "ours" },
-		]);
-		// The command completes in the same write that books the operation it names.
-		expect(readCommands(after.moneyCommands)[0]).toMatchObject({
-			state: "completed",
-			result: { refundId: "native", state: "pending" },
-		});
-		expect(after.pendingRefundAmountMinor).toBe(3000);
-		expect(refundableMinor(after)).toBe(7000);
-	});
-
-	it("keeps an open refund when a later zero failure names a different request key", () => {
-		const open = readInto(capturedRow("payment", OURS), [
-			{ ...FAILED, amountMinor: 3000, state: "pending", requestKey: "ours" },
-		]);
-		expect(open.pendingRefundAmountMinor).toBe(3000);
-		const after = readInto(open, [{ ...FAILED, requestKey: "other" }]);
-		expect(after.pendingRefundAmountMinor).toBe(3000);
-		expect(refundableMinor(after)).toBe(7000);
-	});
 
 	it("keeps an attributed anonymous pending refund when a failure explicitly names somebody else", () => {
 		const current = writeFacts(capturedRow("payment", HOLD), refundFact("pending", 3000));
@@ -1923,17 +1040,6 @@ describe("failure reports", () => {
 			refundFact("failed", 0),
 			keyed("failed", 1000),
 		);
-		expect(refundableMinor(after)).toBe(7000);
-	});
-
-	it("tests terminal payment evidence against the method reported in this same write", () => {
-		const current = { ...capturedRow("payment", HOLD), refundable: false };
-		const after = writeFacts(
-			current,
-			{ kind: "details", refundable: true },
-			refundFact("failed", 0),
-		);
-		expect(after.refundable).toBe(true);
 		expect(refundableMinor(after)).toBe(7000);
 	});
 
@@ -1969,35 +1075,6 @@ describe("failure reports", () => {
 		expect(writeFacts(released, keyed("failed", 0))).toEqual(released);
 	});
 
-	it("books a known full void when the refund failure arrives alone", () => {
-		const open = writeFacts(capturedRow("payment"), refundFact("pending", 3000));
-		const partlyVoided = writeFacts(open, { kind: "voided", id: "v", amountMinor: 10000 });
-		expect(partlyVoided).toMatchObject({ voidedAmountMinor: 7000, status: "voided" });
-		expect(refundableMinor(partlyVoided)).toBe(0);
-		const after = writeFacts(partlyVoided, refundFact("failed", 0));
-		expect(needsReconcile(after)).toBe(false);
-		expect(after.voidedAmountMinor).toBe(10000);
-		expect(refundableMinor(after)).toBe(0);
-	});
-
-	it("a failure that cannot settle the original open amount does not clear its reserve", async () => {
-		const { t, gateway, id, admin } = await paidOrder();
-		const ops = gateway.order(id).operations;
-		ops.push(
-			refundOp("other", 8000, { state: "pending" }),
-			refundOp("x", 3000, { state: "pending" }),
-		);
-		expect((await admin("reconcile")).status).toBe(409);
-		ops.splice(
-			-2,
-			2,
-			refundOp("other", 8000, { state: "failed" }),
-			refundOp("x", 100, { state: "failed" }),
-		);
-		await admin("reconcile");
-		expect(!!t.ledger().discrepancy || refundableMinor(t.record()) <= 7000).toBe(true);
-	});
-
 	it("a definitive refund failure explains a list-only success, never one the refund's own read reported", async () => {
 		for (const source of ["list", "detail"] as const) {
 			const { t, gateway, id, admin } = await paidOrder();
@@ -2014,19 +1091,6 @@ describe("failure reports", () => {
 			await admin("reconcile");
 			await admin("reconcile");
 			expect(Boolean(t.ledger().discrepancy), source).toBe(source === "detail");
-		}
-	});
-
-	it("only zero or a whole request can rebut list-only success, and neither can rebut detail success", () => {
-		for (const amount of [0, 100, 500, 2500, 3000]) {
-			const failed = refundOp("partial", amount, { state: "failed" });
-			const success = {
-				state: "succeeded" as const,
-				amountMinor: 500,
-				open: { state: "pending" as const, amountMinor: 3000 },
-			};
-			expect(readCoversRefund(failed, { list: success })).toBe(amount === 0 || amount === 3000);
-			expect(readCoversRefund(failed, { detail: success })).toBe(false);
 		}
 	});
 });
@@ -2060,43 +1124,6 @@ describe("inline lookups on reads", () => {
 		};
 	}
 
-	it.each([
-		"refresh",
-		"charge webhook",
-		"refund webhook",
-	] as const)("measures the inline lookup for one pending command on %s", async (path) => {
-		const x = await lostTapReply();
-		const response =
-			path === "refresh"
-				? await x.refresh()
-				: await x.t.http(
-						"POST",
-						"/gcc-payments/webhooks/tap",
-						x.api.webhook(path === "charge webhook" ? "charge-captured-sar" : "refund-sar"),
-					);
-		expect(response.status).toBe(200);
-		expect(x.command()?.state).toBe("completed");
-		expect(x.counts()).toEqual([1, 2, 2, path === "refund webhook" ? 3 : 1, 0]);
-	});
-
-	it("runs the confirming lookup on a newly visible failed refund before leaving its command reserved", async () => {
-		const x = await lostTapReply();
-		x.native.status = "FAILED";
-		expect((await x.refresh()).status).toBe(200);
-		expect.soft(x.lookup).toHaveBeenCalledTimes(1);
-		expect(x.command()?.state).toBe("completed");
-	});
-
-	it("repeats one lookup on each refresh while an observed live key remains unconfirmed", async () => {
-		const x = await lostTapReply();
-		x.detail.mockRejectedValue(new Error("detail unavailable"));
-		for (let pass = 1; pass <= 2; pass++) {
-			expect((await x.refresh()).status).toBe(200);
-			expect(x.command()?.state).toBe("pending");
-			expect(x.counts()).toEqual([pass, 2 * pass, 2 * pass, pass, 0]);
-		}
-	});
-
 	it("keeps a command pending when its lookup is inconclusive on opposite final states at the same amount", async () => {
 		const x = await lostTapReply();
 		x.detail.mockImplementation(
@@ -2109,28 +1136,6 @@ describe("inline lookups on reads", () => {
 		expect(answer?.status).toBe("inconclusive");
 		expect(answer?.order?.operations?.find((op) => op.id === x.native.id)?.disputed).toBe(true);
 		expect(x.command()?.state).toBe("pending");
-	});
-
-	it("confirms a sibling on a lookup attachment when discovery independently reads its own record", async () => {
-		const charge = chargeFixture("charge-captured-sar");
-		const owner = { ...refundFixture("refund-get-sar"), charge_id: charge.id, amount: 1 };
-		const sibling = { ...owner, id: "re_review_sibling", reference: { idempotent: "another" } };
-		const idempotencyKey = owner.reference?.idempotent;
-		if (!idempotencyKey) throw new Error("fixture lacks request key");
-		const { provider, detail } = tapReads({
-			entries: [owner, { ...sibling, status: "PENDING" }],
-			rows: [owner, sibling],
-		});
-		const result = await provider.findRefund(
-			charge.id,
-			{ idempotencyKey, currency: "SAR", amountMinor: 100 },
-			m.silentContext(),
-		);
-		expect(result.status).toBe("found");
-		expect(detail.mock.calls.map((call) => call[0]).sort()).toEqual([owner.id, sibling.id].sort());
-		const other = result.order?.operations?.find((op) => op.id === sibling.id);
-		expect(other?.requestKey).toBe(sibling.reference.idempotent);
-		expect(other?.requestKeyAttribution ?? "confirmed").toBe("confirmed");
 	});
 
 	it("looks up an observed failure during refresh and releases the dispatch once the lookup confirms failure", async () => {

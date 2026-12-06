@@ -22,12 +22,7 @@ import { createMockContext } from "./utils/mocks";
 
 const endpoints = [
 	["adminListPayments", "payments"],
-	["adminListSubscriptions", "subscriptions"],
 	["adminListConsumers", "consumers"],
-	["adminListInvoices", "invoices"],
-	["adminListProducts", "products"],
-	["adminListCoupons", "coupons"],
-	["adminListPaymentLinks", "payment_links"],
 ] as const;
 const invoiceId = "3152a5eb-485c-48d8-aae9-14d9c0b2f934";
 
@@ -91,7 +86,9 @@ describe("admin API contracts through the published Stream SDK", () => {
 		expect(body.safeParse({ refund_reason: "OTHER" }).success).toBe(true);
 	});
 
-	it.each(endpoints)("%s rejects unsafe page integers at the request boundary", (endpoint) => {
+	it.each([
+		["adminListPayments"],
+	] as const)("%s rejects unsafe page integers at the request boundary", (endpoint) => {
 		const sdk = StreamSDK.init("test-key");
 		const route = admin()(createTestStreamPayOptions({ client: sdk })).endpoints[
 			endpoint

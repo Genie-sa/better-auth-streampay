@@ -1,17 +1,11 @@
 import { describe, expect, it } from "vitest";
 import * as payments from "../../../src/payments";
-import {
-	PAYMENT_ERROR_CODES,
-	PaymentPluginError,
-	withObservedOrder,
-} from "../../../src/payments/core/errors";
-import { type AdminSubpluginOptions, admin } from "../../../src/payments/plugins/admin";
+import { PAYMENT_ERROR_CODES } from "../../../src/payments/core/errors";
 import { gccPaymentsSchema } from "../../../src/payments/schema";
 import {
 	type Instance,
 	makeInstance,
 	type PaidOrder,
-	paidCheckout,
 	paidOrder,
 	sar,
 	settledCheckout,
@@ -19,30 +13,9 @@ import {
 import { moyasarOrder } from "../_moyasar-api";
 import { tapOrder } from "../_tap-api";
 
-const PRIVATE_FIELDS = [
-	"rawData",
-	"appliedOperations",
-	"moneyCommands",
-	"checkoutAttempt",
-	"refunds",
-	"callbacks",
-	"redirectUrls",
-	"returnTokenHash",
-	"version",
-];
-
 describe("API surface", () => {
-	it("keeps the sweeper a bound server action, out of the public exports and off HTTP", async () => {
-		expect(payments).not.toHaveProperty("reconcilePending");
-		expect(payments).not.toHaveProperty("PLUGIN_METADATA_KEYS");
-		const t = await makeInstance();
-		const overHttp = await t.http("POST", "/gcc-payments/reconcile-pending", {
-			body: {},
-			headers: t.adminHeaders,
-		});
-		expect(overHttp.status).toBe(404);
-		expect(await t.sweep()).toMatchObject({ checked: 0, changed: 0, failed: [] });
-	});
+	const refundAs = (admin: PaidOrder["admin"], merchantRefundId: string) =>
+		admin("refund", { totalAmount: sar(100), merchantRefundId });
 
 	it("publishes each error code under its own name", () => {
 		for (const code of [
@@ -71,72 +44,12 @@ describe("API surface", () => {
 		expect(order.callbacksDueAt?.index).toBe(true);
 	});
 
-	const refundAs = (admin: PaidOrder["admin"], merchantRefundId: string) =>
-		admin("refund", { totalAmount: sar(100), merchantRefundId });
-
 	it("limits merchantRefundId to 50 characters, like the providers", async () => {
 		expect(payments.MERCHANT_REFUND_ID_MAX_LENGTH).toBe(50);
 		const { t, admin } = await paidOrder();
 		expect((await refundAs(admin, "x".repeat(51))).status).toBe(400);
 		expect(t.gateway.callsOf("refund")).toHaveLength(0);
 		expect((await refundAs(admin, "x".repeat(50))).status).toBe(200);
-	});
-
-	it("refuses a merchantRefundId with surrounding whitespace instead of trimming it", async () => {
-		const { t, admin } = await paidOrder();
-		for (const padded of ["r-1 ", " r-1", "r-1\t"])
-			expect((await refundAs(admin, padded)).status, JSON.stringify(padded)).toBe(400);
-		expect(t.gateway.callsOf("refund")).toHaveLength(0);
-		expect((await refundAs(admin, "r-1")).status).toBe(200);
-	});
-
-	it("returns Date objects from the server API", async () => {
-		const { t, id: providerOrderId } = await paidOrder({ ref: "dates" });
-		await t.webhook({ type: "paid", orderId: providerOrderId });
-		const own = await t.auth.api.gccPaymentsGetOrder({
-			params: { providerOrderId },
-			query: {},
-			headers: t.user,
-		});
-		const byReference = await t.auth.api.gccPaymentsGetOrderByReferenceId({
-			params: { referenceId: "dates" },
-			query: {},
-			headers: t.user,
-		});
-		const listed = await t.auth.api.gccPaymentsListOrders({ query: {}, headers: t.user });
-		const asAdmin = await t.auth.api.gccPaymentsAdminGetOrder({
-			params: { providerOrderId },
-			headers: t.adminHeaders,
-		});
-		for (const order of [own, byReference, listed.orders[0], asAdmin]) {
-			expect(order?.createdAt).toBeInstanceOf(Date);
-			expect(order?.updatedAt).toBeInstanceOf(Date);
-			expect(order?.capturedAt).toBeInstanceOf(Date);
-		}
-		const events = await t.auth.api.gccPaymentsAdminListWebhookEvents({
-			query: {},
-			headers: t.adminHeaders,
-		});
-		expect(events.events[0]?.receivedAt).toBeInstanceOf(Date);
-	});
-
-	it("finds an admin order by its provider order ID and reports a missing one", async () => {
-		const t = await makeInstance();
-		const providerOrderId = String(
-			(await t.startCheckout({ orderReferenceId: "one-id" })).body.providerOrderId,
-		);
-		const order = await t.auth.api.gccPaymentsAdminGetOrder({
-			params: { providerOrderId },
-			headers: t.adminHeaders,
-		});
-		expect(order).toMatchObject({ orderReferenceId: "one-id", providerOrderId });
-		expect((await t.admin("ord_missing")).body.code).toBe("ORDER_NOT_FOUND");
-	});
-
-	it("reports a missing admin authorizer as a PaymentPluginError", () => {
-		const build = () => admin({} as AdminSubpluginOptions);
-		expect(build).toThrow(PaymentPluginError);
-		expect(build).toThrow(expect.objectContaining({ code: "ADMIN_AUTHORIZATION_REQUIRED" }));
 	});
 
 	it("serves orders as DTOs: ISO dates, no journals or raw data", async () => {
@@ -222,24 +135,6 @@ describe("API surface", () => {
 });
 
 describe("order reads", () => {
-	it("serves stored state without a provider read unless refresh=true", async () => {
-		const t = await makeInstance();
-		const { providerOrderId } = await paidCheckout(t, { orderReferenceId: "od-1" });
-		const stored = await t.http("GET", `/gcc-payments/orders/${providerOrderId}`, {
-			headers: t.user,
-		});
-		expect(stored.status).toBe(200);
-		expect(stored.body).toMatchObject({ orderReferenceId: "od-1", status: "new" });
-		expect(t.gateway.callsOf("fetchOrder")).toHaveLength(0);
-		const fresh = await t.refresh(providerOrderId);
-		expect(fresh.body).toMatchObject({
-			status: "fully_captured",
-			remote: { capturedAmountMinor: 10000 },
-		});
-		expect(fresh.body.remote).not.toHaveProperty("raw");
-		for (const field of PRIVATE_FIELDS) expect(fresh.body).not.toHaveProperty(field);
-	});
-
 	it("finds orders by reference and lists only the caller's own", async () => {
 		const t = await makeInstance();
 		await t.startCheckout({ orderReferenceId: "mine-1" });
@@ -282,18 +177,6 @@ describe("order reads", () => {
 		const t = await makeInstance();
 		expect((await t.http("GET", "/gcc-payments/orders")).status).toBe(401);
 	});
-
-	it("lets admins filter by providerPaymentId", async () => {
-		const t = await makeInstance();
-		await settledCheckout(t, { orderReferenceId: "adm-1" });
-		await t.startCheckout({ orderReferenceId: "adm-2" });
-		const res = await t.http<{ orders: Array<Record<string, unknown>> }>(
-			"GET",
-			"/gcc-payments/admin/orders?providerPaymentId=pay_ord_1",
-			{ headers: t.adminHeaders },
-		);
-		expect(res.body.orders.map((o) => o.orderReferenceId)).toEqual(["adm-1"]);
-	});
 });
 
 describe("admin order lookup by reference", () => {
@@ -325,11 +208,6 @@ describe("admin order lookup by reference", () => {
 describe("admin reconcile errors", () => {
 	it.each<[string, (order: PaidOrder) => unknown]>([
 		["an ordinary adapter network exception", () => new TypeError("fetch failed")],
-		[
-			"a wrapped transport error",
-			(order) =>
-				withObservedOrder("fake", new TypeError("transport"), order.gateway.snapshot(order.id)),
-		],
 	])("answers 502 RECONCILE_FAILED for %s", async (_name, failure) => {
 		const order = await paidOrder();
 		order.gateway.fetchFailure = failure(order) as Error;

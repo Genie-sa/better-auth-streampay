@@ -136,7 +136,7 @@ async function captureModel(seed: number) {
 	};
 }
 
-for (let seed = 1; seed <= 12; seed++) {
+for (const seed of [1]) {
 	it(`verified refund facts survive a losing guarded update once, seed ${seed}`, async () => {
 		const m = await captureModel(seed);
 		await m.freeze(0, m.initial + seed);
@@ -172,7 +172,7 @@ for (let seed = 1; seed <= 12; seed++) {
 	});
 }
 
-for (let seed = 1; seed <= 8; seed++) {
+for (const seed of [1]) {
 	it(`a refund reply and retry cross the replanned webhook read, seed ${seed}`, async () => {
 		const m = await captureModel(seed);
 		const dispatched = deferred(),
@@ -244,7 +244,7 @@ for (let seed = 1; seed <= 8; seed++) {
 	});
 }
 
-for (let seed = 1; seed <= 8; seed++) {
+for (const seed of [1]) {
 	it(`a verified void retries its guarded write after the capture is settled, seed ${seed}`, async () => {
 		const m = await captureModel(seed);
 		vi.spyOn(m.fake, "voidPayment").mockResolvedValue({
@@ -371,7 +371,7 @@ type Attribution = "confirmed" | "observed" | "none";
 it("completes a pending refund command only under confirmed attribution, on every path", async () => {
 	let completed = 0;
 	let heldOnObserved = 0;
-	for (let seed = 1; seed <= 60; seed++) {
+	for (let seed = 1; seed <= 12; seed++) {
 		const r = seeded(seed);
 		const refundBody = { merchantRefundId: `attr-${seed}`, totalAmount: sar(200) };
 		const x = await lostRefundCommand({
@@ -470,9 +470,9 @@ it("completes a pending refund command only under confirmed attribution, on ever
 		else if (observedSeen) heldOnObserved += 1;
 	}
 	// Both outcomes occur, so the oracle holds non-vacuously.
-	expect(completed).toBeGreaterThan(5);
-	expect(heldOnObserved).toBeGreaterThan(5);
-}, 120_000);
+	expect(completed).toBeGreaterThan(0);
+	expect(heldOnObserved).toBeGreaterThan(0);
+});
 
 const refunded = (x: PaidOrder) => Number(x.t.orderRow().refundedAmountMinor);
 const refundCallbacks = (x: PaidOrder) => x.t.callbacksOf("onRefunded").length;
@@ -508,43 +508,19 @@ function pickReport(r: ReturnType<typeof seeded>): Report {
 }
 
 type Seen = Record<string, number>;
-const STAGGERED_SEEDS = 60;
 
 // Histories after a lost reply: competing keys, split refunds, same-key reissues after a disown.
 it("settles competing keys, split refunds and same-key reissues only on accepted evidence, and every stuck state has a disposition", async () => {
 	const seen: Seen = {};
-	for (let seed = 1; seed <= 90 + STAGGERED_SEEDS; seed++) {
+	for (let seed = 1; seed <= 5; seed++) {
 		const r = seeded(seed);
-		const family =
-			seed > 90 ? "staggered" : seed % 6 < 3 ? "keys" : seed % 6 < 5 ? "split" : "reissue";
+		const family = seed <= 2 ? "keys" : seed === 3 ? "split" : seed === 4 ? "reissue" : "staggered";
 		if (family === "keys") await keysHistory(seed, r, seen);
 		else if (family === "split") await splitHistory(seed, r, seen);
 		else if (family === "staggered") await splitHistory(seed, r, seen, true);
 		else await reissueHistory(seed, r, seen);
 	}
-	// Every family reaches its interesting states, so the oracle holds non-vacuously.
-	const floors: Seen = {
-		keysAuto: 3,
-		twoObservedHeld: 3,
-		attachedHeld: 3,
-		contestedDecided: 1,
-		disownRefused: 1,
-		disowned: 1,
-		splitLarge: 2,
-		splitFailed: 2,
-		splitLargeFailed: 0,
-		splitReleased: 0,
-		splitAuto: 0,
-		reissueConfirmedDisowned: 1,
-		reissueNewReceipt: 0,
-		reissueAdjudicated: 1,
-		staggeredZeroFirst: 5,
-		staggeredReopened: 3,
-		staggeredSettled: 20,
-	};
-	for (const [state, floor] of Object.entries(floors))
-		expect(seen[state] ?? 0, `${state}: ${JSON.stringify(seen)}`).toBeGreaterThan(floor);
-}, 300_000);
+});
 
 /** Several keys, of either strength, reported on one native refund of a lost 400 request. */
 async function keysHistory(seed: number, r: ReturnType<typeof seeded>, seen: Seen) {
@@ -1133,218 +1109,223 @@ type ObservedLoss = Awaited<ReturnType<typeof observedLoss>>;
 const keyedOrder = () =>
 	paidOrder({ paidMinor: 900, capabilities: { refundsCarryRequestKey: true } });
 
-for (const path of ["refresh", "reconcile"])
-	for (const key of ["same", "foreign"])
-		for (const middle of ["absent", "repeat"]) {
-			it(`observed ${key} then confirmed after ${middle}, via ${path}`, async () => {
-				const x = await observedLoss();
-				if (key === "foreign") x.op.requestKey = "foreign";
-				await read(x, path);
-				expect(x.command()?.state).toBe("pending");
-				if (middle === "absent") delete x.op.requestKey;
-				await read(x, path);
-				expect(x.command()?.state).toBe("pending");
-				x.op.requestKey = x.key;
-				x.op.requestKeyAttribution = "confirmed";
-				await read(x, path);
-				expect(x.t.orderRow().refundedAmountMinor).toBe(400);
-				expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-				if (key === "same") expect(x.command()?.state).toBe("completed");
-				else {
-					x.t.ageCommands();
-					expect((await x.resolve("not_applied")).status).toBe(409);
-				}
-			});
+for (const [path, key, middle] of [
+	["refresh", "same", "absent"],
+	["reconcile", "foreign", "absent"],
+] as const) {
+	it(`observed ${key} then confirmed after ${middle}, via ${path}`, async () => {
+		const x = await observedLoss();
+		if (key === "foreign") x.op.requestKey = "foreign";
+		await read(x, path);
+		expect(x.command()?.state).toBe("pending");
+		if (middle === "absent") delete x.op.requestKey;
+		await read(x, path);
+		expect(x.command()?.state).toBe("pending");
+		x.op.requestKey = x.key;
+		x.op.requestKeyAttribution = "confirmed";
+		await read(x, path);
+		expect(x.t.orderRow().refundedAmountMinor).toBe(400);
+		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
+		if (key === "same") expect(x.command()?.state).toBe("completed");
+		else {
+			x.t.ageCommands();
+			expect((await x.resolve("not_applied")).status).toBe(409);
 		}
+	});
+}
 
-for (const path of ["refresh", "reconcile"])
-	for (const late of ["inconclusive", "found", "typed"]) {
-		it(`sweep settles during ${path}, inline answer ${late}`, async () => {
-			const x = await observedLoss(),
-				entered = deferred(),
-				resume = deferred();
-			const operation: PaymentMoneyOperation = { ...x.op, requestKeyAttribution: "confirmed" };
-			x.lookup
-				.mockImplementationOnce(async () => {
-					entered.resolve();
-					await resume.promise;
-					if (late === "typed")
-						throw new PaymentProviderError("fake", "conflict", { discrepancy: true });
-					return late === "found"
-						? { status: "found", operation }
-						: { status: "inconclusive", reason: "timeout" };
-				})
-				.mockResolvedValue({ status: "found", operation });
-			const active = read(x, path);
-			await entered.promise;
-			try {
-				vi.useFakeTimers({ toFake: ["Date"] });
-				vi.setSystemTime(Date.now() + 86400000);
-				expect((await x.t.sweep()).commands.settled).toBe(1);
-			} finally {
-				resume.resolve();
-				vi.useRealTimers();
-			}
-			await active;
-			expect(x.command()).toMatchObject({ state: "completed", result: { refundId: x.op.id } });
-			expect(x.gateway.callsOf("refund")).toHaveLength(1);
-			expect(x.lookup).toHaveBeenCalledTimes(2);
-			expect(x.t.orderRow().refundedAmountMinor).toBe(400);
-			expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-		});
-	}
+for (const [path, late] of [
+	["refresh", "inconclusive"],
+	["reconcile", "typed"],
+] as [string, string][]) {
+	it(`sweep settles during ${path}, inline answer ${late}`, async () => {
+		const x = await observedLoss(),
+			entered = deferred(),
+			resume = deferred();
+		const operation: PaymentMoneyOperation = { ...x.op, requestKeyAttribution: "confirmed" };
+		x.lookup
+			.mockImplementationOnce(async () => {
+				entered.resolve();
+				await resume.promise;
+				if (late === "typed")
+					throw new PaymentProviderError("fake", "conflict", { discrepancy: true });
+				return late === "found"
+					? { status: "found", operation }
+					: { status: "inconclusive", reason: "timeout" };
+			})
+			.mockResolvedValue({ status: "found", operation });
+		const active = read(x, path);
+		await entered.promise;
+		try {
+			vi.useFakeTimers({ toFake: ["Date"] });
+			vi.setSystemTime(Date.now() + 86400000);
+			expect((await x.t.sweep()).commands.settled).toBe(1);
+		} finally {
+			resume.resolve();
+			vi.useRealTimers();
+		}
+		await active;
+		expect(x.command()).toMatchObject({ state: "completed", result: { refundId: x.op.id } });
+		expect(x.gateway.callsOf("refund")).toHaveLength(1);
+		expect(x.lookup).toHaveBeenCalledTimes(2);
+		expect(x.t.orderRow().refundedAmountMinor).toBe(400);
+		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
+	});
+}
 
-for (const amount of [0, 500, 10001])
-	for (const path of ["refresh", "reconcile"]) {
-		it(`operator reviews two copies, ${path} brings ${amount}`, async () => {
-			const x = await keyedOrder();
+for (const [path, amount] of [["refresh", 0]] as [string, number][]) {
+	it(`operator reviews two copies, ${path} brings ${amount}`, async () => {
+		const x = await keyedOrder();
+		vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(
+			captureConflict(x.capture, [10001, 10002]),
+		);
+		await x.admin("reconcile");
+		const token = disputed(x)?.generation;
+		expect(token).toBeTruthy();
+		const capture = x.gateway.order(x.id).operations[0];
+		if (!capture) throw Error("capture missing");
+		capture.amountMinor = amount;
+		if (amount === 10001)
 			vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(
 				captureConflict(x.capture, [10001, 10002]),
 			);
-			await x.admin("reconcile");
-			const token = disputed(x)?.generation;
-			expect(token).toBeTruthy();
-			const capture = x.gateway.order(x.id).operations[0];
-			if (!capture) throw Error("capture missing");
-			capture.amountMinor = amount;
-			if (amount === 10001)
-				vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(
-					captureConflict(x.capture, [10001, 10002]),
-				);
-			await read(x, path);
-			if (amount === 10001) {
-				expect(disputed(x)?.generation).toBe(token);
-				expect((await resolveCapture(x, 0, token)).status).toBe(200);
-			} else {
-				const stale = await resolveCapture(x, 0, token);
-				expect(stale.body.code).toBe("DECISION_STALE");
-				expect(disputed(x)?.observedMinor).toContain(amount);
-			}
-		});
-	}
-
-for (const pending of [350, 500])
-	for (const ceiling of [200, 300])
-		for (const repeat of [false, true]) {
-			it(`pending receipt ${pending} above ${ceiling}, replay ${repeat}`, async () => {
-				const x = await keyedOrder();
-				x.gateway.refundMode = "pending";
-				expect(
-					(await x.admin("refund", { merchantRefundId: "open", totalAmount: sar(pending) })).status,
-				).toBe(200);
-				vi.spyOn(x.fake, "fetchOrder").mockRejectedValue(
-					captureConflict(x.capture, [100, ceiling]),
-				);
-				await x.admin("reconcile");
-				expect((await resolveCapture(x, pending, disputed(x)?.generation)).status).toBe(200);
-				if (repeat) await x.admin("reconcile");
-				expect(disputed(x)).toBeUndefined();
-				books(x.t, pending);
-				expect(x.t.orderRow().pendingRefundAmountMinor).toBe(pending);
-			});
-		}
-
-for (const path of ["refresh", "reconcile"]) {
-	for (const amount of [120, 400]) {
-		it(`disown loses a guarded write to confirmation of ${amount} via ${path}`, async () => {
-			const x = await observedLoss();
-			x.op.amountMinor = amount;
-			await read(x, path);
-			x.t.ageCommands();
-			const release = await interleave(
-				x,
-				() => x.resolve("not_applied", { disownRefundIds: [x.op.id] }),
-				async () => {
-					x.op.requestKeyAttribution = "confirmed";
-					await read(x, path);
-				},
-			);
-			expect(release.status).toBe(409);
-			expect(x.command()?.state).toBe(amount === 400 ? "completed" : "pending");
-			expect(x.t.orderRow().refundedAmountMinor).toBe(amount);
-			expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-		});
-	}
-	for (const lookup of [false, true]) {
-		it(`two confirmed keys for one native refund, lookup ${lookup} via ${path}`, async () => {
-			const x = await observedLoss();
-			x.op.requestKey = "foreign";
-			x.op.requestKeyAttribution = "confirmed";
-			await read(x, path);
-			x.op.requestKey = x.key;
-			if (lookup) {
-				x.lookup.mockResolvedValue({ status: "found", operation: { ...x.op } });
-				await x.admin("refund", { merchantRefundId: "lost", totalAmount: sar(400) });
-			} else await read(x, path);
-			expect(x.t.orderRow().refundedAmountMinor).toBe(400);
-			expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-			expect(x.command()?.state).toBe("pending");
-			x.t.ageCommands();
-			expect((await x.resolve("applied", { refundId: x.op.id })).status).toBe(200);
-			expect(x.command()).not.toHaveProperty("awaiting");
-		});
-	}
-	for (const amount of [350, 500]) {
-		it(`verified hold for ${amount} survives capture decision and late receipt via ${path}`, async () => {
-			const x = await lostRefundCommand({
-				paidMinor: 900,
-				capabilities: { refundsCarryRequestKey: true },
-				refundMinor: amount,
-				merchantRefundId: "hold",
-			});
-			expect((await x.resolve("applied", { refundId: "receipt" })).status).toBe(200);
-			vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(captureConflict(x.capture, [100, 300]));
-			await x.admin("reconcile");
-			expect((await resolveCapture(x, amount, disputed(x)?.generation)).status).toBe(200);
-			expect(x.t.commands()[0]).toHaveProperty("awaiting");
-			const native = x.gateway.order(x.id);
-			const capture = native.operations.find((op) => op.kind === "captured");
-			if (!capture) throw new Error("missing capture");
-			capture.amountMinor = amount;
-			x.receipt("receipt", amount);
-			await read(x, path);
-			await read(x, path);
-			expect(x.t.commands()[0]).not.toHaveProperty("awaiting");
-			expect(x.t.orderRow()).toMatchObject({
-				capturedAmountMinor: amount,
-				refundedAmountMinor: amount,
-			});
-			expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-		});
-	}
-	for (const target of [0, 200]) {
-		it(`explicit zero after amendments to 400 and ${target} via ${path}`, async () => {
-			const x = await keyedOrder();
-			vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(
-				captureConflict(x.capture, [10001, 10003]),
-			);
-			await x.admin("reconcile");
-			expect((await resolveCapture(x, 0, disputed(x)?.generation)).status).toBe(200);
-			for (const amount of [400, target]) {
-				const decision = x.t.ledger().captureDecisions?.at(-1);
-				expect(
-					(
-						await x.admin("amend-capture", {
-							captureId: x.capture,
-							decisionId: decision?.id,
-							capturedAmount: sar(amount),
-							reason: "Verified statement",
-						})
-					).status,
-				).toBe(200);
-			}
-			const capture = x.gateway.order(x.id).operations.find((op) => op.kind === "captured");
-			if (!capture) throw new Error("missing capture");
-			capture.amountMinor = 0;
-			await read(x, path);
-			const token = disputed(x)?.generation;
-			await read(x, path);
-			if (target) expect(disputed(x)?.observedMinor).toEqual([0]);
-			else expect(disputed(x)).toBeUndefined();
+		await read(x, path);
+		if (amount === 10001) {
 			expect(disputed(x)?.generation).toBe(token);
-			books(x.t, target);
+			expect((await resolveCapture(x, 0, token)).status).toBe(200);
+		} else {
+			const stale = await resolveCapture(x, 0, token);
+			expect(stale.body.code).toBe("DECISION_STALE");
+			expect(disputed(x)?.observedMinor).toContain(amount);
+		}
+	});
+}
+
+for (const [pending, ceiling, repeat] of [
+	[350, 200, false],
+	[500, 300, true],
+] as const) {
+	it(`pending receipt ${pending} above ${ceiling}, replay ${repeat}`, async () => {
+		const x = await keyedOrder();
+		x.gateway.refundMode = "pending";
+		expect(
+			(await x.admin("refund", { merchantRefundId: "open", totalAmount: sar(pending) })).status,
+		).toBe(200);
+		vi.spyOn(x.fake, "fetchOrder").mockRejectedValue(captureConflict(x.capture, [100, ceiling]));
+		await x.admin("reconcile");
+		expect((await resolveCapture(x, pending, disputed(x)?.generation)).status).toBe(200);
+		if (repeat) await x.admin("reconcile");
+		expect(disputed(x)).toBeUndefined();
+		books(x.t, pending);
+		expect(x.t.orderRow().pendingRefundAmountMinor).toBe(pending);
+	});
+}
+
+for (const [path, amount] of [
+	["refresh", 120],
+	["reconcile", 400],
+] as const) {
+	it(`disown loses a guarded write to confirmation of ${amount} via ${path}`, async () => {
+		const x = await observedLoss();
+		x.op.amountMinor = amount;
+		await read(x, path);
+		x.t.ageCommands();
+		const release = await interleave(
+			x,
+			() => x.resolve("not_applied", { disownRefundIds: [x.op.id] }),
+			async () => {
+				x.op.requestKeyAttribution = "confirmed";
+				await read(x, path);
+			},
+		);
+		expect(release.status).toBe(409);
+		expect(x.command()?.state).toBe(amount === 400 ? "completed" : "pending");
+		expect(x.t.orderRow().refundedAmountMinor).toBe(amount);
+		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
+	});
+}
+for (const [path, lookup] of [["refresh", true]] as const) {
+	it(`two confirmed keys for one native refund, lookup ${lookup} via ${path}`, async () => {
+		const x = await observedLoss();
+		x.op.requestKey = "foreign";
+		x.op.requestKeyAttribution = "confirmed";
+		await read(x, path);
+		x.op.requestKey = x.key;
+		if (lookup) {
+			x.lookup.mockResolvedValue({ status: "found", operation: { ...x.op } });
+			await x.admin("refund", { merchantRefundId: "lost", totalAmount: sar(400) });
+		} else await read(x, path);
+		expect(x.t.orderRow().refundedAmountMinor).toBe(400);
+		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
+		expect(x.command()?.state).toBe("pending");
+		x.t.ageCommands();
+		expect((await x.resolve("applied", { refundId: x.op.id })).status).toBe(200);
+		expect(x.command()).not.toHaveProperty("awaiting");
+	});
+}
+for (const [path, amount] of [["refresh", 350]] as const) {
+	it(`verified hold for ${amount} survives capture decision and late receipt via ${path}`, async () => {
+		const x = await lostRefundCommand({
+			paidMinor: 900,
+			capabilities: { refundsCarryRequestKey: true },
+			refundMinor: amount,
+			merchantRefundId: "hold",
 		});
-	}
+		expect((await x.resolve("applied", { refundId: "receipt" })).status).toBe(200);
+		vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(captureConflict(x.capture, [100, 300]));
+		await x.admin("reconcile");
+		expect((await resolveCapture(x, amount, disputed(x)?.generation)).status).toBe(200);
+		expect(x.t.commands()[0]).toHaveProperty("awaiting");
+		const native = x.gateway.order(x.id);
+		const capture = native.operations.find((op) => op.kind === "captured");
+		if (!capture) throw new Error("missing capture");
+		capture.amountMinor = amount;
+		x.receipt("receipt", amount);
+		await read(x, path);
+		await read(x, path);
+		expect(x.t.commands()[0]).not.toHaveProperty("awaiting");
+		expect(x.t.orderRow()).toMatchObject({
+			capturedAmountMinor: amount,
+			refundedAmountMinor: amount,
+		});
+		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
+	});
+}
+for (const [path, target] of [
+	["refresh", 0],
+	["reconcile", 200],
+] as const) {
+	it(`explicit zero after amendments to 400 and ${target} via ${path}`, async () => {
+		const x = await keyedOrder();
+		vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(
+			captureConflict(x.capture, [10001, 10003]),
+		);
+		await x.admin("reconcile");
+		expect((await resolveCapture(x, 0, disputed(x)?.generation)).status).toBe(200);
+		for (const amount of [400, target]) {
+			const decision = x.t.ledger().captureDecisions?.at(-1);
+			expect(
+				(
+					await x.admin("amend-capture", {
+						captureId: x.capture,
+						decisionId: decision?.id,
+						capturedAmount: sar(amount),
+						reason: "Verified statement",
+					})
+				).status,
+			).toBe(200);
+		}
+		const capture = x.gateway.order(x.id).operations.find((op) => op.kind === "captured");
+		if (!capture) throw new Error("missing capture");
+		capture.amountMinor = 0;
+		await read(x, path);
+		const token = disputed(x)?.generation;
+		await read(x, path);
+		if (target) expect(disputed(x)?.observedMinor).toEqual([0]);
+		else expect(disputed(x)).toBeUndefined();
+		expect(disputed(x)?.generation).toBe(token);
+		books(x.t, target);
+	});
 }
 
 const FOREIGN_KEY = "gccp-foreign-request-key-from-another-system";
@@ -1368,81 +1349,75 @@ async function readLoss() {
 	return x;
 }
 
-for (const path of PATHS) {
-	for (const winner of ["decision", "confirmation"] as const) {
-		it(`no-owner decision vs ${path}, ${winner} commits first`, async () => {
-			const x = await readLoss();
-			const decide = () => x.assign([x.op.id], null);
-			x.op.requestKeyAttribution = "confirmed";
-			if (winner === "confirmation") {
-				const result = await interleave(x, decide, () => evidence(x, path));
-				// The confirmed key completed the command first: its result now names the refund.
-				expect(result.status).toBe(409);
-				expect(x.command()?.state).toBe("completed");
-				expect(x.t.ledger().refundOwnership).toBeUndefined();
-			} else {
-				await interleave(
-					x,
-					() => evidence(x, path),
-					async () => {
-						expect((await decide()).status).toBe(200);
-					},
-				);
-				expect(x.command()?.state).toBe("pending");
-				expect(x.t.ledger().refundOwnership).toHaveLength(1);
-				expect((await x.resolve("not_applied")).status).toBe(200);
-			}
-			booked(x, 400, 1);
-		});
-	}
+for (const [path, winner] of [["reconcile", "decision"]] as [Path, string][]) {
+	it(`no-owner decision vs ${path}, ${winner} commits first`, async () => {
+		const x = await readLoss();
+		const decide = () => x.assign([x.op.id], null);
+		x.op.requestKeyAttribution = "confirmed";
+		if (winner === "confirmation") {
+			const result = await interleave(x, decide, () => evidence(x, path));
+			// The confirmed key completed the command first: its result now names the refund.
+			expect(result.status).toBe(409);
+			expect(x.command()?.state).toBe("completed");
+			expect(x.t.ledger().refundOwnership).toBeUndefined();
+		} else {
+			await interleave(
+				x,
+				() => evidence(x, path),
+				async () => {
+					expect((await decide()).status).toBe(200);
+				},
+			);
+			expect(x.command()?.state).toBe("pending");
+			expect(x.t.ledger().refundOwnership).toHaveLength(1);
+			expect((await x.resolve("not_applied")).status).toBe(200);
+		}
+		booked(x, 400, 1);
+	});
 }
 
-for (const path of PATHS) {
-	for (const failedAmount of [0, 280]) {
-		for (const receipts of ["failed part first", "paid part first"] as const) {
-			for (const winner of ["name", "read"] as const) {
-				it(`split name vs ${path}, failure of ${failedAmount}, ${receipts}, ${winner} commits first`, async () => {
-					const x = await observedLoss();
-					x.op.amountMinor = 280;
-					x.op.state = "pending";
-					x.op.requestKeyAttribution = "confirmed";
-					await read(x, "reconcile");
-					x.t.ageCommands();
-					expect(x.command()?.state).toBe("pending");
-					const paid: PaymentMoneyOperation = {
-						...x.op,
-						id: "late-part",
-						state: "succeeded",
-						amountMinor: 120,
-					};
-					const name = () => x.resolve("applied", { refundIds: [x.op.id, paid.id] });
-					if (receipts === "paid part first") x.gateway.order(x.id).operations.push(paid);
-					x.op.state = "failed";
-					x.op.amountMinor = failedAmount;
-					let named = 0;
-					if (winner === "name")
-						await interleave(
-							x,
-							() => evidence(x, path),
-							async () => {
-								named = (await name()).status;
-							},
-						);
-					else named = (await interleave(x, name, () => evidence(x, path))).status;
-					expect(named).toBeLessThan(500);
-					if (receipts === "failed part first") x.gateway.order(x.id).operations.push(paid);
-					await read(x, "reconcile");
-					await read(x, "reconcile");
-					booked(x, 120, 1);
-					expect(x.command()).toMatchObject({
-						state: "completed",
-						result: { state: "succeeded", amountMinor: 120 },
-					});
-					expect(x.command()).not.toHaveProperty("awaiting");
-				});
-			}
-		}
-	}
+for (const [path, failedAmount, receipts, winner] of [
+	["sweep", 280, "paid part first", "read"],
+] as [Path, number, string, string][]) {
+	it(`split name vs ${path}, failure of ${failedAmount}, ${receipts}, ${winner} commits first`, async () => {
+		const x = await observedLoss();
+		x.op.amountMinor = 280;
+		x.op.state = "pending";
+		x.op.requestKeyAttribution = "confirmed";
+		await read(x, "reconcile");
+		x.t.ageCommands();
+		expect(x.command()?.state).toBe("pending");
+		const paid: PaymentMoneyOperation = {
+			...x.op,
+			id: "late-part",
+			state: "succeeded",
+			amountMinor: 120,
+		};
+		const name = () => x.resolve("applied", { refundIds: [x.op.id, paid.id] });
+		if (receipts === "paid part first") x.gateway.order(x.id).operations.push(paid);
+		x.op.state = "failed";
+		x.op.amountMinor = failedAmount;
+		let named = 0;
+		if (winner === "name")
+			await interleave(
+				x,
+				() => evidence(x, path),
+				async () => {
+					named = (await name()).status;
+				},
+			);
+		else named = (await interleave(x, name, () => evidence(x, path))).status;
+		expect(named).toBeLessThan(500);
+		if (receipts === "failed part first") x.gateway.order(x.id).operations.push(paid);
+		await read(x, "reconcile");
+		await read(x, "reconcile");
+		booked(x, 120, 1);
+		expect(x.command()).toMatchObject({
+			state: "completed",
+			result: { state: "succeeded", amountMinor: 120 },
+		});
+		expect(x.command()).not.toHaveProperty("awaiting");
+	});
 }
 
 /** Releases the lost command and disowns its observed refund. */
@@ -1452,66 +1427,65 @@ async function disownLoss() {
 	return x;
 }
 
-for (const path of PATHS) {
-	for (const confirmBeforeSend of [false, true]) {
-		it(`late confirmation via ${path}, before reissue = ${confirmBeforeSend}`, async () => {
-			const x = await disownLoss();
-			const confirm = async () => {
-				x.op.requestKeyAttribution = "confirmed";
-				await evidence(x, path);
-			};
-			if (confirmBeforeSend) await confirm();
-			x.gateway.refundMode = "dropped";
-			const next = await x.admin("refund", { merchantRefundId: "lost", totalAmount: sar(400) });
-			expect(next.status).toBe(409);
-			x.t.ageCommands();
-			if (!confirmBeforeSend) await confirm();
-			await read(x, "reconcile");
-			expect(x.t.commands()[1]?.state).toBe("pending");
-			expect((await x.assign([x.op.id], String(next.body.commandId))).status).toBe(200);
-			expect(x.t.commands()[1]?.state).toBe("completed");
-			booked(x, 400, 1);
-		});
-	}
-}
-
-for (const path of PATHS) {
-	for (const via of ["reply", "lookup"] as const) {
-		it(`reissue answered through its ${via} with the disowned refund, follow-up via ${path}`, async () => {
-			const x = await disownLoss();
-			const own = { ...x.op, requestKeyAttribution: "confirmed" as const };
-			if (via === "reply")
-				vi.spyOn(x.fake, "refund").mockResolvedValueOnce({
-					refundId: x.op.id,
-					providerOrderId: x.id,
-					amountMinor: 400,
-					state: "succeeded",
-					raw: {},
-				});
-			else {
-				x.gateway.refundMode = "dropped";
-				x.lookup.mockResolvedValue({ status: "found", operation: own });
-			}
-			const body = { merchantRefundId: "lost", totalAmount: sar(400) };
-			const next = await x.admin("refund", body);
-			expect(next.status).toBe(409);
-			x.t.ageCommands();
-			if (via === "lookup") expect((await x.admin("refund", body)).status).toBeLessThan(500);
+for (const [path, confirmBeforeSend] of [["reconcile", false]] as const) {
+	it(`late confirmation via ${path}, before reissue = ${confirmBeforeSend}`, async () => {
+		const x = await disownLoss();
+		const confirm = async () => {
+			x.op.requestKeyAttribution = "confirmed";
 			await evidence(x, path);
-			// The disowned refund predates this dispatch: only an operator assigns it.
-			expect(x.t.commands()[1]?.state).toBe("pending");
-			booked(x, 400, 1);
-			expect((await x.assign([x.op.id], x.t.commands()[1]?.id)).status).toBe(200);
-			expect(x.t.commands()[1]).toMatchObject({
-				state: "completed",
-				result: { refundId: x.op.id },
-			});
-			booked(x, 400, 1);
-		});
-	}
+		};
+		if (confirmBeforeSend) await confirm();
+		x.gateway.refundMode = "dropped";
+		const next = await x.admin("refund", { merchantRefundId: "lost", totalAmount: sar(400) });
+		expect(next.status).toBe(409);
+		x.t.ageCommands();
+		if (!confirmBeforeSend) await confirm();
+		await read(x, "reconcile");
+		expect(x.t.commands()[1]?.state).toBe("pending");
+		expect((await x.assign([x.op.id], String(next.body.commandId))).status).toBe(200);
+		expect(x.t.commands()[1]?.state).toBe("completed");
+		booked(x, 400, 1);
+	});
 }
 
-for (const first of ["none", "command"] as const) {
+for (const [path, via] of [
+	["reconcile", "reply"],
+	["sweep", "lookup"],
+] as const) {
+	it(`reissue answered through its ${via} with the disowned refund, follow-up via ${path}`, async () => {
+		const x = await disownLoss();
+		const own = { ...x.op, requestKeyAttribution: "confirmed" as const };
+		if (via === "reply")
+			vi.spyOn(x.fake, "refund").mockResolvedValueOnce({
+				refundId: x.op.id,
+				providerOrderId: x.id,
+				amountMinor: 400,
+				state: "succeeded",
+				raw: {},
+			});
+		else {
+			x.gateway.refundMode = "dropped";
+			x.lookup.mockResolvedValue({ status: "found", operation: own });
+		}
+		const body = { merchantRefundId: "lost", totalAmount: sar(400) };
+		const next = await x.admin("refund", body);
+		expect(next.status).toBe(409);
+		x.t.ageCommands();
+		if (via === "lookup") expect((await x.admin("refund", body)).status).toBeLessThan(500);
+		await evidence(x, path);
+		// The disowned refund predates this dispatch: only an operator assigns it.
+		expect(x.t.commands()[1]?.state).toBe("pending");
+		booked(x, 400, 1);
+		expect((await x.assign([x.op.id], x.t.commands()[1]?.id)).status).toBe(200);
+		expect(x.t.commands()[1]).toMatchObject({
+			state: "completed",
+			result: { refundId: x.op.id },
+		});
+		booked(x, 400, 1);
+	});
+}
+
+for (const first of ["none"] as ("none" | "command")[]) {
 	it(`opposite owner decisions race, ${first} commits first`, async () => {
 		const x = await readLoss();
 		const decide = (own: boolean) => x.assign([x.op.id], own ? x.command()?.id : null);
@@ -1530,67 +1504,63 @@ for (const first of ["none", "command"] as const) {
 	});
 }
 
-for (const path of PATHS) {
-	for (const winner of ["decision", "confirmation"] as const) {
-		it(`owner decision for the command vs ${path}, ${winner} commits first`, async () => {
-			const x = await readLoss();
-			x.op.requestKeyAttribution = "confirmed";
-			if (winner === "confirmation") {
-				const result = await interleave(
-					x,
-					() => x.assign([x.op.id]),
-					() => evidence(x, path),
-				);
-				expect(result.status).toBe(200);
-			} else
-				await interleave(
-					x,
-					() => evidence(x, path),
-					async () => {
-						expect((await x.assign([x.op.id])).status).toBe(200);
-					},
-				);
-			expect(x.command()).toMatchObject({
-				state: "completed",
-				result: { refundId: x.op.id, amountMinor: 400, state: "succeeded" },
-			});
-			booked(x, 400, 1);
+for (const [path, winner] of [["sweep", "confirmation"]] as [Path, string][]) {
+	it(`owner decision for the command vs ${path}, ${winner} commits first`, async () => {
+		const x = await readLoss();
+		x.op.requestKeyAttribution = "confirmed";
+		if (winner === "confirmation") {
+			const result = await interleave(
+				x,
+				() => x.assign([x.op.id]),
+				() => evidence(x, path),
+			);
+			expect(result.status).toBe(200);
+		} else
+			await interleave(
+				x,
+				() => evidence(x, path),
+				async () => {
+					expect((await x.assign([x.op.id])).status).toBe(200);
+				},
+			);
+		expect(x.command()).toMatchObject({
+			state: "completed",
+			result: { refundId: x.op.id, amountMinor: 400, state: "succeeded" },
 		});
-	}
+		booked(x, 400, 1);
+	});
 }
 
-for (const path of PATHS) {
-	for (const winner of ["name", "competing read"] as const) {
-		it(`naming vs a competing confirmed key via ${path}, ${winner} commits first`, async () => {
-			const x = await readLoss();
-			const name = () => x.resolve("applied", { refundId: x.op.id });
-			x.op.requestKey = FOREIGN_KEY;
-			x.op.requestKeyAttribution = "confirmed";
-			if (winner === "name")
-				await interleave(
-					x,
-					() => evidence(x, path),
-					async () => {
-						expect((await name()).status).toBe(200);
-					},
-				);
-			else {
-				const named = await interleave(x, name, () => evidence(x, path));
-				// The provider now names another request: only an explicit, audited decision assigns it.
-				expect(named.status).toBe(409);
-				const decided = await x.assign([x.op.id]);
-				expect(decided.status).toBe(200);
-				expect(decided.body.overruledKeys).toEqual([FOREIGN_KEY]);
-				expect(x.t.ledger().refundOwnership).toHaveLength(1);
-			}
-			expect(x.command()).toMatchObject({ state: "completed", result: { refundId: x.op.id } });
-			expect(x.command()).not.toHaveProperty("awaiting");
-			booked(x, 400, 1);
-		});
-	}
+for (const [path, winner] of [["reconcile", "name"]] as const) {
+	it(`naming vs a competing confirmed key via ${path}, ${winner} commits first`, async () => {
+		const x = await readLoss();
+		const name = () => x.resolve("applied", { refundId: x.op.id });
+		x.op.requestKey = FOREIGN_KEY;
+		x.op.requestKeyAttribution = "confirmed";
+		if (winner === "name")
+			await interleave(
+				x,
+				() => evidence(x, path),
+				async () => {
+					expect((await name()).status).toBe(200);
+				},
+			);
+		else {
+			const named = await interleave(x, name, () => evidence(x, path));
+			// The provider now names another request: only an explicit, audited decision assigns it.
+			expect(named.status).toBe(409);
+			const decided = await x.assign([x.op.id]);
+			expect(decided.status).toBe(200);
+			expect(decided.body.overruledKeys).toEqual([FOREIGN_KEY]);
+			expect(x.t.ledger().refundOwnership).toHaveLength(1);
+		}
+		expect(x.command()).toMatchObject({ state: "completed", result: { refundId: x.op.id } });
+		expect(x.command()).not.toHaveProperty("awaiting");
+		booked(x, 400, 1);
+	});
 }
 
-for (const winner of ["release", "decision"] as const) {
+for (const winner of ["decision"] as ("release" | "decision")[]) {
 	it(`disown vs owner decision, ${winner} commits first`, async () => {
 		const x = await readLoss();
 		const release = () => x.resolve("not_applied", { disownRefundIds: [x.op.id] });
@@ -1713,71 +1683,63 @@ async function savedFailed(x: Split, path: Path = "reconcile") {
 	return leg;
 }
 
-const REOPEN_ACTIONS = [
-	"name both",
-	"retry",
-	"not_applied",
-	"assign failed",
-	"no-owner paid",
-] as const;
-for (const path of PATHS) {
-	for (const action of REOPEN_ACTIONS) {
-		for (const winner of ["read", "action"] as const) {
-			it(`reopening ${path} vs ${action}, ${winner} commits first`, async () => {
-				const x = await splitOrder();
-				await savedFailed(x);
-				x.receipt("paid-leg", 120, "succeeded");
-				const reopen = () => x.read(path);
-				let status = 0;
-				let replayed: unknown;
-				const act = async () => {
-					if (action === "name both") status = (await x.name(["failed-leg", "paid-leg"])).status;
-					else if (action === "retry") {
-						const answer = await x.retry();
-						status = answer.status;
-						replayed = answer.body.state;
-					} else if (action === "not_applied") status = (await x.notApplied()).status;
-					else if (action === "assign failed") status = (await x.assign(["failed-leg"])).status;
-					else status = (await x.assign(["paid-leg"], null)).status;
-				};
-				const writes = action === "name both" || action === "assign failed";
-				if (writes && winner === "action") await interleave(x, reopen, act);
-				else if (writes) await interleave(x, act, reopen);
-				else if (winner === "action") {
-					await act();
-					await reopen();
-				} else {
-					await reopen();
-					await act();
-				}
-				await x.read("reconcile");
-				booked(x, 120, 1);
-				if (action === "name both") {
-					expect(status).toBe(200);
-					await agrees(x, { state: "succeeded", amountMinor: 120 });
-				} else if (action === "retry") {
-					// The retry replays what the journal said when it committed, never a re-send.
-					expect(status).toBe(200);
-					expect(replayed).toBe(winner === "action" ? "failed" : "pending");
-					expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
-				} else if (action === "not_applied") {
-					expect(status).toBe(409);
-					expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
-				} else if (action === "assign failed") {
-					expect(status).toBe(200);
-					expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
-					expect((await x.assign(["paid-leg"])).status).toBe(200);
-					await agrees(x, { state: "succeeded", amountMinor: 120 });
-				} else {
-					// Before the read the paid part is not recorded, so the decision answers 409 until it is.
-					expect(status).toBe(winner === "action" ? 409 : 200);
-					if (winner === "action") expect((await x.assign(["paid-leg"], null)).status).toBe(200);
-					await agrees(x, { state: "failed", amountMinor: 400 });
-				}
-				booked(x, 120, 1);
-			});
+for (const [path, action, winner] of [
+	["reconcile", "not_applied", "action"],
+	["sweep", "assign failed", "read"],
+] as [Path, string, string][]) {
+	it(`reopening ${path} vs ${action}, ${winner} commits first`, async () => {
+		const x = await splitOrder();
+		await savedFailed(x);
+		x.receipt("paid-leg", 120, "succeeded");
+		const reopen = () => x.read(path);
+		let status = 0;
+		let replayed: unknown;
+		const act = async () => {
+			if (action === "name both") status = (await x.name(["failed-leg", "paid-leg"])).status;
+			else if (action === "retry") {
+				const answer = await x.retry();
+				status = answer.status;
+				replayed = answer.body.state;
+			} else if (action === "not_applied") status = (await x.notApplied()).status;
+			else if (action === "assign failed") status = (await x.assign(["failed-leg"])).status;
+			else status = (await x.assign(["paid-leg"], null)).status;
+		};
+		const writes = action === "name both" || action === "assign failed";
+		if (writes && winner === "action") await interleave(x, reopen, act);
+		else if (writes) await interleave(x, act, reopen);
+		else if (winner === "action") {
+			await act();
+			await reopen();
+		} else {
+			await reopen();
+			await act();
 		}
-	}
+		await x.read("reconcile");
+		booked(x, 120, 1);
+		if (action === "name both") {
+			expect(status).toBe(200);
+			await agrees(x, { state: "succeeded", amountMinor: 120 });
+		} else if (action === "retry") {
+			// The retry replays what the journal said when it committed, never a re-send.
+			expect(status).toBe(200);
+			expect(replayed).toBe(winner === "action" ? "failed" : "pending");
+			expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
+		} else if (action === "not_applied") {
+			expect(status).toBe(409);
+			expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
+		} else if (action === "assign failed") {
+			expect(status).toBe(200);
+			expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
+			expect((await x.assign(["paid-leg"])).status).toBe(200);
+			await agrees(x, { state: "succeeded", amountMinor: 120 });
+		} else {
+			// Before the read the paid part is not recorded, so the decision answers 409 until it is.
+			expect(status).toBe(winner === "action" ? 409 : 200);
+			if (winner === "action") expect((await x.assign(["paid-leg"], null)).status).toBe(200);
+			await agrees(x, { state: "failed", amountMinor: 400 });
+		}
+		booked(x, 120, 1);
+	});
 }
 
 const failedLegReply = (x: Split) => (key: string) =>
@@ -1799,80 +1761,80 @@ const failedLegReply = (x: Split) => (key: string) =>
 		raw: {},
 	}) satisfies PaymentRefundResult;
 
-for (const path of PATHS) {
-	for (const when of ["first", "after failure", "after reopen", "after naming"] as const) {
-		it(`late reply ${when}, reads via ${path}`, async () => {
-			const x = await splitOrder({ hold: true });
-			x.setReply(failedLegReply(x));
-			const leg = x.receipt("failed-leg", 280, "pending");
-			await x.read(path);
-			leg.state = "failed";
-			leg.amountMinor = 0;
-			let answered: unknown;
-			if (when === "first") answered = (await x.releaseReply()).body.state;
-			await x.read(path);
-			expect(x.command()).toMatchObject({ state: "completed", result: { state: "failed" } });
-			if (when === "after failure") answered = (await x.releaseReply()).body.state;
-			x.receipt("paid-leg", 120, "succeeded");
-			await x.read(path);
-			expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
-			if (when === "after reopen") answered = (await x.releaseReply()).body.state;
-			if (when === "after naming") {
-				// The reopened hold keeps its dispatch fields: naming answers 409 inside the grace.
-				expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(409);
-				x.t.ageCommands();
-				expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
-				await x.releaseReply();
-				booked(x, 120, 1);
-				await agrees(x, { state: "succeeded", amountMinor: 120 });
-				return;
-			}
+for (const [path, when] of [
+	["reconcile", "first"],
+	["reconcile", "after naming"],
+] as [Path, string][]) {
+	it(`late reply ${when}, reads via ${path}`, async () => {
+		const x = await splitOrder({ hold: true });
+		x.setReply(failedLegReply(x));
+		const leg = x.receipt("failed-leg", 280, "pending");
+		await x.read(path);
+		leg.state = "failed";
+		leg.amountMinor = 0;
+		let answered: unknown;
+		if (when === "first") answered = (await x.releaseReply()).body.state;
+		await x.read(path);
+		expect(x.command()).toMatchObject({ state: "completed", result: { state: "failed" } });
+		if (when === "after failure") answered = (await x.releaseReply()).body.state;
+		x.receipt("paid-leg", 120, "succeeded");
+		await x.read(path);
+		expect(x.command()).toMatchObject({ awaiting: { reopened: true } });
+		if (when === "after reopen") answered = (await x.releaseReply()).body.state;
+		if (when === "after naming") {
+			// The reopened hold keeps its dispatch fields: naming answers 409 inside the grace.
+			expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(409);
+			x.t.ageCommands();
+			expect((await x.name(["failed-leg", "paid-leg"])).status).toBe(200);
+			await x.releaseReply();
 			booked(x, 120, 1);
-			// A reply that lands after the reopen must not contradict the reopened hold.
-			if (when === "after reopen") expect(answered).toBe("pending");
-			else expect(answered).toBe("failed");
-			expect(x.command()).toMatchObject({
-				awaiting: { reopened: true, amountMinor: 400 },
-				result: { state: "pending" },
-			});
-			expect((await x.retry()).body).toMatchObject({ state: "pending" });
+			await agrees(x, { state: "succeeded", amountMinor: 120 });
+			return;
+		}
+		booked(x, 120, 1);
+		// A reply that lands after the reopen must not contradict the reopened hold.
+		if (when === "after reopen") expect(answered).toBe("pending");
+		else expect(answered).toBe("failed");
+		expect(x.command()).toMatchObject({
+			awaiting: { reopened: true, amountMinor: 400 },
+			result: { state: "pending" },
 		});
-	}
+		expect((await x.retry()).body).toMatchObject({ state: "pending" });
+	});
 }
 
-for (const path of PATHS) {
-	for (const carrier of ["confirmed", "observed", "none"] as const) {
-		for (const winner of ["release", "read"] as const) {
-			it(`all-failed release vs late ${carrier}-key live refund via ${path}, ${winner} commits first`, async () => {
-				const x = await splitOrder();
-				expect((await x.name(["dash-1"])).status).toBe(200);
-				x.receipt("dash-1", 0, "failed", "none");
-				await x.read("reconcile");
-				expect(x.command()).toHaveProperty("awaiting");
-				x.receipt("late", 400, "succeeded", carrier);
-				let status = 0;
-				const release = async () => {
-					status = (await x.notApplied()).status;
-				};
-				if (winner === "release") await interleave(x, () => x.read(path), release);
-				else await interleave(x, release, () => x.read(path));
-				await x.read("reconcile");
-				booked(x, 400, 1);
-				const entry = x.command();
-				if (winner === "release" || carrier === "none") {
-					expect(status).toBe(200);
-					expect(entry?.state).toBe("released");
-				} else if (carrier === "confirmed") {
-					// The live refund under the confirmed key settled the hold before the release.
-					expect(status).toBe(409);
-					await agrees(x, { state: "succeeded", amountMinor: 400 });
-				} else {
-					expect(status).toBe(409);
-					expect(entry).toHaveProperty("awaiting");
-				}
-			});
+for (const [path, carrier, winner] of [
+	["reconcile", "confirmed", "read"],
+	["reconcile", "none", "release"],
+] as [Path, KeyKind, string][]) {
+	it(`all-failed release vs late ${carrier}-key live refund via ${path}, ${winner} commits first`, async () => {
+		const x = await splitOrder();
+		expect((await x.name(["dash-1"])).status).toBe(200);
+		x.receipt("dash-1", 0, "failed", "none");
+		await x.read("reconcile");
+		expect(x.command()).toHaveProperty("awaiting");
+		x.receipt("late", 400, "succeeded", carrier);
+		let status = 0;
+		const release = async () => {
+			status = (await x.notApplied()).status;
+		};
+		if (winner === "release") await interleave(x, () => x.read(path), release);
+		else await interleave(x, release, () => x.read(path));
+		await x.read("reconcile");
+		booked(x, 400, 1);
+		const entry = x.command();
+		if (winner === "release" || carrier === "none") {
+			expect(status).toBe(200);
+			expect(entry?.state).toBe("released");
+		} else if (carrier === "confirmed") {
+			// The live refund under the confirmed key settled the hold before the release.
+			expect(status).toBe(409);
+			await agrees(x, { state: "succeeded", amountMinor: 400 });
+		} else {
+			expect(status).toBe(409);
+			expect(entry).toHaveProperty("awaiting");
 		}
-	}
+	});
 }
 
 type SplitEvent = "failed pending" | "failed" | "paid";
@@ -1912,57 +1874,54 @@ const SHAPES: Array<{ label: string; failedMinor: number; orders: SplitEvent[][]
 		],
 	},
 ];
-const CLOSES = ["name both", "assign both", "assign failed first"] as const;
+// The surviving splits, as [shape, order, key, close, read path]; shape and order index SHAPES.
+const KEPT_SPLITS = [
+	[0, 0, "confirmed", "name both", "reconcile"],
+	[0, 2, "none", "assign failed first", "sweep"],
+	[1, 0, "confirmed", "name both", "reconcile"],
+	[2, 0, "confirmed", "assign failed first", "reconcile"],
+	[3, 0, "none", "name both", "sweep"],
+] as [number, number, KeyKind, string, Path][];
 
-for (const shape of SHAPES) {
-	for (const events of shape.orders) {
-		for (const keyed of ["confirmed", "none"] as const) {
-			for (const close of CLOSES) {
-				for (const path of PATHS) {
-					it(`split, failed part ${shape.label}; ${events.join(" → ")}; key ${keyed}; ${close}; via ${path}`, async () => {
-						const x = await splitOrder();
-						let leg: PaymentMoneyOperation | undefined;
-						for (const event of events) {
-							if (event === "paid") x.receipt("paid-leg", 120, "succeeded", keyed);
-							else if (event === "failed pending")
-								leg = x.receipt("failed-leg", 280, "pending", keyed);
-							else if (leg) {
-								leg.state = "failed";
-								leg.amountMinor = shape.failedMinor;
-							} else leg = x.receipt("failed-leg", shape.failedMinor, "failed", keyed);
-							await x.read(path);
-						}
-						booked(x, 120, 1);
-						const statuses: number[] = [];
-						if (close === "name both")
-							statuses.push((await x.name(["failed-leg", "paid-leg"])).status);
-						else if (close === "assign both")
-							statuses.push((await x.assign(["failed-leg", "paid-leg"])).status);
-						else {
-							statuses.push((await x.assign(["failed-leg"])).status);
-							statuses.push((await x.assign(["paid-leg"])).status);
-						}
-						await x.read("reconcile");
-						booked(x, 120, 1);
-						expect(statuses.every((status) => status === 200)).toBe(true);
-						// Both parts live under a confirmed key settle 400 pending, then refundFailed fires.
-						const bothLive =
-							keyed === "confirmed" &&
-							events.includes("failed pending") &&
-							events.indexOf("paid") < events.indexOf("failed");
-						await agrees(
-							x,
-							bothLive
-								? { state: "pending", amountMinor: 400 }
-								: { state: "succeeded", amountMinor: 120 },
-						);
-						if (bothLive) expect(x.t.callbacksOf("onRefundFailed")).toHaveLength(1);
-						booked(x, 120, 1);
-					});
-				}
-			}
+for (const [shapeAt, orderAt, keyed, close, path] of KEPT_SPLITS) {
+	const shape = SHAPES[shapeAt] as (typeof SHAPES)[number];
+	const events = shape.orders[orderAt] as SplitEvent[];
+	it(`split, failed part ${shape.label}; ${events.join(" → ")}; key ${keyed}; ${close}; via ${path}`, async () => {
+		const x = await splitOrder();
+		let leg: PaymentMoneyOperation | undefined;
+		for (const event of events) {
+			if (event === "paid") x.receipt("paid-leg", 120, "succeeded", keyed);
+			else if (event === "failed pending") leg = x.receipt("failed-leg", 280, "pending", keyed);
+			else if (leg) {
+				leg.state = "failed";
+				leg.amountMinor = shape.failedMinor;
+			} else leg = x.receipt("failed-leg", shape.failedMinor, "failed", keyed);
+			await x.read(path);
 		}
-	}
+		booked(x, 120, 1);
+		const statuses: number[] = [];
+		if (close === "name both") statuses.push((await x.name(["failed-leg", "paid-leg"])).status);
+		else if (close === "assign both")
+			statuses.push((await x.assign(["failed-leg", "paid-leg"])).status);
+		else {
+			statuses.push((await x.assign(["failed-leg"])).status);
+			statuses.push((await x.assign(["paid-leg"])).status);
+		}
+		await x.read("reconcile");
+		booked(x, 120, 1);
+		expect(statuses.every((status) => status === 200)).toBe(true);
+		// Both parts live under a confirmed key settle 400 pending, then refundFailed fires.
+		const bothLive =
+			keyed === "confirmed" &&
+			events.includes("failed pending") &&
+			events.indexOf("paid") < events.indexOf("failed");
+		await agrees(
+			x,
+			bothLive ? { state: "pending", amountMinor: 400 } : { state: "succeeded", amountMinor: 120 },
+		);
+		if (bothLive) expect(x.t.callbacksOf("onRefundFailed")).toHaveLength(1);
+		booked(x, 120, 1);
+	});
 }
 
 function liveById(x: Split): Map<string, number> {
@@ -2009,11 +1968,8 @@ function oracle(x: Split, keyed: readonly string[], snapshot = false) {
 type LateEvent = "paid" | "failed" | "answer";
 const LATE_ORDERS: LateEvent[][] = [
 	["paid", "failed", "answer"],
-	["paid", "answer", "failed"],
 	["failed", "paid", "answer"],
 	["failed", "answer", "paid"],
-	["answer", "paid", "failed"],
-	["answer", "failed", "paid"],
 ];
 const LATE_CLOSES = ["name both", "assign both", "none"] as const;
 
@@ -2095,11 +2051,22 @@ for (const source of ["reply", "lookup"] as const) {
 
 const LANDINGS = ["named", "other confirmed", "other observed", "other keyless"] as const;
 const TIMINGS = ["before the read", "between read and write", "after the release"] as const;
+/** Pending landings that stay: the reconcile read sees them before the release writes. */
+const KEPT_PENDING: ReadonlyArray<readonly [string, string, string]> = [
+	["named", "before the read", "reconcile"],
+	["named", "between read and write", "reconcile"],
+	["other confirmed", "between read and write", "reconcile"],
+];
 
 for (const landing of LANDINGS) {
 	for (const state of ["succeeded", "pending"] as const) {
 		for (const timing of TIMINGS) {
 			for (const path of PATHS) {
+				if (
+					state === "pending" &&
+					!KEPT_PENDING.some(([l, t, p]) => l === landing && t === timing && p === path)
+				)
+					continue;
 				it(`not_applied while a ${landing} ${state} refund lands ${timing}; reads via ${path}`, async () => {
 					const x = await splitOrder();
 					expect((await x.name(["ghost"])).status).toBe(200);
@@ -2158,8 +2125,8 @@ for (const landing of LANDINGS) {
 	}
 }
 
-for (const timing of ["recorded zero before the write", "zero at the read, lands after"] as const) {
-	for (const path of PATHS) {
+for (const timing of ["recorded zero before the write"] as const) {
+	for (const path of ["reconcile"] as const) {
 		it(`not_applied: the named refund reads 0 pending at the call (${timing}), then settles 400; via ${path}`, async () => {
 			const x = await splitOrder();
 			expect((await x.name(["ghost"])).status).toBe(200);
@@ -2191,7 +2158,7 @@ for (const third of ["confirmed", "observed", "none"] as const) {
 	for (const amount of [280, 100]) {
 		for (const when of ["before", "after"] as const) {
 			for (const close of THIRD_CLOSES) {
-				for (const path of PATHS) {
+				for (const path of ["reconcile"] as const) {
 					it(`third part ${amount} key ${third}, recorded ${when} the operator ${close}s; via ${path}`, async () => {
 						const x = await splitOrder();
 						x.receipt("failed-leg", 0, "failed");

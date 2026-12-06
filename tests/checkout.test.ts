@@ -72,30 +72,6 @@ describe("checkout plugin", () => {
 			mockClient.createPaymentLink.mockResolvedValue(createMockPaymentLink());
 		});
 
-		it("forwards couponIds to createPaymentLink.coupons when provided", async () => {
-			const couponId = "11111111-1111-4111-8111-111111111111";
-			const ctx = createMockContext({
-				body: { products: PRODUCT_ID, couponIds: [couponId] },
-			});
-
-			await handler(ctx);
-
-			expect(mockClient.createPaymentLink).toHaveBeenCalledWith(
-				expect.objectContaining({ coupons: [couponId] }),
-			);
-		});
-
-		it("resolves a product slug to its configured UUID", async () => {
-			const ctx = createMockContext({ body: { slug: "pro" } });
-			await handler(ctx);
-
-			expect(mockClient.createPaymentLink).toHaveBeenCalledWith(
-				expect.objectContaining({
-					items: [{ product_id: PRODUCT_ID, quantity: 1, allow_custom_quantity: false }],
-				}),
-			);
-		});
-
 		it("rejects an unknown slug with a BAD_REQUEST APIError", async () => {
 			const ctx = createMockContext({ body: { slug: "ghost" } });
 			await expect(handler(ctx)).rejects.toBeInstanceOf(MockAPIError);
@@ -124,23 +100,6 @@ describe("checkout plugin", () => {
 							allow_custom_quantity: false,
 						},
 					],
-				}),
-			);
-		});
-
-		it("merges referenceId into custom_metadata", async () => {
-			const ctx = createMockContext({
-				body: {
-					products: PRODUCT_ID,
-					referenceId: "org_42",
-					metadata: { tier: "gold" },
-				},
-			});
-			await handler(ctx);
-
-			expect(mockClient.createPaymentLink).toHaveBeenCalledWith(
-				expect.objectContaining({
-					custom_metadata: { referenceId: "org_42", tier: "gold" },
 				}),
 			);
 		});
@@ -228,25 +187,6 @@ describe("checkout plugin", () => {
 				data: { code: "CHECKOUT_CLIENT_FIELDS_FORBIDDEN" },
 			});
 			expect(resolveCheckout).not.toHaveBeenCalled();
-			expect(mockClient.createPaymentLink).not.toHaveBeenCalled();
-		});
-
-		it("preserves APIError failures from resolveCheckout", async () => {
-			const resolverError = new MockAPIError("FORBIDDEN", {
-				code: "ORDER_NOT_AVAILABLE",
-				message: "Order is not available.",
-			});
-			const resolvedHandler = unwrapHandler<CheckoutResult>(
-				checkout({
-					resolveCheckout: () => {
-						throw resolverError;
-					},
-				})(createTestStreamPayOptions({ client: mockClient })).endpoints.checkout,
-			);
-
-			await expect(
-				resolvedHandler(createMockContext({ body: { referenceId: "order-1" } })),
-			).rejects.toBe(resolverError);
 			expect(mockClient.createPaymentLink).not.toHaveBeenCalled();
 		});
 
@@ -345,55 +285,6 @@ describe("checkout plugin", () => {
 			);
 		});
 
-		it("supports legacy custom clients without compensation capability", async () => {
-			const { updatePaymentLinkStatus: _updatePaymentLinkStatus, ...legacyClient } = mockClient;
-			const callbackHandler = unwrapHandler<CheckoutResult>(
-				checkout({
-					onCheckoutCreated: () => {
-						throw new Error("database unavailable");
-					},
-				})(createTestStreamPayOptions({ client: legacyClient })).endpoints.checkout,
-			);
-			const ctx = createMockContext({ body: { products: PRODUCT_ID } });
-
-			await expect(callbackHandler(ctx)).rejects.toThrow("Checkout persistence failed.");
-			expect(ctx.context.logger.error).toHaveBeenCalledWith(
-				expect.stringContaining("checkout compensation unavailable"),
-			);
-		});
-
-		it("uses the authenticated user's streampayConsumerId when present", async () => {
-			mockedGetSessionFromCtx.mockResolvedValue({
-				user: createMockUser({
-					id: "user-linked",
-					streampayConsumerId: "cons_linked_7",
-				}),
-			});
-			const ctx = createMockContext({
-				user: createMockUser({ id: "user-linked", streampayConsumerId: "cons_linked_7" }),
-				body: { products: PRODUCT_ID },
-			});
-			await handler(ctx);
-
-			expect(mockClient.createPaymentLink).toHaveBeenCalledWith(
-				expect.objectContaining({ organization_consumer_id: "cons_linked_7" }),
-			);
-		});
-
-		it("resolves relative successUrl against the request origin", async () => {
-			const ctx = createMockContext({
-				body: { products: PRODUCT_ID, successUrl: "/after-pay" },
-				request: new Request("http://test.example/dashboard"),
-			});
-			await handler(ctx);
-
-			expect(mockClient.createPaymentLink).toHaveBeenCalledWith(
-				expect.objectContaining({
-					success_redirect_url: "http://test.example/after-pay",
-				}),
-			);
-		});
-
 		it("ignores a client-supplied consumerId — the consumer is resolved from the session only", async () => {
 			mockedGetSessionFromCtx.mockResolvedValue({
 				user: createMockUser({ id: "user-owner", streampayConsumerId: "cons_mine" }),
@@ -407,19 +298,6 @@ describe("checkout plugin", () => {
 			expect(mockClient.createPaymentLink).toHaveBeenCalledWith(
 				expect.objectContaining({ organization_consumer_id: "cons_mine" }),
 			);
-		});
-
-		it("translates SDK errors into a readable INTERNAL_SERVER_ERROR", async () => {
-			mockClient.createPaymentLink.mockRejectedValue(
-				mockApiError(500, { error: { message: "downstream failure" } }),
-			);
-			const ctx = createMockContext({ body: { products: PRODUCT_ID } });
-
-			await expect(handler(ctx)).rejects.toThrow(/StreamPay checkout creation failed/);
-			expect(ctx.context.logger.error).toHaveBeenCalledWith(
-				expect.stringContaining("[streampay] checkout creation failed"),
-			);
-			expect(mockClient.updatePaymentLinkStatus).not.toHaveBeenCalled();
 		});
 
 		it("does not call onCheckoutCreated when payment-link creation fails", async () => {

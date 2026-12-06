@@ -13,7 +13,6 @@ import type {
 	FreezeSubscriptionCreateRequest,
 	FreezeSubscriptionUpdateRequest,
 	InvoiceDetailed,
-	InvoiceListItem,
 	InvoiceListResponse,
 	PaginationParams,
 	PaymentLinkDetailed,
@@ -283,49 +282,6 @@ export const createMockSubscription = (
 	...overrides,
 });
 
-export const createMockInvoice = (overrides: Partial<InvoiceListItem> = {}): InvoiceListItem => ({
-	id: "inv_mocked",
-	organization_consumer_id: "cons_mocked",
-	status: "COMPLETED",
-	total_amount: "10.00",
-	currency: "SAR",
-	created_at: new Date().toISOString(),
-	...overrides,
-});
-
-export const createMockProduct = (overrides: Partial<ProductDto> = {}): ProductDto => ({
-	id: "prod_mocked",
-	name: "Test Product",
-	price: "10.00",
-	currency: "SAR",
-	is_used_in_finalized_invoice: false,
-	created_at: new Date().toISOString(),
-	...overrides,
-});
-
-export const createMockCoupon = (overrides: CouponDetailed = {}): CouponDetailed => ({
-	id: "coupon_mocked",
-	name: "TEST10",
-	discount_value: "10",
-	is_percentage: true,
-	is_active: true,
-	created_at: new Date().toISOString(),
-	...overrides,
-});
-
-export const createMockInvoiceDetailed = (
-	overrides: Partial<InvoiceDetailed> = {},
-): InvoiceDetailed => ({
-	id: "inv_mocked",
-	organization_consumer_id: "cons_mocked",
-	status: "COMPLETED",
-	total_amount: "10.00",
-	original_amount: "10.00",
-	currency: "SAR",
-	created_at: new Date().toISOString(),
-	...overrides,
-});
-
 export const createMockConsumerList = (items: ConsumerResponse[] = []): ConsumerListResponse => ({
 	data: items,
 	pagination: {
@@ -341,18 +297,6 @@ export const createMockConsumerList = (items: ConsumerResponse[] = []): Consumer
 export const createMockSubscriptionList = (
 	items: SubscriptionDetailed[] = [],
 ): SubscriptionListResponse => ({
-	data: items,
-	pagination: {
-		total_count: items.length,
-		current_page: 1,
-		limit: 100,
-		max_page: Math.max(1, items.length),
-		has_next_page: false,
-		has_previous_page: false,
-	},
-});
-
-export const createMockInvoiceList = (items: InvoiceListItem[] = []): InvoiceListResponse => ({
 	data: items,
 	pagination: {
 		total_count: items.length,

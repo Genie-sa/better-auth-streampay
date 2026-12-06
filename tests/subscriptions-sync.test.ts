@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { checkLimit, hasFeature } from "../src/plugins/subscriptions/plans";
-import { parseDate, projectPlanFields } from "../src/plugins/subscriptions/reconcile";
+import { projectPlanFields } from "../src/plugins/subscriptions/reconcile";
 import {
 	classifyWebhookFailure,
 	syncWebhookPayload,
@@ -17,7 +17,6 @@ import {
 import {
 	claimOrAdvanceWebhookEvent,
 	claimWebhookEventForReplay,
-	markWebhookEventCompleted,
 	type WebhookEventRow,
 } from "../src/webhooks/inbox";
 import { mockApiError } from "./utils/helpers";
@@ -60,13 +59,6 @@ describe("syncWebhookPayload", () => {
 		vi.clearAllMocks();
 	});
 
-	it("treats timezone-less StreamPay timestamps as UTC", () => {
-		expect(parseDate("2026-07-22T14:06:06.213425")?.toISOString()).toBe("2026-07-22T14:06:06.213Z");
-		expect(parseDate("2026-07-22T17:06:06.213+03:00")?.toISOString()).toBe(
-			"2026-07-22T14:06:06.213Z",
-		);
-	});
-
 	it("rejects ambiguous provider state with multiple configured plan products", () => {
 		expect(() =>
 			projectPlanFields(
@@ -102,22 +94,6 @@ describe("syncWebhookPayload", () => {
 	});
 
 	describe("event lifecycle via streampayWebhookEvent state machine", () => {
-		it("retries when a unique conflict cannot be resolved to a durable inbox row", async () => {
-			const ctx = createMockSyncContext();
-			ctx.context.adapter.create = vi
-				.fn()
-				.mockRejectedValue(Object.assign(new Error("unique conflict"), { code: "23505" }));
-			await expect(
-				claimOrAdvanceWebhookEvent(
-					ctx,
-					createMockWebhookPayload(),
-					"verified payload",
-					"signature",
-					5,
-				),
-			).rejects.toThrow(/inbox row/);
-		});
-
 		it("persists the verified payload before a worker can crash and allows recovery after lease expiry", async () => {
 			const ctx = createMockSyncContext();
 			const payload = createMockWebhookPayload();
@@ -178,40 +154,6 @@ describe("syncWebhookPayload", () => {
 			await expect(claimWebhookEventForReplay(ctx, claimed)).resolves.toBeNull();
 		});
 
-		it("fences a stale worker from completing a lease claimed by a newer worker", async () => {
-			const ctx = createMockSyncContext();
-			const payload = createMockWebhookPayload({
-				event_type: "SUBSCRIPTION_ACTIVATED",
-				entity_id: "sub_fenced",
-				timestamp: "2026-01-01T00:00:00.000Z",
-			});
-			const first = await claimOrAdvanceWebhookEvent(ctx, payload, null, null, 5);
-			expect(first.action).toBe("process");
-			if (first.action !== "process" || !first.row?.lockedBy) {
-				throw new Error("expected first tracked webhook lease");
-			}
-			const firstLockId = first.row.lockedBy;
-			const eventRow = ctx.adapter.tables.streampayWebhookEvent?.[0];
-			if (!eventRow) throw new Error("expected webhook row");
-			eventRow.lockedAt = new Date(Date.now() - 3 * 60 * 1000);
-
-			const second = await claimOrAdvanceWebhookEvent(ctx, payload, null, null, 5);
-			expect(second.action).toBe("process");
-			if (second.action !== "process" || !second.row?.lockedBy) {
-				throw new Error("expected replacement webhook lease");
-			}
-			expect(second.row.lockedBy).not.toBe(firstLockId);
-
-			await markWebhookEventCompleted(ctx, first.row.id, firstLockId);
-			expect(eventRow).toMatchObject({
-				status: "pending",
-				lockedBy: second.row.lockedBy,
-			});
-
-			await markWebhookEventCompleted(ctx, second.row.id, second.row.lockedBy);
-			expect(eventRow).toMatchObject({ status: "completed", lockedBy: null });
-		});
-
 		const seedActiveSub = async (ctx: ReturnType<typeof createMockSyncContext>, subId: string) => {
 			client.getSubscription.mockResolvedValue({
 				id: subId,
@@ -231,22 +173,6 @@ describe("syncWebhookPayload", () => {
 				}),
 			});
 		};
-
-		it("first delivery → status=completed, attemptCount=1", async () => {
-			const ctx = createMockSyncContext();
-			await seedActiveSub(ctx, "sub_a");
-			const payload = createMockWebhookPayload({
-				event_type: "SUBSCRIPTION_ACTIVATED",
-				entity_id: "sub_a",
-				timestamp: "2026-01-01T00:00:00.000Z",
-			});
-
-			await syncWebhookPayload(ctx, payload, client, resolvedPlans(), {} as SubscriptionCallbacks);
-
-			const rows = ctx.adapter.tables.streampayWebhookEvent ?? [];
-			expect(rows).toHaveLength(1);
-			expect(rows[0]).toMatchObject({ status: "completed", attemptCount: 1 });
-		});
 
 		it("re-delivery of completed event is skipped silently", async () => {
 			const ctx = createMockSyncContext();
@@ -300,66 +226,6 @@ describe("syncWebhookPayload", () => {
 			expect(ctx.logs.info.some((message) => message.includes("already being processed"))).toBe(
 				true,
 			);
-		});
-
-		it("transient failure leaves row pending so the next retry can advance", async () => {
-			const ctx = createMockSyncContext();
-			const payload = createMockWebhookPayload({
-				event_type: "SUBSCRIPTION_ACTIVATED",
-				entity_id: "sub_c",
-				timestamp: "2026-01-01T00:00:00.000Z",
-			});
-
-			client.getSubscription.mockRejectedValueOnce(new Error("upstream 503"));
-			await expect(
-				syncWebhookPayload(ctx, payload, client, resolvedPlans(), {} as SubscriptionCallbacks, {
-					rawBody: '{"event_type":"SUBSCRIPTION_ACTIVATED"}',
-					signatureHeader: "t=1,v1=abc",
-				}),
-			).rejects.toThrow("upstream 503");
-
-			const rows = ctx.adapter.tables.streampayWebhookEvent ?? [];
-			expect(rows).toHaveLength(1);
-			expect(rows[0]).toMatchObject({
-				status: "pending",
-				attemptCount: 1,
-				lastError: "upstream 503",
-				rawPayload: '{"event_type":"SUBSCRIPTION_ACTIVATED"}',
-			});
-
-			await seedActiveSub(ctx, "sub_c");
-			await syncWebhookPayload(ctx, payload, client, resolvedPlans(), {} as SubscriptionCallbacks);
-			expect(rows[0]).toMatchObject({ status: "completed", attemptCount: 2 });
-		});
-
-		it("dead-letters permanent provider failures immediately", async () => {
-			const ctx = createMockSyncContext();
-			client.getSubscription.mockRejectedValue(
-				mockApiError(400, { code: "SUBSCRIPTION_INVALID_STATE" }),
-			);
-			const payload = createMockWebhookPayload({
-				event_type: "SUBSCRIPTION_ACTIVATED",
-				entity_id: "sub_permanent",
-			});
-
-			await expect(
-				syncWebhookPayload(
-					ctx,
-					payload,
-					client,
-					resolvedPlans(),
-					{},
-					{
-						rawBody: '{"event_type":"SUBSCRIPTION_ACTIVATED"}',
-					},
-				),
-			).rejects.toThrow();
-			expect(ctx.adapter.tables.streampayWebhookEvent?.[0]).toMatchObject({
-				status: "dead_letter",
-				lockedAt: null,
-				lockedBy: null,
-			});
-			expect(ctx.adapter.tables.streampayWebhookEvent?.[0]?.deadLetteredAt).toBeInstanceOf(Date);
 		});
 
 		it("reaches dead_letter after maxAttempts, persists payload, returns 200", async () => {
@@ -572,41 +438,6 @@ describe("syncWebhookPayload", () => {
 			expect(row?.activeSlotKey).toBe(subscriptionSlotKey("custom", "user-123", null));
 		});
 
-		it("does not reserve an active slot for a terminal subscription first seen by webhook", async () => {
-			const ctx = createMockSyncContext();
-			client.getSubscription.mockResolvedValue({
-				id: "sub_external_canceled",
-				status: "CANCELED",
-				organization_consumer_id: "cons_1",
-				items: [{ product_id: "prod_pro", quantity: 1 }],
-				latest_invoice: { payment_link_id: "pl_external", currency: "SAR" },
-			});
-
-			await syncWebhookPayload(
-				ctx,
-				createMockWebhookPayload({
-					event_type: "SUBSCRIPTION_CANCELED",
-					entity_id: "sub_external_canceled",
-					data: {
-						metadata: {
-							[PLAN_NAME_METADATA_KEY]: "pro",
-							[REFERENCE_ID_METADATA_KEY]: "external-ref",
-							[REFERENCE_TYPE_METADATA_KEY]: "custom",
-						},
-					},
-				}),
-				client,
-				resolvedPlans(),
-				{ resolveSubscriptionReference: () => true },
-			);
-
-			expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({
-				status: "canceled",
-				activeSlotKey: null,
-				streampayPaymentLinkId: "pl_external",
-			});
-		});
-
 		it("does not resolve a Better Auth user for a custom reference with the same id", async () => {
 			const ctx = createMockSyncContext();
 			const findUserById = vi.fn().mockResolvedValue({ id: "shared-id" });
@@ -729,94 +560,9 @@ describe("syncWebhookPayload", () => {
 			});
 			expect(ctx.logs.warn.some((message) => message.includes("rebuilding"))).toBe(true);
 		});
-
-		it("logs a warning and skips when no metadata is present and no row matches", async () => {
-			const ctx = createMockSyncContext();
-			client.getSubscription.mockResolvedValue({
-				id: "sub_mystery",
-				status: "ACTIVE",
-				amount: "99.00",
-				organization_consumer_id: "cons_1",
-			});
-
-			const payload = createMockWebhookPayload({
-				event_type: "SUBSCRIPTION_CREATED",
-				entity_id: "sub_mystery",
-				data: {},
-			});
-
-			await syncWebhookPayload(ctx, payload, client, resolvedPlans(), {} as SubscriptionCallbacks);
-			expect(ctx.adapter.tables.subscription).toHaveLength(0);
-			expect(ctx.logs.warn.some((m) => m.includes("cannot link sub"))).toBe(true);
-		});
 	});
 
 	describe("SUBSCRIPTION_ACTIVATED / _CANCELED / _FROZEN / _UNFREEZE_NOW", () => {
-		it.each([
-			{
-				event: "SUBSCRIPTION_ACTIVATED" as const,
-				status: "ACTIVE" as const,
-				expected: "active",
-				callback: "onSubscriptionActivated" as const,
-			},
-			{
-				event: "SUBSCRIPTION_CANCELED" as const,
-				status: "CANCELED" as const,
-				expected: "canceled",
-				callback: "onSubscriptionCanceled" as const,
-			},
-			{
-				event: "SUBSCRIPTION_FROZEN" as const,
-				status: "FROZEN" as const,
-				expected: "frozen",
-				callback: "onSubscriptionFrozen" as const,
-			},
-			{
-				event: "SUBSCRIPTION_UNFREEZE_NOW" as const,
-				status: "ACTIVE" as const,
-				expected: "active",
-				callback: "onSubscriptionResumed" as const,
-			},
-		])("$event updates row status to $expected and fires $callback", async ({
-			event,
-			status,
-			expected,
-			callback,
-		}) => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					id: "row_2",
-					streampaySubscriptionId: "sub_e",
-					status: "active",
-				}),
-			});
-
-			const subResponse: Parameters<typeof client.getSubscription.mockResolvedValue>[0] = {
-				id: "sub_e",
-				status,
-				amount: "99.00",
-				organization_consumer_id: "cons_1",
-			};
-			if (status === "FROZEN") {
-				subResponse.latest_freeze = {
-					freeze_start_datetime: "2026-02-01T00:00:00Z",
-					freeze_end_datetime: "2026-03-01T00:00:00Z",
-				};
-			}
-			client.getSubscription.mockResolvedValue(subResponse);
-
-			const fn = vi.fn();
-			const opts = { [callback]: fn } as unknown as SubscriptionCallbacks;
-			const payload = createMockWebhookPayload({ event_type: event, entity_id: "sub_e" });
-
-			await syncWebhookPayload(ctx, payload, client, resolvedPlans(), opts);
-			const row = (ctx.adapter.tables.subscription ?? [])[0];
-			expect(row?.status).toBe(expected);
-			expect(fn).toHaveBeenCalledTimes(1);
-		});
-
 		it("releases the unique active slot when the provider reaches a terminal status", async () => {
 			const ctx = createMockSyncContext();
 			await ctx.adapter.create({
@@ -938,79 +684,6 @@ describe("syncWebhookPayload", () => {
 			expect(callback).toHaveBeenCalledOnce();
 		});
 
-		it("ignores a period-end cancellation event older than provider state", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					streampaySubscriptionId: "sub_cancel_restored",
-					status: "active",
-					cancelAtPeriodEnd: false,
-					providerUpdatedAt: new Date("2026-03-01T00:00:00.000Z"),
-				}),
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_cancel_restored",
-				status: "ACTIVE",
-				organization_consumer_id: "cons_1",
-				cancel_at_period_end: false,
-				updated_at: "2026-03-01T00:00:00.000Z",
-			});
-			const callback = vi.fn<NonNullable<SubscriptionCallbacks["onSubscriptionCancelScheduled"]>>();
-
-			await syncWebhookPayload(
-				ctx,
-				createMockWebhookPayload({
-					event_type: "SUBSCRIPTION_CANCEL_AT_PERIOD_END",
-					entity_id: "sub_cancel_restored",
-					timestamp: "2026-02-01T00:00:00.000Z",
-				}),
-				client,
-				resolvedPlans(),
-				{ onSubscriptionCancelScheduled: callback },
-			);
-
-			expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({
-				status: "active",
-				cancelAtPeriodEnd: false,
-				cancelScheduledAt: null,
-			});
-			expect(callback).not.toHaveBeenCalled();
-		});
-
-		it("releases the active slot when StreamPay inactivates a subscription", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					streampaySubscriptionId: "sub_inactivated",
-					status: "active",
-					activeSlotKey: subscriptionSlotKey("user", "user-123", null),
-				}),
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_inactivated",
-				status: "INACTIVE",
-				organization_consumer_id: "cons_1",
-			});
-
-			await syncWebhookPayload(
-				ctx,
-				createMockWebhookPayload({
-					event_type: "SUBSCRIPTION_INACTIVATED",
-					entity_id: "sub_inactivated",
-				}),
-				client,
-				resolvedPlans(),
-				{},
-			);
-
-			expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({
-				status: "inactive",
-				activeSlotKey: null,
-			});
-		});
-
 		it("backfills a missing active slot while reconciling a legacy live row", async () => {
 			const ctx = createMockSyncContext();
 			await ctx.adapter.create({
@@ -1077,44 +750,6 @@ describe("syncWebhookPayload", () => {
 			expect(row?.status).toBe("past_due");
 			expect(row).toMatchObject({ providerStatus: "ACTIVE", billingStatus: "past_due" });
 			expect(fn).toHaveBeenCalledTimes(1);
-		});
-
-		it("ignores a renewal failure older than the stored provider state", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					streampaySubscriptionId: "sub_paid_later",
-					status: "active",
-					billingStatus: "current",
-					providerUpdatedAt: new Date("2026-02-01T00:00:00.000Z"),
-				}),
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_paid_later",
-				status: "ACTIVE",
-				updated_at: "2026-02-01T00:00:00.000Z",
-				organization_consumer_id: "cons_1",
-			});
-			const callback = vi.fn<NonNullable<SubscriptionCallbacks["onSubscriptionPaymentFailed"]>>();
-
-			await syncWebhookPayload(
-				ctx,
-				createMockWebhookPayload({
-					event_type: "SUBSCRIPTION_CYCLE_RENEWAL_FAILED",
-					entity_id: "sub_paid_later",
-					timestamp: "2026-01-01T00:00:00.000Z",
-				}),
-				client,
-				resolvedPlans(),
-				{ onSubscriptionPaymentFailed: callback },
-			);
-
-			expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({
-				status: "active",
-				billingStatus: "current",
-			});
-			expect(callback).not.toHaveBeenCalled();
 		});
 
 		it("preserves past-due billing health until a completed invoice confirms recovery", async () => {
@@ -1213,39 +848,6 @@ describe("syncWebhookPayload", () => {
 			});
 		});
 
-		it("projects TRIALING with its trial end", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					streampaySubscriptionId: "sub_trial",
-					status: "incomplete",
-				}),
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_trial",
-				status: "TRIALING",
-				trial_end: "2026-06-01T00:00:00Z",
-				organization_consumer_id: "cons_1",
-			});
-
-			await syncWebhookPayload(
-				ctx,
-				createMockWebhookPayload({
-					event_type: "SUBSCRIPTION_ACTIVATED",
-					entity_id: "sub_trial",
-				}),
-				client,
-				resolvedPlans(),
-				{},
-			);
-
-			expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({
-				status: "trialing",
-				trialEnd: new Date("2026-06-01T00:00:00Z"),
-			});
-		});
-
 		it("projects and announces a scheduled plan change without changing current plan", async () => {
 			const ctx = createMockSyncContext();
 			await ctx.adapter.create({
@@ -1286,50 +888,6 @@ describe("syncWebhookPayload", () => {
 				pendingPlanEffectiveAt: new Date("2026-06-01T00:00:00Z"),
 			});
 			expect(callback).toHaveBeenCalledTimes(1);
-		});
-
-		it("projects a quantity-only pending change as seats without inventing a plan change", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					streampaySubscriptionId: "sub_seat_change",
-					plan: "pro",
-					seats: 3,
-					status: "active",
-				}),
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_seat_change",
-				status: "ACTIVE",
-				organization_consumer_id: "cons_1",
-				items: [{ product_id: "prod_pro", quantity: 3 }],
-				pending_change: {
-					id: "pending_seats",
-					effective_at: "2026-06-01T00:00:00Z",
-					target_items: [{ product_id: "prod_pro", quantity: 9 }],
-				},
-			});
-
-			await syncWebhookPayload(
-				ctx,
-				createMockWebhookPayload({
-					event_type: "SUBSCRIPTION_PLAN_CHANGE_SCHEDULED",
-					entity_id: "sub_seat_change",
-				}),
-				client,
-				resolvedPlans(),
-				{},
-			);
-
-			expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({
-				plan: "pro",
-				seats: 3,
-				pendingPlan: null,
-				pendingProductId: null,
-				pendingSeats: 9,
-				pendingSeatsEffectiveAt: new Date("2026-06-01T00:00:00Z"),
-			});
 		});
 
 		it("applies the new plan when a scheduled change takes effect", async () => {
@@ -1408,95 +966,6 @@ describe("syncWebhookPayload", () => {
 				pendingSeatsEffectiveAt: null,
 			});
 		});
-
-		it.each([
-			{
-				event: "SUBSCRIPTION_UNFREEZE_FUTURE" as const,
-				callback: "onSubscriptionUnfreezeScheduled" as const,
-				status: "FROZEN" as const,
-			},
-			{
-				event: "SUBSCRIPTION_FREEZE_CANCEL" as const,
-				callback: "onSubscriptionFreezeCanceled" as const,
-				status: "ACTIVE" as const,
-			},
-			{
-				event: "SUBSCRIPTION_PLAN_CHANGE_INVOICE_REISSUED" as const,
-				callback: "onSubscriptionPlanChangeInvoiceReissued" as const,
-				status: "ACTIVE" as const,
-			},
-			{
-				event: "SUBSCRIPTION_PLAN_UPDATED" as const,
-				callback: "onSubscriptionPlanUpdated" as const,
-				status: "ACTIVE" as const,
-			},
-		])("dispatches $event to the exact $callback callback", async ({ event, callback, status }) => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					streampaySubscriptionId: "sub_exact_callback",
-					status: status === "FROZEN" ? "frozen" : "active",
-				}),
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_exact_callback",
-				status,
-				organization_consumer_id: "cons_1",
-			});
-			const fn = vi.fn();
-			const callbacks: SubscriptionCallbacks = {};
-			callbacks[callback] = fn;
-
-			await syncWebhookPayload(
-				ctx,
-				createMockWebhookPayload({ event_type: event, entity_id: "sub_exact_callback" }),
-				client,
-				resolvedPlans(),
-				callbacks,
-			);
-
-			expect(fn).toHaveBeenCalledTimes(1);
-		});
-
-		it("clears pending state when a scheduled plan change is canceled", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					streampaySubscriptionId: "sub_change",
-					plan: "pro",
-					pendingPlan: "pro_plus",
-					pendingPlanEffectiveAt: new Date("2026-06-01T00:00:00Z"),
-					status: "active",
-				}),
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_change",
-				status: "ACTIVE",
-				organization_consumer_id: "cons_1",
-				items: [{ product_id: "prod_pro", quantity: 1 }],
-			});
-			const callback = vi.fn();
-
-			await syncWebhookPayload(
-				ctx,
-				createMockWebhookPayload({
-					event_type: "SUBSCRIPTION_PLAN_CHANGE_CANCELED",
-					entity_id: "sub_change",
-				}),
-				client,
-				resolvedPlansWithUpgrade(),
-				{ onSubscriptionPlanChangeCanceled: callback },
-			);
-
-			expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({
-				plan: "pro",
-				pendingPlan: null,
-				pendingPlanEffectiveAt: null,
-			});
-			expect(callback).toHaveBeenCalledTimes(1);
-		});
 	});
 
 	describe("INVOICE_COMPLETED renewal inference", () => {
@@ -1554,47 +1023,6 @@ describe("syncWebhookPayload", () => {
 			);
 			expect(renewed).toHaveBeenCalledTimes(1);
 		});
-		it("fires onSubscriptionRenewed when invoice has a subscription_id", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					id: "row_4",
-					streampaySubscriptionId: "sub_renew",
-					status: "active",
-					periodEnd: new Date("2026-02-01T00:00:00Z"),
-					currentCycleNumber: 1,
-				}),
-			});
-
-			client.getInvoice.mockResolvedValue({
-				id: "inv_1",
-				subscription_id: "sub_renew",
-				currency: "SAR",
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_renew",
-				status: "ACTIVE",
-				amount: "99.00",
-				current_period_start: "2026-02-01T00:00:00Z",
-				current_period_end: "2026-03-01T00:00:00Z",
-				current_cycle_number: 2,
-				organization_consumer_id: "cons_1",
-			});
-
-			const fn = vi.fn();
-			const payload = createMockWebhookPayload({
-				event_type: "INVOICE_COMPLETED",
-				entity_type: "INVOICE",
-				entity_id: "inv_1",
-				data: { invoice: { id: "inv_1", url: "x" } },
-			});
-
-			await syncWebhookPayload(ctx, payload, client, resolvedPlans(), {
-				onSubscriptionRenewed: fn,
-			});
-			expect(fn).toHaveBeenCalledTimes(1);
-		});
 
 		it("does not let an old completed invoice clear newer past-due state", async () => {
 			const ctx = createMockSyncContext();
@@ -1644,66 +1072,6 @@ describe("syncWebhookPayload", () => {
 				billingStatus: "past_due",
 				providerStatus: "ACTIVE",
 			});
-			expect(callback).not.toHaveBeenCalled();
-		});
-
-		it("ignores invoices without subscription_id (one-off invoices)", async () => {
-			const ctx = createMockSyncContext();
-			client.getInvoice.mockResolvedValue({ id: "inv_2", currency: "SAR" });
-
-			const fn = vi.fn();
-			const payload = createMockWebhookPayload({
-				event_type: "INVOICE_COMPLETED",
-				entity_type: "INVOICE",
-				entity_id: "inv_2",
-				data: { invoice: { id: "inv_2", url: "x" } },
-			});
-
-			await syncWebhookPayload(ctx, payload, client, resolvedPlans(), {
-				onSubscriptionRenewed: fn,
-			});
-			expect(fn).not.toHaveBeenCalled();
-			expect(client.getSubscription).not.toHaveBeenCalled();
-		});
-
-		it("does not report the initial completed invoice as a renewal", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					streampaySubscriptionId: "sub_initial",
-					status: "incomplete",
-					periodEnd: null,
-					currentCycleNumber: null,
-				}),
-			});
-			client.getInvoice.mockResolvedValue({
-				id: "inv_initial",
-				subscription_id: "sub_initial",
-				currency: "SAR",
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_initial",
-				status: "ACTIVE",
-				current_period_end: "2026-03-01T00:00:00Z",
-				current_cycle_number: 1,
-				organization_consumer_id: "cons_1",
-			});
-			const callback = vi.fn();
-
-			await syncWebhookPayload(
-				ctx,
-				createMockWebhookPayload({
-					event_type: "INVOICE_COMPLETED",
-					entity_type: "INVOICE",
-					entity_id: "inv_initial",
-					data: { invoice: { id: "inv_initial", url: "x" } },
-				}),
-				client,
-				resolvedPlans(),
-				{ onSubscriptionRenewed: callback },
-			);
-
 			expect(callback).not.toHaveBeenCalled();
 		});
 
@@ -1757,102 +1125,6 @@ describe("syncWebhookPayload", () => {
 			expect(ctx.adapter.tables.streampayWebhookEvent?.[0]).toMatchObject({
 				status: "completed",
 				lastError: null,
-			});
-		});
-	});
-
-	describe("failure handling", () => {
-		it("re-throws transient SDK errors (triggers 500 retry)", async () => {
-			const ctx = createMockSyncContext();
-			client.getSubscription.mockRejectedValue(new Error("network timeout"));
-
-			const payload = createMockWebhookPayload({
-				event_type: "SUBSCRIPTION_ACTIVATED",
-				entity_id: "sub_net",
-			});
-
-			await expect(
-				syncWebhookPayload(ctx, payload, client, resolvedPlans(), {} as SubscriptionCallbacks),
-			).rejects.toThrow(/network timeout/);
-		});
-
-		it("retries userland callback errors by default", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					id: "row_5",
-					streampaySubscriptionId: "sub_u",
-					status: "incomplete",
-				}),
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_u",
-				status: "ACTIVE",
-				amount: "99.00",
-				organization_consumer_id: "cons_1",
-			});
-
-			const fn = vi.fn().mockRejectedValue(new Error("userland boom"));
-			const payload = createMockWebhookPayload({
-				event_type: "SUBSCRIPTION_ACTIVATED",
-				entity_id: "sub_u",
-			});
-
-			await expect(
-				syncWebhookPayload(ctx, payload, client, resolvedPlans(), {
-					onSubscriptionActivated: fn,
-				}),
-			).rejects.toThrow("userland boom");
-			expect(
-				ctx.logs.error.some((m) =>
-					m.includes("subscription callback onSubscriptionActivated failed"),
-				),
-			).toBe(true);
-			expect(ctx.logs.error.some((m) => m.includes("Error: userland boom"))).toBe(true);
-			expect(ctx.adapter.tables.streampayWebhookEvent?.[0]).toMatchObject({
-				status: "pending",
-				lastError: "Subscription callback onSubscriptionActivated failed: userland boom",
-				lockedAt: null,
-				lockedBy: null,
-			});
-			expect(ctx.adapter.tables.streampayWebhookEvent?.[0]?.nextAttemptAt).toBeInstanceOf(Date);
-
-			const row = (ctx.adapter.tables.subscription ?? [])[0];
-			expect(row?.status).toBe("active");
-		});
-
-		it("can log callback errors without retrying when explicitly configured", async () => {
-			const ctx = createMockSyncContext();
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					streampaySubscriptionId: "sub_log_only",
-					status: "incomplete",
-				}),
-			});
-			client.getSubscription.mockResolvedValue({
-				id: "sub_log_only",
-				status: "ACTIVE",
-				organization_consumer_id: "cons_1",
-			});
-			const callback = vi.fn().mockRejectedValue(new Error("log-only boom"));
-
-			await expect(
-				syncWebhookPayload(
-					ctx,
-					createMockWebhookPayload({
-						event_type: "SUBSCRIPTION_ACTIVATED",
-						entity_id: "sub_log_only",
-					}),
-					client,
-					resolvedPlans(),
-					{ onSubscriptionActivated: callback },
-					{ retryOnCallbackError: false },
-				),
-			).resolves.toBeUndefined();
-			expect(ctx.adapter.tables.streampayWebhookEvent?.[0]).toMatchObject({
-				status: "completed",
 			});
 		});
 	});

@@ -1,8 +1,0 @@
-{
-	"status": 400,
-	"body": {
-		"type": "webhook_verification_throttled",
-		"message": "Please wait a minute before requesting a new code",
-		"errors": null
-	}
-}

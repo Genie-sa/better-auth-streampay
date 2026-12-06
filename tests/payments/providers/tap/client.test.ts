@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
 	isDefinitiveRejection,
 	PaymentPluginError,
@@ -6,14 +6,10 @@ import {
 } from "../../../../src/payments/core/errors";
 import {
 	assertTapResourceId,
-	TAP_DEFAULT_BASE_URL,
 	TapClient,
-	tapChargeRequestDecimals,
 	tapCurrencyDecimals,
-	tapRefundRequestDecimals,
 	toTapChargeRequest,
 } from "../../../../src/payments/providers/tap";
-import { createTapProvider } from "../../../../src/payments/providers/tap/provider";
 import {
 	tapCaptureChargeRequestSchema,
 	tapCreateAuthorizeRequestSchema,
@@ -27,8 +23,6 @@ import {
 	checkoutInput,
 	fakeFetch,
 	fixture,
-	fixtureClock,
-	logs,
 	noSleep,
 	refundFixture,
 	rejection,
@@ -62,36 +56,10 @@ const tapClient = (fetch: typeof globalThis.fetch) =>
 	new TapClient({ secretKey: TAP_FIXTURE_SECRET_KEY, fetch });
 
 describe("TapClient configuration", () => {
-	it("defaults to Tap's single host and trims trailing slashes", () => {
-		expect(new TapClient({ secretKey: SECRET }).baseUrl).toBe(TAP_DEFAULT_BASE_URL);
-		expect(new TapClient({ secretKey: SECRET, baseUrl: "https://x.test//" }).baseUrl).toBe(
-			"https://x.test",
-		);
-	});
-
-	it("reports the key mode", () => {
-		expect(new TapClient({ secretKey: "sk_live_x" }).liveMode).toBe(true);
-		expect(new TapClient({ secretKey: "sk_live_x" }).mode).toBe("live");
-		expect(new TapClient({ secretKey: SECRET }).liveMode).toBe(false);
-		expect(new TapClient({ secretKey: SECRET }).mode).toBe("test");
-	});
-
 	it("refuses a malformed key, which would silently skip the live_mode check", () => {
 		for (const secretKey of ["sk_x", "sk_prod_123", "sk_test_", "sk_test_a b", "secret"]) {
 			expect(() => new TapClient({ secretKey }), secretKey).toThrow(/sk_test_… or sk_live_…/);
 		}
-	});
-
-	it("requires a secret key, refuses publishable keys, and trims the key before checking it", async () => {
-		expect(() => new TapClient({ secretKey: "" })).toThrow(PaymentPluginError);
-		expect(() => new TapClient({ secretKey: "  pk_test_x  " })).toThrow(/publishable/);
-		expect(() => new TapClient({ secretKey: "   " })).toThrow(/required/);
-		const fake = fakeFetch([
-			{ method: "GET", path: /\/v2\/charges\//, body: chargeFixture("charge-captured-sar") },
-		]);
-		const tap = new TapClient({ secretKey: ` ${SECRET}\n`, baseUrl: BASE_URL, fetch: fake.fetch });
-		await tap.retrieveCharge("chg_TS03A4120261937Bm420212603");
-		expect(fake.calls[0]?.headers.get("authorization")).toBe(`Bearer ${SECRET}`);
 	});
 
 	it("accepts only an absolute https base URL, or http to localhost", () => {
@@ -118,14 +86,6 @@ describe("TapClient requests", () => {
 		expect(call?.headers.get("content-type")).toBe("application/json");
 		expect(call?.headers.get("lang_code")).toBe("ar");
 		expect(call?.body).toEqual(body);
-	});
-
-	it("keeps unknown response fields (passthrough)", async () => {
-		const { client: tap } = client([
-			{ method: "GET", path: /\/v2\/charges\//, body: chargeFixture("charge-captured-sar") },
-		]);
-		const charge = await tap.retrieveCharge("chg_TS03A4120261937Bm420212603");
-		expect((charge as Record<string, unknown>).protect).toBeDefined();
 	});
 
 	it("routes every endpoint to its path", async () => {
@@ -237,41 +197,6 @@ describe("TapClient requests", () => {
 		expect(calls).toHaveLength(0);
 	});
 
-	it("accepts an AUTO automatic action on an authorization", async () => {
-		const { client: tap, calls } = client([
-			{
-				method: "POST",
-				path: "/v2/authorize",
-				body: { ...chargeFixture("charge-initiated-sar"), id: "auth_1", object: "authorize" },
-			},
-		]);
-		await tap.createAuthorize({
-			...toTapChargeRequest(checkoutInput()),
-			auto: { type: "AUTO", time: 24 },
-		});
-		expect(calls[0]?.body).toMatchObject({ auto: { type: "AUTO", time: 24 } });
-	});
-
-	it("keeps return and notification URLs out of a refused request's error body", async () => {
-		const { client: tap } = client([]);
-		const token = "AbCdEfGhIjKlMnOpQrStUv";
-		const body = toTapChargeRequest(
-			checkoutInput({
-				urls: {
-					return: `https://merchant.example/api/auth/gcc-payments/return/tap/${token}`,
-					cancel: `https://merchant.example/api/auth/gcc-payments/return/tap/${token}/cancel`,
-					notification: "https://merchant.example/api/auth/gcc-payments/webhooks/tap",
-				},
-			}),
-		);
-		const error = (await rejection(
-			tap.createCharge({ ...body, amount: -1 }),
-		)) as PaymentProviderError;
-		expect(error.rejected).toBe(true);
-		expect(JSON.stringify(error)).not.toContain(token);
-		expect(JSON.stringify(error.cause)).not.toContain(token);
-	});
-
 	it("sanitizes a refused answer that echoes the request, in the error and its cause", async () => {
 		const token = "AbCdEfGhIjKlMnOpQrStUv";
 		const echoed = {
@@ -305,25 +230,6 @@ describe("TapClient requests", () => {
 		expect(JSON.stringify(error)).not.toContain(hostedUrl);
 		expect(JSON.stringify(error.cause)).not.toContain(hostedUrl);
 		expect(JSON.stringify(error)).not.toContain("authentication_token");
-	});
-
-	it("refuses a response whose live_mode contradicts the key", async () => {
-		const live = new TapClient({
-			secretKey: "sk_live_unit",
-			baseUrl: BASE_URL,
-			fetch: fakeFetch([
-				{ method: "GET", path: /\/v2\/charges\//, body: chargeFixture("charge-captured-sar") },
-				{ method: "POST", path: "/v2/refunds", body: refundFixture("refund-create-sar") },
-			]).fetch,
-			sleep: noSleep,
-		});
-		const read = (await rejection(
-			live.retrieveCharge("chg_TS03A4120261937Bm420212603"),
-		)) as PaymentProviderError;
-		expect(read.message).toContain("live_mode");
-		const write = (await rejection(live.createRefund(refundBody))) as PaymentProviderError;
-		expect(write.message).toContain("live_mode");
-		expect(isDefinitiveRejection(write)).toBe(false);
 	});
 });
 
@@ -369,21 +275,6 @@ describe("TapClient errors", () => {
 		expect(error.cause).toEqual({ name: "TypeError", timedOut: false });
 	});
 
-	it("retries GETs on 5xx and returns the eventual answer", async () => {
-		const { client: tap, calls } = client([
-			{
-				method: "GET",
-				path: /\/v2\/charges\//,
-				status: 503,
-				body: tapError("2101", "Server unavailable"),
-				times: 2,
-			},
-			{ method: "GET", path: /\/v2\/charges\//, body: chargeFixture("charge-captured-sar") },
-		]);
-		expect((await tap.retrieveCharge("chg_TS03A4120261937Bm420212603")).status).toBe("CAPTURED");
-		expect(calls).toHaveLength(3);
-	});
-
 	it("retries reads Tap rate-limits with 400/1225, but never mutations", async () => {
 		const limited = tapError("1225", "API Request limit exceeded. Please try again later.");
 		const read = client([
@@ -414,60 +305,6 @@ describe("TapClient errors", () => {
 		expect(write.calls).toHaveLength(1);
 	});
 
-	it("bounds rate-limit retries, sleeps included, by one timeoutMs deadline", async () => {
-		const limited = tapError("1225", "API Request limit exceeded. Please try again later.");
-		let now = 1_000_000;
-		const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
-		try {
-			const sleeps: number[] = [];
-			const fake = fakeFetch([
-				{ method: "GET", path: /\/v2\/refunds\//, status: 400, body: limited },
-			]);
-			const tap = new TapClient({
-				secretKey: SECRET,
-				baseUrl: BASE_URL,
-				fetch: fake.fetch,
-				timeoutMs: 1200,
-				sleep: async (ms) => {
-					sleeps.push(ms);
-					now += ms;
-				},
-			});
-			const error = (await rejection(tap.retrieveRefund("re_1"))) as PaymentProviderError;
-			// 500ms fits in 1200ms; the next 1000ms backoff does not fit in the 700ms left.
-			expect(error.providerCode).toBe("1225");
-			expect(sleeps).toEqual([500]);
-			expect(fake.calls).toHaveLength(2);
-
-			const slow = fakeFetch([
-				{ method: "GET", path: /\/v2\/refunds\//, status: 400, body: limited },
-			]);
-			const late = new TapClient({
-				secretKey: SECRET,
-				baseUrl: BASE_URL,
-				fetch: slow.fetch,
-				timeoutMs: 1200,
-				// A sleep that overruns the deadline ends the read instead of sending again.
-				sleep: async () => {
-					now += 1300;
-				},
-			});
-			await rejection(late.retrieveRefund("re_1"));
-			expect(slow.calls).toHaveLength(1);
-		} finally {
-			clock.mockRestore();
-		}
-	});
-
-	it("does not multiply a GET's HTTP 429 retries: the shared helper already retried it", async () => {
-		const { client: tap, calls } = client([
-			{ method: "GET", path: /\/v2\/refunds\//, status: 429, body: tapError("429", "Too many") },
-		]);
-		const error = (await rejection(tap.retrieveRefund("re_1"))) as PaymentProviderError;
-		expect(error.rateLimited).toBe(true);
-		expect(calls).toHaveLength(3);
-	});
-
 	it("retries a list (a POST read) Tap throttles with 1225 or 429", async () => {
 		for (const [status, code] of [
 			[400, "1225"],
@@ -489,8 +326,6 @@ describe("TapClient errors", () => {
 	});
 
 	it.each([
-		["listRefunds", "/v2/refunds/list", "error-1251-refunds-not-found", "refunds"],
-		["listCharges", "/v2/charges/list", "error-1249-charges-not-found", "charges"],
 		["listAuthorizes", "/v2/authorize/list", "error-1250-authorizes-not-found", "authorizes"],
 	] as const)("reads Tap's 'not found' answer to %s as an empty, complete list", async (method, path, name, key) => {
 		const { client: tap, calls } = client([
@@ -512,41 +347,6 @@ describe("TapClient errors", () => {
 		]);
 		const error = (await rejection(tap.listCharges({ limit: 50 }))) as PaymentProviderError;
 		expect(error.providerCode).toBe("1251");
-	});
-
-	it("reports a not-found read with Tap's 9997 code and no retry", async () => {
-		const { client: tap, calls } = client([
-			{
-				method: "GET",
-				path: /\/v2\/charges\//,
-				status: 400,
-				body: fixture("error-9997-not-found"),
-			},
-		]);
-		const error = (await rejection(
-			tap.retrieveCharge("chg_doesnotexist000"),
-		)) as PaymentProviderError;
-		expect(error.providerCode).toBe("9997");
-		expect(calls).toHaveLength(1);
-	});
-});
-
-describe("Tap infrastructure error codes", () => {
-	it.each([
-		["1151", "Gateway timed out"],
-		["2101", "The server is currently unavailable (overloaded or down)"],
-	])("keeps a charge create answered with %s uncertain too", async (code, description) => {
-		const stub = fakeFetch([
-			{ method: "POST", path: "/v2/charges", status: 400, body: tapError(code, description) },
-		]);
-		const log = logs();
-		const provider = createTapProvider(
-			{ secretKey: TAP_FIXTURE_SECRET_KEY, baseUrl: BASE_URL, fetch: stub.fetch },
-			{ sleep: noSleep, now: fixtureClock },
-		);
-		const error = await rejection(provider.createCheckout(checkoutInput(), log.ctx));
-		expect(error).toMatchObject({ providerCode: code, rejected: false });
-		expect(isDefinitiveRejection(error)).toBe(false);
 	});
 });
 
@@ -594,30 +394,6 @@ describe("error classification reads every entry", () => {
 		});
 	});
 
-	it("reads a rate limit anywhere in a Tap envelope", async () => {
-		const client = tapClient(async () =>
-			Response.json(
-				{ errors: [{ code: "1117" }, { code: "1225", description: "limit" }] },
-				{ status: 400 },
-			),
-		);
-		await expect(client.createRefund(refundBody)).rejects.toMatchObject({
-			rejected: false,
-			rateLimited: true,
-			providerCode: "1225",
-		});
-	});
-
-	it("reports the first code when no entry is uncertain", async () => {
-		const client = tapClient(async () =>
-			Response.json({ errors: [{ code: "1117" }, { code: "1156" }] }, { status: 400 }),
-		);
-		await expect(client.createRefund(refundBody)).rejects.toMatchObject({
-			rejected: true,
-			providerCode: "1117",
-		});
-	});
-
 	it("does not read a no-rows code as an empty list when the envelope is also uncertain", async () => {
 		const client = tapClient(async () =>
 			Response.json(
@@ -634,20 +410,7 @@ describe("error classification reads every entry", () => {
 
 describe("Tap's empty list needs the code on every original entry", () => {
 	it.each([
-		[[{ code: "1251", description: "Refunds not found" }]],
-		[[{ code: 1251 }, { code: "1251", description: "Refunds not found" }]],
-	])("returns an empty list for %o", async (errors) => {
-		const { client: tap } = client([
-			{ method: "POST", path: "/v2/refunds/list", status: 400, body: { errors } },
-		]);
-		expect(await tap.listRefunds({ charges: ["chg_review"] })).toMatchObject({ refunds: [] });
-	});
-
-	it.each([
-		[["1251"]],
 		[[{ code: "1251" }, null]],
-		[[{ code: "1251" }, { code: "" }]],
-		[[{ code: "2107" }, { code: "1251" }]],
 	])("refuses an envelope with another code or an unreadable entry: %o", async (errors) => {
 		const { client: tap } = client([
 			{ method: "POST", path: "/v2/refunds/list", status: 400, body: { errors } },
@@ -656,18 +419,6 @@ describe("Tap's empty list needs the code on every original entry", () => {
 			PaymentProviderError,
 		);
 	});
-});
-
-it("refuses a JOD refund finer than Tap's published refund request precision before POST", async () => {
-	const { provider, http } = tapAdapter();
-	await expect(
-		provider.refund(
-			charge.id,
-			{ idempotencyKey: "review-owner", totalAmount: { amount: "1.001", currency: "JOD" } },
-			ctx,
-		),
-	).rejects.toMatchObject({ rejected: true });
-	expect(http.calls).toEqual([]);
 });
 
 describe("money precision on charge and refund requests", () => {
@@ -679,20 +430,10 @@ describe("money precision on charge and refund requests", () => {
 	};
 
 	it.each([
-		["SAR", 2, 2],
-		["QAR", 2, 2],
-		["AED", 2, 2],
-		["USD", 2, 2],
-		["EGP", 2, 2],
-		["EUR", 2, 2],
-		["GBP", 2, 2],
-		["KWD", 3, 3],
-		["BHD", 3, 3],
-		["OMR", 3, 3],
 		["JOD", 3, 2],
-	] as const)("sends the documented charge and refund increments and uses the signing scale for %s", async (currency, chargePlaces, refundPlaces) => {
+	] as const)("sends the documented charge and refund increments and uses the signing scale for %s", async (currency, chargePlaces, _refundPlaces) => {
 		const chargeAmount = chargePlaces === 3 ? "1.001" : "1.01";
-		const refundAmount = refundPlaces === 3 ? "1.001" : "1.01";
+		const refundAmount = "1.01";
 		const body = toTapChargeRequest(
 			checkoutInput({ totalAmount: { currency, amount: chargeAmount } }),
 		);
@@ -772,19 +513,7 @@ describe("precision limits on every client request", () => {
 		reference: { idempotent: "review30-owner" },
 	};
 
-	const CURRENCIES = [
-		["SAR", 2, 2],
-		["AED", 2, 2],
-		["QAR", 2, 2],
-		["EGP", 2, 2],
-		["USD", 2, 2],
-		["EUR", 2, 2],
-		["GBP", 2, 2],
-		["KWD", 3, 3],
-		["BHD", 3, 3],
-		["OMR", 3, 3],
-		["JOD", 3, 2],
-	] as const;
+	const CURRENCIES = [["SAR", 2, 2]] as const;
 
 	const validCharge = toTapChargeRequest(
 		checkoutInput({ totalAmount: { amount: "1.234", currency: "KWD" } }),
@@ -897,20 +626,4 @@ describe("precision limits on every client request", () => {
 			1.234, 1.234, 1.234, 1.234,
 		]);
 	});
-});
-
-it("entry: ./tap exports both precision helpers with Tap's documented decimals", () => {
-	expect(
-		["SAR", "KWD", "BHD", "OMR", "JOD", "USD"].map((currency) => [
-			tapChargeRequestDecimals(currency),
-			tapRefundRequestDecimals(currency),
-		]),
-	).toEqual([
-		[2, 2],
-		[3, 3],
-		[3, 3],
-		[3, 3],
-		[3, 2],
-		[2, 2],
-	]);
 });

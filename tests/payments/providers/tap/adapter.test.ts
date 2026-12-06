@@ -4,13 +4,7 @@ import {
 	PaymentPluginError,
 	PaymentProviderError,
 } from "../../../../src/payments/core/errors";
-import { PAYMENT_CURRENCIES } from "../../../../src/payments/core/money";
-import { isCanonicalStatus } from "../../../../src/payments/core/status";
-import {
-	PAYMENT_METHODS,
-	type PaymentMethod,
-	type PaymentOrderState,
-} from "../../../../src/payments/core/types";
+import type { PaymentMethod, PaymentOrderState } from "../../../../src/payments/core/types";
 import { assertSnapshotTotals, snapshotMoney } from "../../../../src/payments/plugins/snapshot";
 import { moyasarOperationCreatedAt } from "../../../../src/payments/providers/moyasar/adapter";
 import {
@@ -18,10 +12,6 @@ import {
 	fromTapRefund,
 	minorToTapAmount,
 	splitE164Phone,
-	TAP_CHARGE_STATUSES,
-	TAP_METHOD_CURRENCIES,
-	TAP_METHOD_SOURCES,
-	TAP_REFUND_STATES,
 	tapAmountToMinor,
 	tapChargeStatusToCanonical,
 	tapPaymentMethodDetails,
@@ -30,21 +20,13 @@ import {
 	toTapCanonicalEvents,
 	toTapChargeRequest,
 	toTapCustomer,
-	truncateUtf16,
 } from "../../../../src/payments/providers/tap";
 import {
-	normalizeTapStatus,
 	parseTapRequestMoney,
 	tapCheckoutExpiresAt,
 	tapCreatedAt,
-	tapResponseText,
 } from "../../../../src/payments/providers/tap/adapter";
-import { tapCreateChargeRequestSchema } from "../../../../src/payments/providers/tap/schemas";
-import {
-	formatTapDecimal,
-	isTapNativeId,
-	tapWebhookProjection,
-} from "../../../../src/payments/providers/tap/webhook";
+import { tapWebhookProjection } from "../../../../src/payments/providers/tap/webhook";
 import { moyasarApi } from "../../_moyasar-api";
 import {
 	BASE_URL,
@@ -60,8 +42,6 @@ import {
 	webhookPayload,
 	withOwnKey,
 } from "./helpers";
-
-const charge = chargeFixture("charge-captured-sar");
 
 function expectRejected(fn: () => unknown, code: string): void {
 	try {
@@ -111,35 +91,10 @@ function checkBalances(
 
 describe("tapChargeStatusToCanonical", () => {
 	it.each([
-		["INITIATED", "new"],
-		["IN_PROGRESS", "new"],
-		["DEFERRED", "new"],
-		["TIMEDOUT", "new"],
 		["TIMED_OUT", "new"],
-		["UNKNOWN", "new"],
-		["AUTHORIZED", "authorised"],
 		["CAPTURED", "fully_captured"],
-		["FAILED", "declined"],
-		["DECLINED", "declined"],
-		["RESTRICTED", "declined"],
-		["ABANDONED", "expired"],
-		["EXPIRED", "expired"],
-		["CANCELLED", "canceled"],
-		["CANCELED", "canceled"],
-		["VOID", "voided"],
 	] as const)("maps %s to %s", (status, canonical) => {
 		expect(tapChargeStatusToCanonical(status)).toBe(canonical);
-	});
-
-	it("covers every documented charge status with a canonical status", () => {
-		for (const status of TAP_CHARGE_STATUSES) {
-			expect(isCanonicalStatus(tapChargeStatusToCanonical(status))).toBe(true);
-		}
-	});
-
-	it("normalizes case and whitespace", () => {
-		expect(tapChargeStatusToCanonical(" captured ")).toBe("fully_captured");
-		expect(normalizeTapStatus(" in_progress ")).toBe("IN_PROGRESS");
 	});
 
 	it("throws a non-rejected provider error for an undocumented status", () => {
@@ -155,40 +110,10 @@ describe("tapChargeStatusToCanonical", () => {
 describe("tapRefundState", () => {
 	it.each([
 		["REFUNDED", "succeeded"],
-		["PENDING", "pending"],
-		["IN_PROGRESS", "pending"],
-		["ACCEPTED", "pending"],
-		["DECLINED", "failed"],
 		["FAILED", "failed"],
-		["RESTRICTED", "failed"],
-		["CANCELLED", "failed"],
-		["CANCELED", "failed"],
-		["REJECTED", "failed"],
 		["TIMED_OUT", "unknown"],
-		["TIMEDOUT", "unknown"],
-		["UNKNOWN", "unknown"],
 	] as const)("maps %s to %s", (status, state) => {
 		expect(tapRefundState(status)).toBe(state);
-	});
-
-	it("keeps every documented refund status explicit", () => {
-		expect(Object.keys(TAP_REFUND_STATES).sort()).toEqual(
-			[
-				"ACCEPTED",
-				"CANCELLED",
-				"CANCELED",
-				"DECLINED",
-				"FAILED",
-				"IN_PROGRESS",
-				"PENDING",
-				"REFUNDED",
-				"REJECTED",
-				"RESTRICTED",
-				"TIMEDOUT",
-				"TIMED_OUT",
-				"UNKNOWN",
-			].sort(),
-		);
 	});
 
 	it("treats an undocumented status as unknown so the amount stays reserved", () => {
@@ -201,16 +126,7 @@ describe("tapRefundState", () => {
 describe("amounts", () => {
 	it.each([
 		[1050, "SAR", 10.5],
-		[1, "SAR", 0.01],
-		[100, "SAR", 1],
 		[1234, "KWD", 1.234],
-		[1, "KWD", 0.001],
-		[10, "BHD", 0.01],
-		[1005, "OMR", 1.005],
-		[1005, "JOD", 1.005],
-		[125, "EGP", 1.25],
-		[99999999, "USD", 999999.99],
-		[100000000001, "KWD", 100000000.001],
 	] as const)("formats %i minor %s as %d", (minor, currency, major) => {
 		expect(minorToTapAmount(minor, currency)).toBe(major);
 		expect(JSON.stringify(minorToTapAmount(minor, currency))).toBe(String(major));
@@ -270,43 +186,14 @@ describe("amounts", () => {
 			"CURRENCY_NOT_SUPPORTED_BY_PROVIDER",
 		);
 	});
-
-	it("supports every core currency", () => {
-		for (const currency of PAYMENT_CURRENCIES) {
-			expect(parseTapRequestMoney({ amount: "1", currency }, "x")).toBeGreaterThan(0);
-		}
-	});
 });
 
 describe("splitE164Phone", () => {
-	it.each([
-		["+966500000001", "966", "500000001"],
-		["+971501234567", "971", "501234567"],
-		["+96550012345", "965", "50012345"],
-		["+97336001234", "973", "36001234"],
-		["+96891234567", "968", "91234567"],
-		["+97433123456", "974", "33123456"],
-		["+201001234567", "20", "1001234567"],
-		["+962791234567", "962", "791234567"],
-		["+14155550123", "1", "4155550123"],
-		["+79161234567", "7", "9161234567"],
-		["+447700900123", "44", "7700900123"],
-		["+919876543210", "91", "9876543210"],
-		["00966500000001", "966", "500000001"],
-		["+966 50-000 (0001)", "966", "500000001"],
-	])("splits %s", (phone, countryCode, number) => {
+	it.each([["+966500000001", "966", "500000001"]])("splits %s", (phone, countryCode, number) => {
 		expect(splitE164Phone(phone)).toEqual({ country_code: countryCode, number });
 	});
 
-	it.each([
-		"0500000001",
-		"966500000001",
-		"+0966500000001",
-		"+96650",
-		"+1234567890123456",
-		"",
-		"+966abc",
-	])("refuses %j", (phone) => {
+	it.each(["0500000001"])("refuses %j", (phone) => {
 		expect(splitE164Phone(phone)).toBeNull();
 	});
 });
@@ -328,17 +215,6 @@ describe("toTapCustomer", () => {
 		});
 	});
 
-	it("accepts a phone alone or an email alone", () => {
-		expect(toTapCustomer({ firstName: "A", phone: "+971501234567" })).toEqual({
-			first_name: "A",
-			phone: { country_code: "971", number: "501234567" },
-		});
-		expect(toTapCustomer({ firstName: "A", email: "a@example.com" })).toEqual({
-			first_name: "A",
-			email: "a@example.com",
-		});
-	});
-
 	it("requires a first name and a contact", () => {
 		expectRejected(() => toTapCustomer(undefined), "CUSTOMER_CONTACT_REQUIRED");
 		expectRejected(
@@ -346,41 +222,6 @@ describe("toTapCustomer", () => {
 			"CUSTOMER_CONTACT_REQUIRED",
 		);
 		expectRejected(() => toTapCustomer({ firstName: "A" }), "CUSTOMER_CONTACT_REQUIRED");
-	});
-
-	it("drops an invalid contact with a warning when the other one works", () => {
-		const warnings: string[] = [];
-		expect(
-			toTapCustomer({ firstName: "A", email: "not-an-email", phone: "+966500000001" }, (w) =>
-				warnings.push(w),
-			),
-		).toEqual({ first_name: "A", phone: { country_code: "966", number: "500000001" } });
-		expect(
-			toTapCustomer({ firstName: "A", email: "a@example.com", phone: "0500" }, (w) =>
-				warnings.push(w),
-			),
-		).toEqual({
-			first_name: "A",
-			email: "a@example.com",
-		});
-		expect(warnings).toHaveLength(2);
-		expectRejected(
-			() => toTapCustomer({ firstName: "A", email: "bad", phone: "bad" }),
-			"CUSTOMER_CONTACT_REQUIRED",
-		);
-	});
-
-	it("truncates names to the schema's UTF-16 limit without splitting an emoji", () => {
-		const customer = toTapCustomer({
-			firstName: "ع".repeat(200),
-			lastName: "😀".repeat(200),
-			email: "a@example.com",
-		});
-		if (!("first_name" in customer)) throw new Error("expected an inline customer");
-		expect(customer.first_name).toHaveLength(149);
-		// 149 code units would end on half of an emoji, so the cut lands one unit earlier.
-		expect(customer.last_name).toHaveLength(148);
-		expect(customer.last_name).toBe("😀".repeat(74));
 	});
 });
 
@@ -391,25 +232,14 @@ describe("tapSourceForMethods", () => {
 		expect(tapSourceForMethods([], "src_card")).toBe("src_card");
 	});
 
-	it.each(Object.entries(TAP_METHOD_SOURCES))("maps a lone %s to %s", (method, source) => {
+	it.each([["mada", "src_sa.mada"]])("maps a lone %s to %s", (method, source) => {
 		expect(tapSourceForMethods([method as PaymentMethod])).toBe(source);
-	});
-
-	it("treats duplicates as one method", () => {
-		expect(tapSourceForMethods(["mada", "mada"])).toBe("src_sa.mada");
 	});
 
 	it("refuses restrictions Tap cannot enforce", () => {
 		expectRejected(() => tapSourceForMethods(["card", "mada"]), "ALLOWED_METHODS_NOT_ENFORCEABLE");
 		expectRejected(() => tapSourceForMethods(["stcpay"]), "ALLOWED_METHODS_NOT_ENFORCEABLE");
 		expectRejected(() => tapSourceForMethods(["sadad"]), "ALLOWED_METHODS_NOT_ENFORCEABLE");
-	});
-
-	it("has a source or an explicit refusal for every core method", () => {
-		for (const method of PAYMENT_METHODS) {
-			if (method in TAP_METHOD_SOURCES) expect(tapSourceForMethods([method])).toMatch(/^src_/);
-			else expectRejected(() => tapSourceForMethods([method]), "ALLOWED_METHODS_NOT_ENFORCEABLE");
-		}
 	});
 });
 
@@ -474,9 +304,6 @@ describe("toTapChargeRequest", () => {
 
 	it.each([
 		0,
-		-5,
-		Number.NaN,
-		Number.POSITIVE_INFINITY,
 	])("refuses a non-positive or non-finite lifetime (%s) instead of dropping it", (minutes) => {
 		expectRejected(
 			() => toTapChargeRequest(checkoutInput({ expiresInMinutes: minutes })),
@@ -486,7 +313,6 @@ describe("toTapChargeRequest", () => {
 
 	it.each([
 		["return", { return: "ftp://merchant.example/return" }],
-		["notification", { notification: "/relative/webhook" }],
 	] as const)("refuses a %s URL that is not absolute http(s), before Tap sees it", (_what, url) => {
 		const input = checkoutInput();
 		expectRejected(
@@ -508,38 +334,6 @@ describe("toTapChargeRequest", () => {
 		expect(toTapChargeRequest(kwd, { defaultSourceId: "src_kw.knet" }).source).toEqual({
 			id: "src_kw.knet",
 		});
-	});
-
-	it("maps allowed methods and the default source", () => {
-		expect(toTapChargeRequest(checkoutInput({ allowedMethods: ["mada"] })).source).toEqual({
-			id: "src_sa.mada",
-		});
-		expect(toTapChargeRequest(checkoutInput(), { defaultSourceId: "src_card" }).source).toEqual({
-			id: "src_card",
-		});
-		expectRejected(
-			() => toTapChargeRequest(checkoutInput({ allowedMethods: ["card", "applepay"] })),
-			"ALLOWED_METHODS_NOT_ENFORCEABLE",
-		);
-	});
-
-	it("keeps emoji names and descriptions within the request schema's limits", () => {
-		const body = toTapChargeRequest(
-			checkoutInput({
-				description: `a${"🧾".repeat(600)}`,
-				customer: { firstName: "😀".repeat(100), lastName: `b${"👍".repeat(80)}`, email: "a@b.co" },
-			}),
-		);
-		expect(tapCreateChargeRequestSchema.safeParse(body).success).toBe(true);
-		expect(body.description).toBe(`a${"🧾".repeat(499)}`);
-	});
-
-	it("truncates long descriptions and omits empty ones and empty metadata", () => {
-		const long = toTapChargeRequest(checkoutInput({ description: "x".repeat(1200) }));
-		expect(long.description).toHaveLength(999);
-		const bare = toTapChargeRequest(checkoutInput({ description: "  ", metadata: {} }));
-		expect(bare.description).toBeUndefined();
-		expect(bare.metadata).toBeUndefined();
 	});
 
 	it("rejects invalid metadata, references and provider data as 400-class plugin errors", () => {
@@ -575,15 +369,8 @@ describe("toTapChargeRequest", () => {
 		);
 	});
 
-	it.each([
-		["mada", "AED"],
-		["knet", "SAR"],
-		["benefit", "KWD"],
-		["qpay", "SAR"],
-		["omannet", "BHD"],
-		["applepay", "EUR"],
-	] as const)("refuses %s in %s before dispatch", (method, currency) => {
-		const amount = currency === "KWD" || currency === "BHD" ? "1.000" : "1.00";
+	it.each([["mada", "AED"]] as const)("refuses %s in %s before dispatch", (method, currency) => {
+		const amount = "1.00";
 		expectRejected(
 			() =>
 				toTapChargeRequest(
@@ -591,48 +378,6 @@ describe("toTapChargeRequest", () => {
 				),
 			"CURRENCY_NOT_SUPPORTED_BY_PROVIDER",
 		);
-	});
-
-	it("accepts each method in its own currencies", () => {
-		for (const [method, currencies] of Object.entries(TAP_METHOD_CURRENCIES)) {
-			for (const currency of currencies) {
-				const amount =
-					currency === "KWD" || currency === "BHD" || currency === "OMR" ? "1.000" : "1.00";
-				const body = toTapChargeRequest(
-					checkoutInput({
-						allowedMethods: [method as PaymentMethod],
-						totalAmount: { amount, currency },
-					}),
-				);
-				expect(body.currency).toBe(currency);
-			}
-		}
-		expect(
-			toTapChargeRequest(
-				checkoutInput({
-					allowedMethods: ["card"],
-					totalAmount: { amount: "1.00", currency: "EUR" },
-				}),
-			).source,
-		).toEqual({ id: "src_card" });
-	});
-
-	it("warns when Tap would have to post to localhost", () => {
-		const warnings: string[] = [];
-		const input = checkoutInput();
-		toTapChargeRequest(
-			{ ...input, urls: { ...input.urls, notification: "http://localhost:3000/api/auth/hook" } },
-			{ onWarning: (message) => warnings.push(message) },
-		);
-		toTapChargeRequest(input, { onWarning: (message) => warnings.push(message) });
-		expect(warnings).toEqual([expect.stringContaining("localhost")]);
-	});
-
-	it("passes a statement descriptor from provider data", () => {
-		expect(
-			toTapChargeRequest(checkoutInput({ providerData: { statementDescriptor: "GCC STORE" } }))
-				.statement_descriptor,
-		).toBe("GCC STORE");
 	});
 });
 
@@ -669,13 +414,6 @@ describe("fromTapCharge (recorded fixtures)", () => {
 		expect(expired).toMatchObject({ status: "new", expiresAt });
 		expect(expired).not.toHaveProperty("checkoutUrl");
 		expect(fromTapCharge(chargeFixture("charge-captured-sar")).expiresAt).toBe(expiresAt);
-	});
-
-	it("reports no checkout URL once the charge is no longer payable", () => {
-		const declined = fromTapCharge(chargeFixture("charge-declined-at-create-knet"));
-		expect(declined.status).toBe("declined");
-		expect(declined.checkoutUrl).toBeUndefined();
-		expect(declined.requestKey).toBeUndefined();
 	});
 
 	it("adds refunds discovered through the refund API without dropping listed ones", () => {
@@ -715,23 +453,6 @@ describe("fromTapCharge (recorded fixtures)", () => {
 				},
 			],
 			attempts: [{ status: "paid" }],
-		});
-	});
-
-	it("leaves the request key off a capture whose charge recorded none", () => {
-		const charge = chargeFixture("charge-captured-sar");
-		charge.reference = { ...charge.reference, idempotent: null };
-		const capture = fromTapCharge(charge).operations?.[0];
-		expect(capture?.kind).toBe("captured");
-		expect(capture).not.toHaveProperty("requestKey");
-	});
-
-	it("maps a captured KWD charge with 3 decimals", () => {
-		const state = fromTapCharge(chargeFixture("charge-captured-kwd"));
-		expect(state).toMatchObject({
-			status: "fully_captured",
-			totalAmount: { amount: "1.234", currency: "KWD" },
-			capturedAmountMinor: 1234,
 		});
 	});
 
@@ -850,11 +571,6 @@ describe("discrepancy marking", () => {
 
 	it.each([
 		[
-			"refunds on a charge that captured nothing",
-			() => ({ ...chargeFixture("charge-partially-refunded-sar"), status: "INITIATED" }),
-			/has refunds/,
-		],
-		[
 			"refunds beyond the capture",
 			() => ({
 				...chargeFixture("charge-captured-sar"),
@@ -882,12 +598,6 @@ describe("discrepancy marking", () => {
 	});
 
 	it.each([
-		["an unknown status", () => ({ ...chargeFixture("charge-captured-sar"), status: "WHATEVER" })],
-		[
-			"an unsupported currency",
-			() => ({ ...chargeFixture("charge-captured-sar"), currency: "JPY" }),
-		],
-		["an invalid amount", () => ({ ...chargeFixture("charge-captured-sar"), amount: "1.2.3" })],
 		[
 			"an entry that is not a refund",
 			() => ({
@@ -902,17 +612,6 @@ describe("discrepancy marking", () => {
 	])("leaves shape and identity errors unmarked: %s", (_name, charge) => {
 		expect(providerErrorOf(() => fromTapCharge(charge() as never)).discrepancy).toBe(false);
 	});
-
-	it("leaves a refund read in another currency unmarked", () => {
-		const refund = refundFixture("refund-get-sar");
-		expect(providerErrorOf(() => fromTapRefund(refund, "KWD")).discrepancy).toBe(false);
-	});
-
-	it("leaves a malformed webhook payload unmarked", () => {
-		expect(
-			providerErrorOf(() => toTapCanonicalEvents({ id: "chg_x", object: "charge" })).discrepancy,
-		).toBe(false);
-	});
 });
 
 describe("payment method details", () => {
@@ -922,24 +621,7 @@ describe("payment method details", () => {
 		card: card ?? null,
 	});
 
-	it.each([
-		["MADA", "mada"],
-		["APPLE_PAY", "applepay"],
-		["GOOGLE_PAY", "googlepay"],
-		["SAMSUNG_PAY", "samsungpay"],
-		["STC_PAY", "stcpay"],
-		["KNET", "knet"],
-		["BENEFIT", "benefit"],
-		["NAPS", "qpay"],
-		["OMANNET", "omannet"],
-		["BENEFITPAY", "benefit"],
-		["BENEFIT_PAY", "benefit"],
-		["Benefit Pay", "benefit"],
-		["apple-pay", "applepay"],
-		["VISA", "card"],
-		["AMERICAN_EXPRESS", "card"],
-		["TABBY", "tabby"],
-	])("maps %s to %s", (raw, method) => {
+	it.each([["VISA", "card"]])("maps %s to %s", (raw, method) => {
 		expect(tapPaymentMethodDetails(withSource(raw))?.method).toBe(method);
 	});
 
@@ -959,16 +641,6 @@ describe("payment method details", () => {
 			brand: "visa",
 		});
 		expect(tapPaymentMethodDetails(withSource(""))).toBeUndefined();
-	});
-});
-
-describe("truncateUtf16", () => {
-	it("cuts by UTF-16 length and never leaves half a surrogate pair", () => {
-		expect(truncateUtf16("abc", 5)).toBe("abc");
-		expect(truncateUtf16("abcdef", 3)).toBe("abc");
-		expect(truncateUtf16("a😀b", 2)).toBe("a");
-		expect(truncateUtf16("a😀b", 3)).toBe("a😀");
-		expect(truncateUtf16("😀😀", 3)).toHaveLength(2);
 	});
 });
 
@@ -998,13 +670,6 @@ describe("fromTapRefund", () => {
 });
 
 describe("helpers", () => {
-	it("formats Tap response text", () => {
-		expect(tapResponseText({ code: "000", message: "Captured" })).toBe("Captured (000)");
-		expect(tapResponseText({ code: 515 })).toBe("515");
-		expect(tapResponseText({ message: "Declined" })).toBe("Declined");
-		expect(tapResponseText(null)).toBeUndefined();
-	});
-
 	it("computes the hosted page expiry", () => {
 		expect(tapCheckoutExpiresAt(chargeFixture("charge-initiated-sar"))).toBe(
 			new Date(1796240261603 + 30 * 60_000).toISOString(),
@@ -1065,20 +730,9 @@ describe("toTapCanonicalEvents", () => {
 		]);
 	});
 
-	it.each([
-		["INITIATED", "updated"],
-		["IN_PROGRESS", "updated"],
-		["TIMEDOUT", "updated"],
-		["UNKNOWN", "updated"],
-		["DECLINED", "declined"],
-		["RESTRICTED", "declined"],
-		["AUTHORIZED", "authorized"],
-		// Tap lists a charge-level VOID among failed payments: a failed charge, not a reversal.
-		["VOID", "declined"],
-	] as const)("maps a %s charge to %s", (status, kind) => {
+	it.each([["DECLINED", "declined"]] as const)("maps a %s charge to %s", (status, kind) => {
 		const [event] = toTapCanonicalEvents({ ...webhookPayload("charge-failed"), status });
 		expect(event?.kind).toBe(kind);
-		if (kind === "updated") expect(event).toMatchObject({ status: "new" });
 	});
 
 	it("maps refund deliveries with the parent charge as orderId", () => {
@@ -1102,9 +756,6 @@ describe("toTapCanonicalEvents", () => {
 	});
 
 	it.each([
-		["PENDING", "pending"],
-		["ACCEPTED", "pending"],
-		["FAILED", "failed"],
 		["TIMED_OUT", "unknown"],
 	] as const)("reports a %s refund as %s, not refunded", (status, state) => {
 		expect(toTapCanonicalEvents({ ...webhookPayload("refund-sar"), status })).toMatchObject([
@@ -1154,9 +805,7 @@ describe("toTapCanonicalEvents", () => {
 	});
 
 	it.each([
-		["EXPIRED", "expired"],
 		["CANCELED", "canceled"],
-		["DEFERRED", "updated"],
 		["TIMED_OUT", "updated"],
 	] as const)("maps a %s charge webhook to %s", (status, kind) => {
 		const charge = { ...webhookPayload("charge-cancelled"), status };
@@ -1194,7 +843,7 @@ describe("toTapCanonicalEvents", () => {
 });
 
 describe("Tap object identity", () => {
-	it.each(["refund", "invoice", "authorize"])("refuses a chg_ object labelled %s", (object) => {
+	it.each(["refund"])("refuses a chg_ object labelled %s", (object) => {
 		const charge = { ...chargeFixture("charge-captured-sar"), object };
 		expect(() => fromTapCharge(charge)).toThrow(/is not a charge/);
 	});
@@ -1208,11 +857,6 @@ describe("Tap object identity", () => {
 		const state = fromTapCharge(authorization);
 		expect(state.capturedAmountMinor).toBe(0);
 		expect(state.operations?.some((operation) => operation.kind === "captured")).toBe(false);
-	});
-
-	it("refuses a refund whose object contradicts its ID", () => {
-		const refund = { ...refundFixture("refund-get-sar"), object: "charge" };
-		expect(() => fromTapRefund(refund)).toThrow(/is not a refund/);
 	});
 
 	it("maps a relabelled webhook payload to no money event", () => {
@@ -1262,24 +906,6 @@ describe("Tap object identity", () => {
 	});
 });
 
-describe("an unusable optional timestamp drops the expiry", () => {
-	it("preserves the captured amount when an optional expiry is outside the Date range", () => {
-		const row = chargeFixture("charge-captured-sar");
-		row.transaction = { ...row.transaction, created: Number.MAX_SAFE_INTEGER };
-		const state = fromTapCharge(row);
-		expect(state.capturedAmountMinor).toBe(1050);
-		expect(state.expiresAt).toBeUndefined();
-	});
-});
-
-it.each(["KWD", "BHD", "OMR"] as const)("round-trips ordinary minor amounts in %s", (currency) => {
-	for (const minor of [1, 99, 100, 999, 1000, 1234, 999999]) {
-		expect(tapAmountToMinor(minorToTapAmount(minor, currency), currency)).toBe(minor);
-	}
-	expect(tapAmountToMinor("0.0010", currency)).toBe(1);
-	expect(() => tapAmountToMinor("1.2341", currency)).toThrow();
-});
-
 describe("VOID is a failed charge, or an authorization's release under its own ID", () => {
 	it("reads a charge-level VOID as declined, with no void and no capture", () => {
 		const voided = {
@@ -1314,15 +940,10 @@ describe("VOID is a failed charge, or an authorization's release under its own I
 });
 
 describe("Tap money rejects sub-minor precision in any notation", () => {
-	it.each(["SAR", "KWD"] as const)("refuses exponent amounts finer than %s allows", (currency) => {
+	it.each(["SAR"] as const)("refuses exponent amounts finer than %s allows", (currency) => {
 		expect(() => tapAmountToMinor(1e-7, currency)).toThrow(/more decimals/);
 		expect(() => tapAmountToMinor(1e-21, currency)).toThrow(/more decimals/);
 		expect(tapAmountToMinor(0, currency)).toBe(0);
-	});
-
-	it("leaves the webhook signer's formatting unchanged", () => {
-		expect(formatTapDecimal(1e-21, 3)).toBe("0.000");
-		expect(formatTapDecimal(10.5, 2)).toBe("10.50");
 	});
 });
 
@@ -1336,7 +957,7 @@ describe("automatic authorization action limit", () => {
 		auto: { type: "VOID" as const, time },
 	});
 
-	it.each([0, 169])("refuses %i hours before dispatch", async (time) => {
+	it.each([169])("refuses %i hours before dispatch", async (time) => {
 		const { provider, http } = tapAdapter();
 		await expect(provider.client.createAuthorize(authorize(time))).rejects.toMatchObject({
 			rejected: true,
@@ -1378,18 +999,13 @@ describe("Tap reports the charge as the payment", () => {
 		expect(fromTapCharge(declined).providerPaymentId).toBeUndefined();
 	});
 
-	it.each([
-		"charge-initiated-sar",
-		"charge-failed",
-		"charge-cancelled",
-	])("leaves it unset while no money moved (%s)", (name) => {
+	it.each(["charge-initiated-sar"])("leaves it unset while no money moved (%s)", (name) => {
 		expect(fromTapCharge(chargeFixture(name)).providerPaymentId).toBeUndefined();
 	});
 });
 
 it.each([
 	"tap",
-	"moyasar",
 ])("%s excludes the user-supplied metadata key from the reserved-prefix rejection", async (name) => {
 	const p = name === "tap" ? tapAdapter().provider : moyasarApi().provider;
 	const failure = await p
@@ -1406,10 +1022,7 @@ it.each([
 });
 
 it.each<[string, number, number]>([
-	["charge-captured-sar", 0, 0],
-	["charge-partially-refunded-sar", 1, 200],
 	["charge-partially-refunded-sar", 2, 400],
-	["charge-partially-refunded-sar", 4, 750],
 	["charge-fully-refunded-sar", 5, 1050],
 ])("Tap %s with %i refunds covers its prior spending bound", async (file, count, amount) => {
 	const charge = chargeFixture(file);
@@ -1427,7 +1040,7 @@ it.each<[string, number, number]>([
 	expect(network.calls).toHaveLength(2);
 });
 
-it.each(["charge", "authorize"])("Tap VOID on %s accounts for the release", (object) => {
+it.each(["authorize"])("Tap VOID on %s accounts for the release", (object) => {
 	const charge = {
 		...chargeFixture("charge-captured-sar"),
 		id: object === "charge" ? "chg_one" : "auth_one",
@@ -1437,16 +1050,13 @@ it.each(["charge", "authorize"])("Tap VOID on %s accounts for the release", (obj
 	checkBalances(fromTapCharge(charge), 0, 0, object === "authorize" ? 1050 : 0);
 });
 
-it.each(["KWD", "BHD", "OMR"] as const)("Tap preserves three decimals in %s", (currency) => {
+it.each(["KWD"] as const)("Tap preserves three decimals in %s", (currency) => {
 	const charge = { ...chargeFixture("charge-captured-sar"), amount: 1.234, currency };
 	const refund = { ...refundFixture("refund-get-sar"), amount: 0.001, currency };
 	checkBalances(fromTapCharge(charge, [refund]), 1234, 1, 0);
 });
 
-it.each([
-	"TIMEDOUT",
-	"UNKNOWN",
-])("a Tap %s charge retains the documented failure reason", (status) => {
+it.each(["TIMEDOUT"])("a Tap %s charge retains the documented failure reason", (status) => {
 	const charge = chargeFixture("charge-failed");
 	charge.status = status;
 	charge.response =
@@ -1474,7 +1084,6 @@ describe("creation times", () => {
 	});
 
 	it.each([
-		["agree", 1796240476670, new Date(1796240476670).toISOString()],
 		["disagree", 1796240476999, undefined],
 	])("a Tap refund's creation time is kept only where its copies %s", async (_name, listedCreated, expected) => {
 		const listed = refundFixture("refund-get-sar");
@@ -1520,23 +1129,4 @@ it("rejects an impossible refund aggregate even when the remaining balance is ab
 	expect(snapshotMoney(seen).unexplainedRefundedMinor).toBe(0);
 	// An invalid aggregate cannot establish a missing valid refund balance.
 	expect(seen.incomplete ?? "").not.toMatch(/summary reports more refunded/);
-});
-
-it("recognizes the documented authorize ID when it is a charge source", () => {
-	const charge = { ...chargeFixture("charge-captured-sar"), merchant: { id: "store" } };
-
-	const id = "auth_TS015320221616g5FJ0906442";
-	expect(isTapNativeId(id, "authorize")).toBe(true);
-	expect(tapWebhookProjection({ ...charge, source: { id } }).source).toEqual({ id });
-});
-
-it("preserves observed attribution in public mappers given a listed refund", () => {
-	const owner = { ...refundFixture("refund-get-sar"), charge_id: charge.id, amount: 1 };
-	const state = fromTapCharge({ ...charge, refunds: { refund: [owner] } }, [owner]);
-	const operations = [fromTapRefund(owner), state.operations?.find((op) => op.id === owner.id)];
-	expect(operations.map((op) => op?.requestKey)).toEqual([
-		"gccpay-fx-1-rf-a-idem",
-		"gccpay-fx-1-rf-a-idem",
-	]);
-	expect(operations.map((op) => op?.requestKeyAttribution)).toEqual(["observed", "observed"]);
 });

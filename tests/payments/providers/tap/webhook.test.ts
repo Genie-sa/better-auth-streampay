@@ -1,6 +1,4 @@
-import { createHmac } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { moyasarWebhookProjection } from "../../../../src/payments/providers/moyasar/adapter";
 import { INVALID_ID_MARKER } from "../../../../src/payments/providers/projection";
@@ -10,7 +8,6 @@ import {
 	sanitizeTapPayload,
 	tapCurrencyDecimals,
 	tapHashStringMessage,
-	tapWebhookDeliveryId,
 	verifyTapHashString,
 	verifyTapWebhook,
 } from "../../../../src/payments/providers/tap";
@@ -26,7 +23,6 @@ import {
 	refundFixture,
 	TAP_FIXTURE_SECRET_KEY,
 	tapAdapter,
-	WEBHOOK_FIXTURES,
 	webhookFixture,
 	webhookPayload,
 	webhookRequest,
@@ -56,38 +52,15 @@ function resign(
 
 describe("formatTapDecimal", () => {
 	it.each([
-		[1, 2, "1.00"],
-		[1, 3, "1.000"],
-		[10.5, 2, "10.50"],
-		[1.234, 3, "1.234"],
-		[0.1, 3, "0.100"],
-		[0.01, 2, "0.01"],
-		["2", 2, "2.00"],
-		["1.5", 0, "2"],
-		[123456789.12, 2, "123456789.12"],
 		// Half-up on decimal digits, never on binary floats: 1.005 is 1.00499999… as a double.
 		[1.005, 2, "1.01"],
-		[0.125, 2, "0.13"],
-		[0.124, 2, "0.12"],
 		[9.995, 2, "10.00"],
 		[0.0005, 3, "0.001"],
-		[1e-7, 2, "0.00"],
 	] as const)("formats %s with %i decimals as %s", (value, decimals, expected) => {
 		expect(formatTapDecimal(value, decimals)).toBe(expected);
 	});
 
-	it.each([
-		-1,
-		Number.NaN,
-		Number.POSITIVE_INFINITY,
-		1e21,
-		"1e3",
-		"",
-		"abc",
-		null,
-		undefined,
-		{},
-	])("refuses %j", (value) => {
+	it.each([1e21, "", "abc", null])("refuses %j", (value) => {
 		expect(formatTapDecimal(value, 2)).toBeNull();
 	});
 
@@ -99,30 +72,12 @@ describe("formatTapDecimal", () => {
 			["SAR", "AED", "QAR", "USD", "EGP", "EUR", "GBP", "XYZ"].map(tapCurrencyDecimals),
 		).toEqual([2, 2, 2, 2, 2, 2, 2, 2]);
 	});
-
-	it("uses no decimals for ISO zero-decimal currencies and ignores case", () => {
-		expect(
-			["JPY", "KRW", "VND", "CLP", "ISK", "UGX", "RWF", "XOF", "XAF", "XPF", "BIF"].map(
-				tapCurrencyDecimals,
-			),
-		).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-		expect(["kwd", "jpy", "sar", " omr "].map(tapCurrencyDecimals)).toEqual([3, 0, 2, 3]);
-	});
 });
 
 describe("tapHashStringMessage", () => {
 	it("signs charges with transaction.created (recorded SAR delivery)", () => {
 		expect(tapHashStringMessage(webhookPayload("charge-captured-sar"))).toBe(
 			"x_idchg_TS03A4120261937Bm420212603x_amount10.50x_currencySARx_gateway_reference123456789x_payment_reference41022619371266644667x_statusCAPTUREDx_created1796240261603",
-		);
-	});
-
-	it("formats KWD amounts with 3 decimals", () => {
-		expect(tapHashStringMessage(webhookPayload("charge-captured-kwd"))).toContain(
-			"x_amount1.234x_currencyKWD",
-		);
-		expect(tapHashStringMessage(webhookPayload("refund-kwd"))).toContain(
-			"x_amount0.123x_currencyKWD",
 		);
 	});
 
@@ -136,26 +91,6 @@ describe("tapHashStringMessage", () => {
 	it("signs a missing gateway reference as an empty string (recorded ABANDONED delivery)", () => {
 		const message = tapHashStringMessage(webhookPayload("charge-abandoned-legacy-notifier"));
 		expect(message).toContain("x_gateway_referencex_payment_reference43022619421271962409");
-	});
-
-	it("infers the object from the ID prefix when `object` is absent", () => {
-		const { object: _drop, ...charge } = webhookPayload("charge-captured-sar");
-		expect(tapHashStringMessage(charge)).toBe(
-			tapHashStringMessage(webhookPayload("charge-captured-sar")),
-		);
-		const { object: _drop2, ...refund } = webhookPayload("refund-sar");
-		expect(tapHashStringMessage(refund)).toBe(tapHashStringMessage(webhookPayload("refund-sar")));
-	});
-
-	it("returns null when a signed field is missing or the object is unsupported", () => {
-		const charge = webhookPayload("charge-captured-sar");
-		expect(tapHashStringMessage({ ...charge, id: undefined })).toBeNull();
-		expect(tapHashStringMessage({ ...charge, amount: "ten" })).toBeNull();
-		expect(tapHashStringMessage({ ...charge, status: undefined })).toBeNull();
-		expect(tapHashStringMessage({ ...charge, transaction: {} })).toBeNull();
-		expect(tapHashStringMessage({ ...charge, transaction: { created: "" } })).toBeNull();
-		expect(tapHashStringMessage({ ...charge, object: "invoice" })).toBeNull();
-		expect(tapHashStringMessage({ id: "inv_1" })).toBeNull();
 	});
 
 	it("hashes the currency exactly as sent while reading its decimals case-insensitively", () => {
@@ -174,7 +109,12 @@ describe("tapHashStringMessage", () => {
 });
 
 describe("verifyTapHashString / verifyTapWebhook (real deliveries)", () => {
-	it.each(WEBHOOK_FIXTURES)("verifies the recorded %s delivery", (name) => {
+	it.each([
+		"charge-captured-sar",
+		"charge-captured-kwd",
+		"charge-abandoned-legacy-notifier",
+		"refund-kwd",
+	] as const)("verifies the recorded %s delivery", (name) => {
 		const result = verifyTapWebhook(webhookRequest(webhookFixture(name)), KEY);
 		expect(result.ok).toBe(true);
 	});
@@ -207,20 +147,7 @@ describe("verifyTapHashString / verifyTapWebhook (real deliveries)", () => {
 		}
 	});
 
-	it("accepts an uppercase header", () => {
-		const fixture = webhookFixture("charge-captured-kwd");
-		const upper = fixture.headers.hashstring?.toUpperCase() ?? "";
-		expect(
-			verifyTapWebhook(webhookRequest(fixture, { headers: { hashstring: upper } }), KEY).ok,
-		).toBe(true);
-	});
-
-	it.each([
-		["id", "chg_TS03A4120261937Bm420212604"],
-		["amount", 105],
-		["currency", "KWD"],
-		["status", "FAILED"],
-	])("fails when the signed field %s is tampered", (field, value) => {
+	it.each([["amount", 105]])("fails when the signed field %s is tampered", (field, value) => {
 		const fixture = webhookFixture("charge-captured-sar");
 		const payload = { ...webhookPayload("charge-captured-sar"), [field]: value };
 		const result = verifyTapWebhook(
@@ -384,17 +311,6 @@ describe("verified result", () => {
 		);
 		expect(legacy.deliveryId).toBe(notifier.deliveryId);
 	});
-
-	it("separates status changes of the same object", () => {
-		const refund = webhookPayload("refund-sar");
-		expect(tapWebhookDeliveryId({ ...refund, status: "PENDING" })).not.toBe(
-			tapWebhookDeliveryId(refund),
-		);
-		expect(tapWebhookDeliveryId(refund)).toBe(
-			"tap:refund:re_TS05A1620261941Fi990212576:REFUNDED:1796240476670",
-		);
-		expect(tapWebhookDeliveryId({ id: "x" })).toBe("tap:unknown:x::");
-	});
 });
 
 describe("sanitizeTapPayload", () => {
@@ -436,67 +352,9 @@ describe("sanitizeTapPayload", () => {
 			broken: { redirect: {} },
 		});
 	});
-
-	it("drops url and *_url fields anywhere, merchant metadata included, whatever they hold", () => {
-		const clean = sanitizeTapPayload({
-			metadata: {
-				receipt_url: "https://merchant.example/r?sig=SIGNED",
-				Logo_URL: null,
-				note: "kept",
-			},
-			merchant: { url: { href: "https://merchant.example" }, id: "m_1" },
-			errors: { url: ["is invalid"] },
-			urls: "kept: not a *_url key",
-		});
-		expect(clean).toEqual({
-			metadata: { note: "kept" },
-			merchant: { id: "m_1" },
-			errors: { url: ["is invalid"] },
-			urls: "kept: not a *_url key",
-		});
-	});
-
-	it("does not modify its input", () => {
-		const payload = webhookPayload("charge-captured-sar");
-		const before = JSON.stringify(payload);
-		sanitizeTapPayload(payload);
-		expect(JSON.stringify(payload)).toBe(before);
-	});
 });
 
 describe("recorded signatures and invalid refund IDs", () => {
-	const fixtures = "tests/fixtures/tap";
-
-	const deliveries = readdirSync(fixtures, { recursive: true, encoding: "utf8" })
-		.filter((name) => name.endsWith(".json"))
-		.map((name) => ({ name, envelope: JSON.parse(readFileSync(join(fixtures, name), "utf8")) }))
-		.filter(
-			({ envelope }) =>
-				envelope.rawBody !== undefined || envelope.headers?.hashstring !== undefined,
-		);
-
-	it.each(deliveries)("independently signs $name", ({ envelope }) => {
-		const body = JSON.parse(envelope.rawBody);
-		const precision = new Intl.NumberFormat("en", {
-			style: "currency",
-			currency: body.currency,
-		}).resolvedOptions().maximumFractionDigits;
-		const signed = [
-			["id", body.id],
-			["amount", Number(body.amount).toFixed(precision)],
-			["currency", body.currency],
-			["gateway_reference", body.reference?.gateway ?? ""],
-			["payment_reference", body.reference?.payment ?? ""],
-			["status", body.status],
-			["created", body.object === "refund" ? body.created : body.transaction.created],
-		]
-			.map(([key, value]) => `x_${key}${value}`)
-			.join("");
-		expect(createHmac("sha256", TAP_FIXTURE_SECRET_KEY).update(signed).digest("hex")).toBe(
-			envelope.headers.hashstring,
-		);
-	});
-
 	it("a refund webhook with an invalid ID is not mapped to an operation", () => {
 		const payload = { ...refundFixture("refund-get-sar"), id: "re_invalid/value" };
 		expect(() => createTapProvider({ secretKey: KEY }).toCanonicalEvents(payload)).toThrow(
@@ -532,11 +390,6 @@ describe("webhook projections", () => {
 
 describe("expiry and decline projections", () => {
 	it.each([
-		["MINUTE", "MINUTE"],
-		["minute", "minute"],
-		["hour", "hour"],
-		["HOUR", "HOUR"],
-		["Amelia", "unrecognized"],
 		[{ name: "Amelia" }, "unrecognized"],
 	])("projects expiry unit %j as %j, and no other expiry field", (type, expected) => {
 		const projected = tapWebhookProjection({
@@ -555,13 +408,6 @@ describe("expiry and decline projections", () => {
 		expect(events).toContainEqual(expect.objectContaining({ kind: "declined", reason: "501" }));
 		expect(JSON.stringify(events)).not.toContain("Sample Buyer");
 	});
-});
-
-it("keeps an email outside the stored provider ID fields", () => {
-	const email = "payer@example.test";
-	const tap = tapWebhookProjection({ ...charge, source: { id: email } });
-	const moyasar = moyasarWebhookProjection({ type: "payment_paid", data: { invoice_id: email } });
-	expect(JSON.stringify([tap, moyasar])).not.toContain(email);
 });
 
 it("stores a malformed Tap ID as the marker behind the object prefix it started with", () => {

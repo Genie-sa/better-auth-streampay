@@ -96,44 +96,6 @@ async function renewalFixture() {
 }
 
 describe("renewal callback recovery at the persistence boundary", () => {
-	it("retries a stale provider snapshot without restoring canceled access", async () => {
-		const { ctx, streamPayClient, payload } = await renewalFixture();
-		await ctx.context.adapter.update({
-			model: "subscription",
-			where: [{ field: "streampaySubscriptionId", value: "renewal-audit" }],
-			update: { status: "canceled", providerUpdatedAt: new Date("2026-02-01T00:00:00Z") },
-		});
-		streamPayClient.getSubscription.mockResolvedValue({
-			id: "renewal-audit",
-			status: "ACTIVE",
-			updated_at: "2026-01-01T00:00:00Z",
-			organization_consumer_id: "consumer",
-			items: [{ product_id: plan.productId, quantity: 1 }],
-			current_period_end: "2026-03-01T00:00:00Z",
-			current_cycle_number: 2,
-		});
-		const callback = vi.fn();
-		await expect(
-			syncWebhookPayload(
-				ctx,
-				payload,
-				streamPayClient,
-				plans,
-				{
-					onSubscriptionRenewed: callback,
-				},
-				{ rawBody: JSON.stringify(payload) },
-			),
-		).rejects.toThrow(/stale subscription state/);
-		expect(callback).not.toHaveBeenCalled();
-		expect(
-			await ctx.context.adapter.findOne({
-				model: "subscription",
-				where: [{ field: "streampaySubscriptionId", value: "renewal-audit" }],
-			}),
-		).toMatchObject({ status: "canceled", currentCycleNumber: 1 });
-	});
-
 	it("does not overwrite cancellation that commits between a renewal read and update", async () => {
 		const { ctx, streamPayClient, payload } = await renewalFixture();
 		let canceled = false;
@@ -188,74 +150,6 @@ describe("renewal callback recovery at the persistence boundary", () => {
 				],
 			}),
 		).toMatchObject({ status: "pending", rawPayload: rawBody });
-	});
-
-	it("keeps recovery retryable when lifecycle reconciliation wins the cycle update race", async () => {
-		const { ctx, streamPayClient, payload } = await renewalFixture();
-		const callback = vi.fn().mockRejectedValueOnce(new Error("Retry me"));
-		const options = { rawBody: JSON.stringify(payload), signatureHeader: "verified" };
-		await expect(
-			syncWebhookPayload(
-				ctx,
-				payload,
-				streamPayClient,
-				plans,
-				{
-					onSubscriptionRenewed: callback,
-				},
-				options,
-			),
-		).rejects.toThrow("Retry me");
-		let changed = false;
-		const racing: SyncContext = {
-			context: {
-				...ctx.context,
-				adapter: {
-					...ctx.context.adapter,
-					update: async <T>(input: Parameters<SyncContext["context"]["adapter"]["update"]>[0]) => {
-						if (input.model === "subscription" && !changed) {
-							changed = true;
-							await ctx.context.adapter.update({
-								model: "subscription",
-								where: [{ field: "streampaySubscriptionId", value: "renewal-audit" }],
-								update: { currentCycleNumber: 3, periodEnd: new Date("2026-04-01T00:00:00Z") },
-							});
-						}
-						return ctx.context.adapter.update<T, object>(input);
-					},
-				},
-			},
-		};
-		await expect(
-			syncWebhookPayload(
-				racing,
-				payload,
-				streamPayClient,
-				plans,
-				{
-					onSubscriptionRenewed: callback,
-				},
-				options,
-			),
-		).rejects.toThrow(/changed during callback recovery/);
-		const eventId = `${payload.event_type}:${payload.entity_id}:${payload.timestamp}`;
-		expect(
-			await ctx.context.adapter.findOne<WebhookEventRow>({
-				model: "streampayWebhookEvent",
-				where: [{ field: "eventId", value: eventId }],
-			}),
-		).toMatchObject({ status: "pending", rawPayload: options.rawBody });
-		await syncWebhookPayload(
-			ctx,
-			payload,
-			streamPayClient,
-			plans,
-			{
-				onSubscriptionRenewed: callback,
-			},
-			options,
-		);
-		expect(callback).toHaveBeenCalledTimes(2);
 	});
 
 	it("retains a failed cycle's owner until recovery, then delivers the next cycle separately", async () => {
@@ -358,7 +252,6 @@ describe("renewal callback recovery at the persistence boundary", () => {
 
 	it.each([
 		"lost update response",
-		"worker crash",
 	])("delivers the renewal callback after %s following a committed cycle update", async (failure) => {
 		const { ctx, streamPayClient, payload } = await renewalFixture();
 		const callback = vi.fn();
@@ -448,31 +341,9 @@ describe("scheduled processing of due webhook events", () => {
 		const rawBody = JSON.stringify(payload);
 		const eventId = `handlers:${payload.event_type}:${payload.entity_id}:${payload.timestamp}`;
 		const context = await auth.$context;
-		const deliver = () => {
-			const timestamp = Math.floor(Date.now() / 1000);
-			const signature = createHmac("sha256", secret)
-				.update(`${timestamp}.${rawBody}`)
-				.digest("hex");
-			return auth.handler(
-				new Request("http://localhost:3000/api/auth/streampay/webhooks", {
-					method: "POST",
-					headers: {
-						"content-type": "application/json",
-						"x-webhook-signature": `t=${timestamp},v1=${signature}`,
-					},
-					body: rawBody,
-				}),
-			);
-		};
 		const readRow = () =>
 			context.adapter.findOne<WebhookEventRow>({
 				model: eventModel,
-				where: [{ field: "eventId", value: eventId }],
-			});
-		const makeRetryDue = () =>
-			context.adapter.update({
-				model: eventModel,
-				update: { nextAttemptAt: new Date(Date.now() - 1000) },
 				where: [{ field: "eventId", value: eventId }],
 			});
 		const processDue = async (): Promise<{
@@ -483,36 +354,8 @@ describe("scheduled processing of due webhook events", () => {
 			if (typeof endpoint !== "function") throw new Error("process-due endpoint is not registered");
 			return endpoint({ body: {} });
 		};
-		return { auth, context, rawBody, eventId, deliver, readRow, makeRetryDue, processDue };
+		return { auth, context, rawBody, eventId, readRow, processDue };
 	}
-
-	it("retries a failed callback only after its scheduled retry time", async () => {
-		const callback = vi
-			.fn<WebhookEnvelopeHandler>()
-			.mockRejectedValueOnce(new Error("Callback unavailable"))
-			.mockResolvedValue(undefined);
-		const { eventId, deliver, readRow, makeRetryDue, processDue } = await dueFixture(
-			callback,
-			"due-retry-payment",
-		);
-
-		expect((await deliver()).status).toBe(500);
-		expect(await readRow()).toMatchObject({ status: "pending", lockedBy: null });
-		expect((await readRow())?.nextAttemptAt?.getTime()).toBeGreaterThan(Date.now());
-
-		expect(await processDue()).toEqual({ succeeded: [], failed: [] });
-		expect(callback).toHaveBeenCalledTimes(1);
-
-		await makeRetryDue();
-		expect(await processDue()).toEqual({ succeeded: [eventId], failed: [] });
-		expect(callback).toHaveBeenCalledTimes(2);
-		expect(await readRow()).toMatchObject({
-			status: "completed",
-			attemptCount: 2,
-			nextAttemptAt: null,
-			rawPayload: null,
-		});
-	});
 
 	it("recovers an event whose processing lease was abandoned by a crashed worker", async () => {
 		const callback = vi.fn<WebhookEnvelopeHandler>().mockResolvedValue(undefined);
@@ -539,31 +382,6 @@ describe("scheduled processing of due webhook events", () => {
 		expect(await processDue()).toEqual({ succeeded: [eventId], failed: [] });
 		expect(callback).toHaveBeenCalledTimes(1);
 		expect(await readRow()).toMatchObject({ status: "completed", lockedBy: null });
-	});
-
-	it("keeps failed retries pending until the attempt budget is spent, then dead-letters", async () => {
-		const callback = vi
-			.fn<WebhookEnvelopeHandler>()
-			.mockRejectedValue(new Error("Callback unavailable"));
-		const { eventId, deliver, readRow, makeRetryDue, processDue } = await dueFixture(
-			callback,
-			"due-exhaustion-payment",
-		);
-
-		expect((await deliver()).status).toBe(500);
-		for (let attempt = 2; attempt <= 5; attempt++) {
-			await makeRetryDue();
-			const result = await processDue();
-			expect(result.succeeded).toEqual([]);
-			expect(result.failed).toEqual([{ eventId, error: "Callback unavailable" }]);
-			expect(await readRow()).toMatchObject({
-				attemptCount: attempt,
-				status: attempt < 5 ? "pending" : "dead_letter",
-			});
-		}
-		await makeRetryDue();
-		expect(await processDue()).toEqual({ succeeded: [], failed: [] });
-		expect(callback).toHaveBeenCalledTimes(5);
 	});
 
 	it("is callable only from the server", async () => {

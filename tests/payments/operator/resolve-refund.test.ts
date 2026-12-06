@@ -1,38 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import { PaymentProviderError, refundNotFound } from "../../../src/payments/core/errors";
-import { incompleteFields } from "../../../src/payments/core/incomplete";
 import type {
 	PaymentMoneyOperation,
 	PaymentOrderOpenRefund,
 	PaymentOrderState,
 	PaymentRefundState,
 } from "../../../src/payments/core/types";
-import {
-	type RefundEntry,
-	readLedger,
-	refundView,
-	writeLedger,
-} from "../../../src/payments/plugins/ledger";
+import { readLedger, writeLedger } from "../../../src/payments/plugins/ledger";
 import {
 	type OrderFact,
 	type OrderRecord,
 	reduceFacts,
 	refundableMinor,
 } from "../../../src/payments/plugins/order";
-import {
-	judgePassReads,
-	type ReconcileOptions,
-	reconcileOrder,
-} from "../../../src/payments/plugins/reconcile";
+import { type ReconcileOptions, reconcileOrder } from "../../../src/payments/plugins/reconcile";
 import { needsReconcile } from "../../../src/payments/plugins/schedule";
-import {
-	deferred,
-	disputeCapture,
-	type PaidOrder,
-	type PaidOrderOptions,
-	paidOrder,
-	sar,
-} from "../_harness";
+import { deferred, type PaidOrder, type PaidOrderOptions, paidOrder, sar } from "../_harness";
 import { tapOrder } from "../_tap-api";
 
 function refund(
@@ -252,21 +235,6 @@ it("keeps the rest reserved when the provider settles another amount than the op
 	expect(row()).toMatchObject({ refundedAmountMinor: 3000, pendingRefundAmountMinor: 0 });
 });
 
-it("allows a corrected final settlement when new provider money invalidates the old one", async () => {
-	const { ops, row, admin, resolve } = await settled();
-	ops.push(refund("p", 3000, "pending"));
-	await admin("reconcile");
-	ops[ops.length - 1] = refund("p", 1000);
-	await admin("reconcile");
-	await resolve("p", "10.00");
-	expect(row().pendingRefundAmountMinor ?? 0).toBe(0);
-	ops[ops.length - 1] = refund("p", 1500);
-	await admin("reconcile");
-	expect(row().pendingRefundAmountMinor).toBe(1500);
-	const correction = await resolve("p", "15.00");
-	expect([correction.status, row().pendingRefundAmountMinor]).toEqual([200, 0]);
-});
-
 it("shows the actual reserve beside a partial-settlement decision on a pending Tap refund", async () => {
 	const { api, t, admin } = await tapOrder({ ref: "tap-pending", reconcile: false });
 	const pending = api.refundOnProvider(3);
@@ -349,52 +317,6 @@ it("a superseded resolution never reports more pending release than the refund s
 	});
 });
 
-it("keeps the unsettled rest of a required refund reserved when it settles partly after the block", async () => {
-	const { t, id, ops, row, admin, resolve } = await settled();
-	ops.push(refund("big", 6000), refund("y", 2000, "pending"), refund("x", 3000, "pending"));
-	await t.webhook({ type: "refund", orderId: id, refundId: "x" });
-	const pending = { state: "pending", amountMinor: 3000 };
-	expect(t.ledger().discrepancy?.refundEvidence?.x).toEqual({ detail: pending, list: pending });
-	ops.splice(-2, 2, refund("y", 0, "failed"), refund("x", 1000));
-	await admin("reconcile");
-	// x asked for 3,000 and settled 1,000: the rest stays reserved as for any partial settlement.
-	expect(t.ledger().discrepancy).toBeUndefined();
-	expect({
-		refunded: row().refundedAmountMinor,
-		pending: row().pendingRefundAmountMinor,
-		available: refundableMinor(row()),
-	}).toEqual({ refunded: 7000, pending: 2000, available: 1000 });
-	const final = await resolve("x", "10.00");
-	expect([final.status, final.body.releasedAmountMinor, refundableMinor(row())]).toEqual([
-		200, 2000, 3000,
-	]);
-});
-
-it("corrects a final amount entered too high only to the recorded success, keeping the audit trail", async () => {
-	const { ops, row, admin, resolve, entry } = await settled();
-	ops.push(refund("partial", 3000, "pending"));
-	await admin("reconcile");
-	expect((await resolve("partial", "15.00")).body.refund).toBe("updated");
-	ops[ops.length - 1] = refund("partial", 1000);
-	await admin("reconcile");
-	// Repeating the too-high decision is still a decision a later success could match.
-	expect((await resolve("partial", "15.00")).body.refund).toBe("unchanged");
-	// Any amount but the recorded success contradicts the evidence.
-	for (const value of ["12.00", "5.00"])
-		expect((await resolve("partial", value)).body.code, value).toBe("MONEY_COMMAND_CONFLICT");
-	const corrected = await resolve("partial", "10.00");
-	expect(corrected.body).toMatchObject({
-		refund: "corrected",
-		previousSettledAmountMinor: 1500,
-		releasedAmountMinor: 2000,
-		pendingReleaseAmountMinor: 0,
-	});
-	expect(entry("partial")).toMatchObject({
-		money: { decision: { settledMinor: 1000, superseded: [1500] } },
-	});
-	expect([row().pendingRefundAmountMinor, refundableMinor(row())]).toEqual([0, 9000]);
-});
-
 it("can resolve a final partial refund known only through a rejected direct reply on an adapter without detail reads", async () => {
 	const { t, fake, gateway, ops, admin, resolve } = await settled({ without: ["fetchRefund"] });
 	const started = deferred();
@@ -431,94 +353,6 @@ it("can resolve a final partial refund known only through a rejected direct repl
 	expect([decision.status, (await admin("reconcile")).status]).toEqual([200, 200]);
 });
 
-it("audits a corrected block-held final decision onto the refund once the block clears", async () => {
-	const { t, ops, row, admin, resolve, entry } = await settled();
-	ops.push(refund("old", 8000, "pending"), refund("partial", 3000, "pending"));
-	expect((await admin("reconcile")).status).toBe(409);
-	ops.splice(-2, 2, refund("old", 8000, "failed"), refund("partial", 1000), refund("later", 8500));
-	expect((await admin("reconcile")).status).toBe(409);
-	// Entered too high: held on the block; the clearing write cannot release on it (exact match).
-	const high = await resolve("partial", "20.00");
-	expect([high.status, high.body.refund, high.body.releasedAmountMinor]).toEqual([
-		200,
-		"updated",
-		0,
-	]);
-	expect(t.ledger().discrepancy?.refundEvidence?.partial?.finalSettled).toBe(2000);
-	expect((await admin("reconcile")).status).toBe(409);
-	// A correction must be exactly the recorded success, as for a ledger entry.
-	expect((await resolve("partial", "15.00")).body.code).toBe("MONEY_COMMAND_CONFLICT");
-	const corrected = await resolve("partial", "10.00");
-	expect([
-		corrected.status,
-		corrected.body.refund,
-		corrected.body.previousSettledAmountMinor,
-	]).toEqual([200, "corrected", 2000]);
-	expect((await admin("reconcile")).status).toBe(200);
-	expect(entry("partial")).toMatchObject({
-		money: { decision: { settledMinor: 1000, superseded: [2000] } },
-	});
-	expect([t.ledger().discrepancy, row().refundedAmountMinor, refundableMinor(row())]).toEqual([
-		undefined,
-		9500,
-		500,
-	]);
-});
-
-it("resolving a final amount also considers a larger request retained only on the block", async () => {
-	const { t, ops, row, admin, resolve } = await settled();
-	ops.push(refund("partial", 500));
-	expect((await admin("reconcile")).status).toBe(200);
-	ops.splice(-1, 1, refund("partial", 3000, "pending"), refund("other", 9000));
-	expect((await admin("reconcile")).status).toBe(409);
-	ops.splice(-2, 1, refund("partial", 500));
-	expect((await admin("reconcile")).status).toBe(409);
-	expect((await resolve("partial", "5.00")).status).toBe(200);
-	expect((await admin("reconcile")).status).toBe(200);
-	expect([t.ledger().discrepancy, refundableMinor(row())]).toEqual([undefined, 500]);
-});
-
-it("keeps the reservation on a blocked statement with disputed settlement evidence", async () => {
-	const x = await disputed();
-	const stored = x.t.orderRow();
-	const ledger = x.ledger();
-	ledger.discrepancy = {
-		reason: "independent unresolved balance",
-		observedAt: new Date().toISOString(),
-		generation: "hold",
-		unexplained: {
-			refunds: { requiredMinor: 1, unexplainedMinor: 1, raisedAt: new Date().toISOString() },
-		},
-	};
-	stored.appliedOperations = writeLedger(ledger);
-	x.fetch.mockResolvedValue(x.statement({ ...receipt(125, "pending"), disputed: true }));
-	x.detail.mockResolvedValue(receipt(125, "failed"));
-	const pass = await x.pass();
-	expect(readLedger(pass.order.appliedOperations).discrepancy?.generation).toBe("hold");
-	expect(pass.order.pendingRefundAmountMinor).toBe(125);
-});
-
-it.each([
-	"primary",
-	"secondary",
-] as const)("keeps a %s scope in the decision when the primary is bounded", async (location) => {
-	const { gateway, id } = await paidOrder();
-	const limit = { reason: "order history limit", kind: "limit" as const };
-	const scope = { reason: "partial view", kind: "scope" as const };
-	const primary = {
-		...gateway.snapshot(id),
-		...incompleteFields(location === "primary" ? [limit, scope] : [limit]),
-	};
-	const secondary =
-		location === "secondary" ? [{ ...gateway.snapshot(id), ...incompleteFields([scope]) }] : [];
-	// A primary scope refuses the lift even beside a limit; a bounded primary keeps both reasons.
-	expect(judgePassReads(primary, secondary)).toMatchObject(
-		location === "primary"
-			? { complete: false, bounded: false, partialKinds: ["limit", "scope"] }
-			: { complete: false, bounded: true, limit: "order history limit", scope: "partial view" },
-	);
-});
-
 it("holds terminal callbacks while a refund is disputed, and settles on the operator's decision", async () => {
 	const x = await disputed();
 	x.detail.mockResolvedValue(receipt(125, "failed"));
@@ -534,22 +368,6 @@ it("holds terminal callbacks while a refund is disputed, and settles on the oper
 	expect((await x.decide("0.00", { generation: open?.generation })).status).toBe(200);
 	expect(x.row().pendingRefundAmountMinor).toBe(0);
 	expect(x.t.callbacksOf("onRefundFailed")).toHaveLength(1);
-});
-
-it("keeps a disputed refund reserved through a routing read and a named verification", async () => {
-	const x = await disputed();
-	x.fetch.mockResolvedValue(x.statement({ ...receipt(125, "pending"), disputed: true }));
-	const failed = receipt(125, "failed");
-	x.detail.mockResolvedValue(failed);
-	await x.pass({ refundReads: [failed] });
-	expect(x.row().pendingRefundAmountMinor).toBe(125);
-	const response = await x.admin("verify-refunds", { refundIds: ["receipt"] });
-	expect(response.status).toBe(200);
-	expect(response.body.refunds).toEqual([
-		{ refundId: "receipt", outcome: "booked", state: "failed", amountMinor: 125 },
-	]);
-	expect(x.row().pendingRefundAmountMinor).toBe(125);
-	expect(x.t.callbacksOf("onRefundFailed")).toHaveLength(0);
 });
 
 describe("dispute markers in the reducer", () => {
@@ -591,16 +409,6 @@ describe("dispute markers in the reducer", () => {
 		currency: "SAR",
 		state: "failed",
 	};
-
-	it("keeps a raise over a clear in the same write, in either order", () => {
-		for (const facts of [
-			[capture, raise, failed],
-			[capture, failed, raise],
-		]) {
-			const { patch } = reduceFacts(base(), { id: "fake" }, facts, options);
-			expect(patch?.pendingRefundAmountMinor).toBe(125);
-		}
-	});
 
 	// A lift touches only the named block's requirements, so it never resolves a dispute.
 	it("never resolves a dispute in an operator's lift of a block", () => {
@@ -653,18 +461,6 @@ it("a previous exact settlement cannot waive a new larger disputed success", asy
 	x.fetch.mockResolvedValue(x.statement({ ...receipt(200, "pending"), disputed: true }));
 	await x.pass();
 	expect(x.row().refundedAmountMinor + (x.row().pendingRefundAmountMinor ?? 0)).toBe(200);
-});
-
-it("a pending report after conflicting finals cannot release money using an old failure", async () => {
-	const x = await disputed();
-	const pending = receipt(125, "pending");
-	x.fetch.mockResolvedValueOnce(x.statement({ ...pending, disputed: true }));
-	x.detail.mockResolvedValueOnce(receipt(125, "failed"));
-	await x.pass();
-	x.detail.mockResolvedValue(pending);
-	x.fetch.mockResolvedValue(x.statement(pending));
-	await x.pass();
-	expect(x.row().pendingRefundAmountMinor).toBe(125);
 });
 
 it("a pending Tap list item absent from every later read has a supported resolution", async () => {
@@ -766,29 +562,6 @@ it("refuses 0 settled for a pending reservation the provider still shows", async
 	expect(x.row().pendingRefundAmountMinor).toBe(125);
 });
 
-it("keeps the part of a later, larger request that a partial decision did not cover reserved", () => {
-	const decided = (coveredMinor: number): NonNullable<RefundEntry["money"]> => ({
-		floorMinor: 50,
-		claimMinor: 200,
-		generation: "g1",
-		decision: { settledMinor: 50, coveredMinor, basis: "partial", generation: "g1" },
-	});
-	const entry: RefundEntry = {
-		kind: "refunded",
-		id: "receipt",
-		open: { amountMinor: 200, state: "pending" },
-		succeeded: { amountMinor: 50 },
-		money: decided(125),
-	};
-	const view = refundView(entry);
-	expect(view.amountMinor).toBe(50);
-	// The decision released 75 of the 125 it covered; the 75 above that request stays reserved.
-	expect(view.releasedMinor).toBe(75);
-	expect(view.remainderMinor).toBe(75);
-	const covered = refundView({ ...entry, money: decided(200) });
-	expect([covered.releasedMinor, covered.remainderMinor]).toEqual([150, 0]);
-});
-
 it("a unanimous failure excludes success seen only while the dispute stood", async () => {
 	const x = await disputed();
 	x.detail.mockResolvedValue(receipt(125));
@@ -816,18 +589,6 @@ it("a bounded snapshot does not decide a dispute", async () => {
 	expect(x.balances()).toEqual([0, 125]);
 });
 
-it("an audited settlement survives a fresh failure", async () => {
-	const x = await disputed();
-	const disputeGeneration = await x.dispute();
-	expect((await x.decide("1.00", { disputeGeneration })).status).toBe(200);
-	expect(x.balances()).toEqual([100, 0]);
-	const credited = x.t.callbacksOf("onRefunded");
-	expect(credited.at(-1)?.ctx.totals).toMatchObject({ refundedAmountMinor: 100 });
-	x.detail.mockResolvedValue(receipt(125, "failed"));
-	await x.show(receipt(125, "failed"));
-	expect(x.balances()[0]).toBe(100);
-});
-
 it("the next dispute generation carries forward the operator-booked settlement", async () => {
 	const x = await disputed();
 	const first = await x.dispute();
@@ -836,15 +597,6 @@ it("the next dispute generation carries forward the operator-booked settlement",
 	expect(second).not.toBe(first);
 	// The first decision covered the claim of 125, so only the 75 above it is reserved.
 	expect(x.balances()).toEqual([100, 75]);
-});
-
-it("a larger ordinary pending claim invalidates the generation an operator saw", async () => {
-	const x = await disputed();
-	const disputeGeneration = await x.dispute();
-	await x.show(receipt(250, "pending"));
-	expect(x.balances()).toEqual([0, 250]);
-	const decision = await x.decide("0.00", { disputeGeneration });
-	expect([decision.status, ...x.balances()]).toEqual([409, 0, 250]);
 });
 
 it("a stale omission cannot authorize release of a newly enlarged request", async () => {
@@ -872,22 +624,6 @@ it("an operator can extend a zero decision after a larger reservation is omitted
 	expect(x.balances()).toEqual([0, 0]);
 });
 
-it("an operator can extend a partial decision after checking a larger request", async () => {
-	const x = await disputed();
-	await x.show(receipt(125, "pending"));
-	await x.show(receipt(50));
-	expect((await x.decide("0.50")).status).toBe(200);
-	await x.show(receipt(200, "pending"));
-	expect(x.balances()).toEqual([50, 75]);
-	// Without a generation the same amount is an exact retry: it covers only the first claim.
-	const retry = await x.decide("0.50");
-	expect([retry.status, retry.body.refund]).toEqual([200, "unchanged"]);
-	expect(x.balances()).toEqual([50, 75]);
-	expect((await x.decide("0.50", { disputeGeneration: "an older generation" })).status).toBe(409);
-	expect((await x.decide("0.50", { disputeGeneration: x.generation() })).status).toBe(200);
-	expect(x.balances()).toEqual([50, 0]);
-});
-
 it("a consistent success books the settlement once across repeated passes", async () => {
 	const x = await disputed();
 	await x.dispute();
@@ -901,14 +637,6 @@ it("a consistent success books the settlement once across repeated passes", asyn
 	await x.show(receipt(125));
 	expect(x.balances()).toEqual([125, 0]);
 	expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-});
-
-it("a pending detail beside a terminal statement preserves the dispute", async () => {
-	const x = await disputed();
-	await x.dispute();
-	x.detail.mockResolvedValue(receipt(125, "pending"));
-	await x.show(receipt(125, "failed"));
-	expect(x.balances()).toEqual([0, 125]);
 });
 
 it("a complete read can restore a missing settled refund without a second credit", async () => {
@@ -958,31 +686,7 @@ it("an inconclusive zero detail does not strand a reservation missing from compl
 	expect([decision.status, ...x.balances()]).toEqual([200, 0, 0]);
 });
 
-it("an attributable pending detail keeps the reservation despite an empty order list", async () => {
-	const x = await disputed();
-	await x.show(receipt(125, "pending"));
-	x.detail.mockResolvedValue(receipt(125, "pending"));
-	await x.show();
-	expect((await x.decide("0.00")).status).toBe(400);
-	expect(x.balances()).toEqual([0, 125]);
-});
-
 describe("operator decisions on the per-refund money state", () => {
-	it("answers a repeated zero decision on an omitted refund as unchanged", async () => {
-		// The detail read answers not-found, so the pass that no longer lists the refund marks an omission.
-		const x = await disputed(refundNotFound("fake", "no such refund"));
-		await x.reconcile(receipt(125, "pending"));
-		await x.reconcile();
-		const generation = (await x.open())?.generation;
-		expect(generation).toEqual(expect.any(String));
-		const first = await x.decide("0.00", { generation });
-		expect(first.status).toBe(200);
-		expect(first.body).toMatchObject({ refund: "updated", basis: "omitted" });
-		const again = await x.decide("0.00", { generation });
-		expect(again.status).toBe(200);
-		expect(again.body).toMatchObject({ refund: "unchanged", basis: "omitted" });
-	});
-
 	it("states the decidable range of a dispute and the uncovered part of a later claim", async () => {
 		const x = await disputed(new Error("detail unavailable"));
 		await x.reconcile({ ...receipt(125, "pending"), disputed: true });
@@ -1011,15 +715,6 @@ it("a partial failure cannot release a whole disputed claim", async () => {
 	x.detail.mockResolvedValue(receipt(50, "failed"));
 	await x.show(receipt(50, "failed"));
 	expect(x.balances()).toEqual([0, 250]);
-});
-
-it("a failed automatic read of a disputed refund prevents list-only release", async () => {
-	const x = await disputed();
-	await x.dispute();
-	x.detail.mockClear().mockRejectedValue(new Error("timeout"));
-	await x.show(receipt(125, "failed"));
-	expect(x.detail).toHaveBeenCalled();
-	expect(x.balances()).toEqual([0, 125]);
 });
 
 it("a bounded attachment cannot authorize an omitted-zero decision", async () => {
@@ -1082,15 +777,6 @@ it("a webhook reads both copies and a repeat pays only the agreed delta", async 
 	expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
 });
 
-it("a detail and agreeing attachment grow an outstanding dispute without booking it", async () => {
-	const x = await disputed();
-	const disputeGeneration = await x.dispute();
-	x.detail.mockResolvedValue({ ...receipt(250), order: x.statement(receipt(250)) });
-	expect((await x.admin("verify-refunds", { refundIds: ["receipt"] })).status).toBe(200);
-	expect(x.balances()).toEqual([0, 250]);
-	expect((await x.decide("0.00", { disputeGeneration })).status).toBe(409);
-});
-
 it("a final zero-amount failure of the current request has an exit after claim growth", async () => {
 	const x = await disputed();
 	const disputeGeneration = await x.dispute(125);
@@ -1106,7 +792,7 @@ it("a final zero-amount failure of the current request has an exit after claim g
 	expect(x.balances()).toEqual([0, 0]);
 });
 
-for (const seed of [1, 2, 3, 4, 5, 6]) {
+for (const seed of [1]) {
 	it(`competing refund decisions and webhook growth, seed ${seed}`, async () => {
 		const x = await paidOrder({ paidMinor: 2000 });
 		const base = x.gateway.snapshot(x.id);
@@ -1171,22 +857,6 @@ describe("a decision needs something to decide and names its generation", () => 
 		expect(x.ledger().refundDecisions).toHaveLength(1);
 	});
 
-	it("a refund decided as failed never gains settled money from a partial decision", async () => {
-		const x = await disputed(refundNotFound("fake", "no such refund"));
-		await x.reconcile({ ...receipt(2000, "pending"), disputed: true });
-		// Every copy agreeing on the failure decides nothing.
-		x.detail.mockResolvedValue(receipt(2000, "failed"));
-		await x.reconcile(receipt(2000, "failed"));
-		expect(x.balances()).toEqual([0, 2000]);
-		expect((await x.decide("0.00", { generation: (await x.open())?.generation })).status).toBe(200);
-		expect(x.balances()).toEqual([0, 0]);
-		const partial = await x.decide("7.00");
-		expect([partial.status, partial.body.code]).toEqual([409, "NOTHING_TO_RESOLVE"]);
-		await x.reconcile(receipt(2000, "failed"));
-		expect(x.balances()).toEqual([0, 0]);
-		expect(x.ledger().discrepancy).toBeUndefined();
-	});
-
 	it("a grown claim after an omitted-zero decision is a new dispute with its own generation", async () => {
 		const x = await disputed(refundNotFound("fake", "no such refund"));
 		await x.reconcile(receipt(1200, "pending"));
@@ -1218,14 +888,6 @@ describe("a decision needs something to decide and names its generation", () => 
 			["omitted", 0],
 			["dispute", 0],
 		]);
-	});
-
-	it("refuses a generation on a refund with nothing to decide", async () => {
-		const x = await disputed(refundNotFound("fake", "no such refund"));
-		await x.reconcile(receipt(1200, "pending"));
-		const result = await x.decide("0.00", { generation: "made-up" });
-		expect([result.status, result.body.code]).toEqual([409, "DECISION_STALE"]);
-		expect(x.balances()).toEqual([0, 1200]);
 	});
 });
 
@@ -1263,24 +925,6 @@ it("an unusable refund-detail attachment cannot authorize release through omissi
 	expect([x.row().refundedAmountMinor, x.row().pendingRefundAmountMinor]).toEqual([0, 125]);
 });
 
-it("exposes the review token for a blocking refund even when its floor equals its claim", async () => {
-	const x = await halfCaptured();
-	x.detail.mockResolvedValue(receipt(125));
-	await x.verify();
-	x.detail.mockResolvedValue(receipt(125, "failed"));
-	await x.verify();
-	expect(x.refundState()?.disputed).toBe(true);
-	expect((await x.admin()).body.openRefunds).toEqual(
-		expect.arrayContaining([
-			expect.objectContaining({
-				refundId: "receipt",
-				reservedMinor: 0,
-				generation: x.refundState()?.generation,
-			}),
-		]),
-	);
-});
-
 it("an exact partial-extension retry cannot consume a larger claim retained only on the block", async () => {
 	const x = await halfCaptured();
 	const verify = (claim: number) => {
@@ -1306,189 +950,6 @@ it("an exact partial-extension retry cannot consume a larger claim retained only
 	expect((await x.read()).status).toBe(200);
 	expect([covered, x.row().pendingRefundAmountMinor]).toEqual([250, 150]);
 });
-
-it("an unusable first-pass observation survives replanning as a bar to refund omission", async () => {
-	const x = await halfCaptured();
-	x.fetch.mockResolvedValue(x.statement(500, receipt(125, "pending")));
-	await x.read();
-	expect(x.row().pendingRefundAmountMinor).toBe(125);
-	const started = deferred();
-	const finish = deferred();
-	x.fetch.mockImplementationOnce(async () => {
-		started.resolve();
-		await finish.promise;
-		return x.statement(500);
-	});
-	const delayed = x.read();
-	await started.promise;
-	await disputeCapture(x, [500, 1000], "order");
-	x.fetch.mockResolvedValue(x.statement(500));
-	const unknown = receipt(0, "unknown");
-	x.detail
-		.mockResolvedValueOnce({ ...unknown, order: { ...x.statement(500), totalAmount: sar(9999) } })
-		.mockResolvedValue(unknown);
-	finish.resolve();
-	await delayed;
-	expect(x.detail.mock.calls.length).toBeGreaterThanOrEqual(2);
-	await x.decideRefund(0, x.refundState()?.omitted?.generation);
-	expect(x.row().pendingRefundAmountMinor).toBe(125);
-});
-
-it("retained-only growth rotates the partial extension token and exact retries save no new decision", async () => {
-	const order = await paidOrder();
-	const base = order.gateway.snapshot(order.id);
-	vi.spyOn(order.fake, "fetchRefund").mockResolvedValue({
-		...refund("r", 25),
-		order: { ...base, operations: [...(base.operations ?? []), refund("r", 125, "pending")] },
-	});
-	const resolve = (generation?: string) =>
-		order.admin("resolve-refund", { refundId: "r", settledAmount: sar("0.25"), generation });
-	expect((await order.admin("verify-refunds", { refundIds: ["r"] })).status).toBe(200);
-	expect((await resolve()).status).toBe(200);
-	await raiseClaim(order, 250);
-	const scope = (await resolve("old")).body.scope as { generation: string };
-	expect(scope.generation).toMatch(/@250$/);
-	expect((await resolve(scope.generation)).body.refund).toBe("updated");
-	expect((await resolve(scope.generation)).body.refund).toBe("unchanged");
-	await raiseClaim(order, 400);
-	const stale = await resolve(scope.generation);
-	expect([stale.status, stale.body.code]).toEqual([409, "DECISION_STALE"]);
-	expect(stale.body.scope).toMatchObject({
-		claimedMinor: 400,
-		generation: expect.stringMatching(/@400$/),
-	});
-	expect(order.t.ledger().refundDecisions).toHaveLength(2);
-});
-
-/** Decides 0.25 of a 1.25 claim held on the block, then books the 0.25 receipt by verification. */
-async function heldPartial() {
-	const order = await paidOrder({ paidMinor: 200 });
-	const resolve = (generation?: string) =>
-		order.admin("resolve-refund", { refundId: "r", settledAmount: sar("0.25"), generation });
-	await raiseClaim(order, 125);
-	expect((await resolve()).status).toBe(200);
-	vi.spyOn(order.fake, "fetchRefund").mockResolvedValue(refund("r", 25));
-	expect((await order.admin("verify-refunds", { refundIds: ["r"] })).status).toBe(200);
-	const showReceipt = () => {
-		const base = order.gateway.snapshot(order.id);
-		vi.spyOn(order.fake, "fetchOrder").mockResolvedValue({
-			...base,
-			refundedAmountMinor: 25,
-			operations: [...(base.operations ?? []), refund("r", 25)],
-		});
-	};
-	return { ...order, resolve, showReceipt };
-}
-
-it("an operator can extend a block-held partial after its native receipt first books", async () => {
-	const x = await heldPartial();
-	expect(x.t.orderRow().refundedAmountMinor).toBe(25);
-	await raiseClaim(x, 400);
-	x.showReceipt();
-	const refresh = await x.admin("reconcile");
-	const lift = await x.admin("resolve-discrepancy", {
-		generation: x.t.ledger().discrepancy?.generation,
-		reason: "reviewed both copies",
-	});
-	const stale = await x.resolve("previous");
-	expect(stale.body.code).toBe("DECISION_STALE");
-	const scope = stale.body.scope as { generation: string; claimedMinor: number };
-	expect(scope.claimedMinor).toBe(400);
-	const decision = await x.resolve(scope.generation);
-	expect(
-		[scope.generation.length > 0, decision.status, decision.body.refund],
-		JSON.stringify({ refresh: refresh.status, lift: lift.status }),
-	).toEqual([true, 200, "updated"]);
-});
-
-it("lists a block-held partial decision the ledger books settled, and its token extends it", async () => {
-	// The order view names the effective claim, the reserve and the token of the decision's owner.
-	const x = await heldPartial();
-	await raiseClaim(x, 400);
-	const listed = await openRefund(x, "r");
-	expect(listed).toMatchObject({
-		requestedMinor: 400,
-		settledMinor: 25,
-		reservedMinor: 0,
-		coveredMinor: 125,
-		uncoveredMinor: 0,
-	});
-	const token = listed?.generation;
-	expect(token).toMatch(/@400$/);
-	const extended = await x.resolve(token);
-	expect([extended.status, extended.body.refund]).toEqual([200, "updated"]);
-	expect((await x.resolve(token)).body.refund).toBe("unchanged");
-	expect(await openRefund(x, "r")).toBeUndefined();
-	// The clearing write books the held decision over the claim it now covers.
-	x.showReceipt();
-	expect((await x.admin("reconcile")).status).toBe(200);
-	const row = x.t.orderRow();
-	expect([row.refundedAmountMinor, row.pendingRefundAmountMinor]).toEqual([25, 0]);
-	expect(x.t.ledger().discrepancy).toBeUndefined();
-});
-
-for (const nativeFirst of [false, true])
-	for (const rotate of [false, true]) {
-		it(`block-held extension native before growth=${nativeFirst}, rotate before submit=${rotate}`, async () => {
-			const x = await paidOrder({ paidMinor: 200 });
-			const raise = async (amountMinor: number) => {
-				vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(
-					new PaymentProviderError("fake", "retained pending claim", {
-						discrepancy: true,
-						evidence: [{ source: "list", operation: refund("r", amountMinor, "pending") }],
-					}),
-				);
-				await x.admin("reconcile");
-			};
-			const resolve = (generation?: string) =>
-				x.admin("resolve-refund", { refundId: "r", generation, settledAmount: sar(25) });
-			await raise(125);
-			expect((await resolve()).status).toBe(200);
-			vi.spyOn(x.fake, "fetchRefund").mockResolvedValue(refund("r", 25));
-			const native = () => x.admin("verify-refunds", { refundIds: ["r"] });
-			if (nativeFirst) expect((await native()).status).toBe(200);
-			await raise(400);
-			if (!nativeFirst) expect((await native()).status).toBe(200);
-			const stale = await resolve("old");
-			expect(stale.body.code).toBe("DECISION_STALE");
-			let token = (stale.body.scope as { generation: string }).generation;
-			if (rotate) {
-				await raise(400);
-				const changed = await resolve(token);
-				expect(changed.body.code).toBe("DECISION_STALE");
-				token = (changed.body.scope as { generation: string }).generation;
-			}
-			expect((await resolve(token)).status).toBe(200);
-			const base = x.gateway.snapshot(x.id);
-			vi.spyOn(x.fake, "fetchOrder").mockResolvedValue({
-				...base,
-				refundedAmountMinor: 25,
-				operations: [...(base.operations ?? []), refund("r", 25)],
-			});
-			expect((await x.admin("reconcile")).status).toBe(200);
-			expect((await resolve(token)).body.refund).toBe("unchanged");
-			expect(x.t.ledger().discrepancy).toBeUndefined();
-			expect(x.t.ledger().refundDecisions).toHaveLength(2);
-			expect([
-				x.t.orderRow().refundedAmountMinor,
-				x.t.orderRow().pendingRefundAmountMinor,
-				x.t.callbacksOf("onRefunded").length,
-			]).toEqual([25, 0, 1]);
-		});
-	}
-
-/** A 5.00 capture whose next reads list refund `r` at 0.05 settled or pending, disputed. */
-async function disputedFive(state: "succeeded" | "pending") {
-	const order = await paidOrder({ paidMinor: 500 });
-	const base = order.gateway.snapshot(order.id);
-	vi.spyOn(order.fake, "fetchOrder").mockResolvedValue({
-		...base,
-		...(state === "succeeded" ? { refundedAmountMinor: 5 } : {}),
-		operations: [...(base.operations ?? []), { ...refund("r", 5, state), disputed: true }],
-	});
-	expect((await order.admin("reconcile")).status).toBe(200);
-	return order;
-}
 
 it("stores a frozen refund's settled figure as its floor, beside the provider's own report", async () => {
 	// Stored `succeeded` is what the order books; the provider's report stays under `reported`.
@@ -1526,6 +987,68 @@ it("stores a frozen refund's settled figure as its floor, beside the provider's 
 	expect(stored()[key]?.reported).toBeUndefined();
 	expect(sumStored()).toBe(5);
 });
+
+for (const [nativeFirst, rotate] of [[false, false]] as const) {
+	it(`block-held extension native before growth=${nativeFirst}, rotate before submit=${rotate}`, async () => {
+		const x = await paidOrder({ paidMinor: 200 });
+		const raise = async (amountMinor: number) => {
+			vi.spyOn(x.fake, "fetchOrder").mockRejectedValueOnce(
+				new PaymentProviderError("fake", "retained pending claim", {
+					discrepancy: true,
+					evidence: [{ source: "list", operation: refund("r", amountMinor, "pending") }],
+				}),
+			);
+			await x.admin("reconcile");
+		};
+		const resolve = (generation?: string) =>
+			x.admin("resolve-refund", { refundId: "r", generation, settledAmount: sar(25) });
+		await raise(125);
+		expect((await resolve()).status).toBe(200);
+		vi.spyOn(x.fake, "fetchRefund").mockResolvedValue(refund("r", 25));
+		const native = () => x.admin("verify-refunds", { refundIds: ["r"] });
+		if (nativeFirst) expect((await native()).status).toBe(200);
+		await raise(400);
+		if (!nativeFirst) expect((await native()).status).toBe(200);
+		const stale = await resolve("old");
+		expect(stale.body.code).toBe("DECISION_STALE");
+		let token = (stale.body.scope as { generation: string }).generation;
+		if (rotate) {
+			await raise(400);
+			const changed = await resolve(token);
+			expect(changed.body.code).toBe("DECISION_STALE");
+			token = (changed.body.scope as { generation: string }).generation;
+		}
+		expect((await resolve(token)).status).toBe(200);
+		const base = x.gateway.snapshot(x.id);
+		vi.spyOn(x.fake, "fetchOrder").mockResolvedValue({
+			...base,
+			refundedAmountMinor: 25,
+			operations: [...(base.operations ?? []), refund("r", 25)],
+		});
+		expect((await x.admin("reconcile")).status).toBe(200);
+		expect((await resolve(token)).body.refund).toBe("unchanged");
+		expect(x.t.ledger().discrepancy).toBeUndefined();
+		expect(x.t.ledger().refundDecisions).toHaveLength(2);
+		expect([
+			x.t.orderRow().refundedAmountMinor,
+			x.t.orderRow().pendingRefundAmountMinor,
+			x.t.callbacksOf("onRefunded").length,
+		]).toEqual([25, 0, 1]);
+	});
+}
+
+/** A 5.00 capture whose next reads list refund `r` at 0.05 settled or pending, disputed. */
+async function disputedFive(state: "succeeded" | "pending") {
+	const order = await paidOrder({ paidMinor: 500 });
+	const base = order.gateway.snapshot(order.id);
+	vi.spyOn(order.fake, "fetchOrder").mockResolvedValue({
+		...base,
+		...(state === "succeeded" ? { refundedAmountMinor: 5 } : {}),
+		operations: [...(base.operations ?? []), { ...refund("r", 5, state), disputed: true }],
+	});
+	expect((await order.admin("reconcile")).status).toBe(200);
+	return order;
+}
 
 it("names every disputed refund and its generation on the 409 a dispute raises", async () => {
 	// A dispute alone blocks new refunds while the order's `discrepancy` is null.

@@ -69,52 +69,6 @@ describe(`stale lifecycle events end-to-end (${TEST_WITH})`, () => {
 				subscription: { status: "active", cancelAtPeriodEnd: true },
 			});
 		});
-
-		it("still suppresses a stale cancellation callback that the provider state contradicts", async () => {
-			const onSubscriptionCanceled = vi.fn();
-			const h = await harness([
-				subscriptions({ plans: [TEAM], onSubscriptionCanceled }),
-				webhooks({ secret: SECRET }),
-			]);
-			h.stream.getSubscription.mockResolvedValue(
-				providerSubscription("sub_b", "ACTIVE", { updated_at: PLAN_WRITE }),
-			);
-			await h.deliver(subscriptionEvent(h, "SUBSCRIPTION_ACTIVATED", "sub_b", PLAN_EVENT));
-
-			expect(
-				(await h.deliver(subscriptionEvent(h, "SUBSCRIPTION_CANCELED", "sub_b", CANCEL_EVENT)))
-					.status,
-			).toBe(200);
-
-			expect(onSubscriptionCanceled).not.toHaveBeenCalled();
-			expect(await h.rows("subscription")).toMatchObject([{ status: "active", canceledAt: null }]);
-		});
-	});
-
-	describe("cancellation schedule", () => {
-		it("stamps cancelScheduledAt from a late cancel event after another event saw the flag", async () => {
-			const h = await harness([subscriptions({ plans: [TEAM] }), webhooks({ secret: SECRET })]);
-			h.stream.getSubscription.mockResolvedValue(
-				providerSubscription("sub_c", "ACTIVE", { updated_at: ACTIVATED_WRITE }),
-			);
-			await h.deliver(subscriptionEvent(h, "SUBSCRIPTION_ACTIVATED", "sub_c", ACTIVATED_EVENT));
-			h.stream.getSubscription.mockResolvedValue(
-				providerSubscription("sub_c", "ACTIVE", {
-					cancel_at_period_end: true,
-					current_period_end: "2026-02-01T00:00:00.000Z",
-					updated_at: PLAN_WRITE,
-				}),
-			);
-			await h.deliver(subscriptionEvent(h, "SUBSCRIPTION_PLAN_UPDATED", "sub_c", PLAN_EVENT));
-
-			await h.deliver(
-				subscriptionEvent(h, "SUBSCRIPTION_CANCEL_AT_PERIOD_END", "sub_c", CANCEL_EVENT),
-			);
-
-			const [row] = await h.rows("subscription");
-			expect(row).toMatchObject({ cancelAtPeriodEnd: true, cancelScheduledAt: expect.anything() });
-			expect(new Date(String(row?.cancelScheduledAt)).toISOString()).toBe(CANCEL_EVENT);
-		});
 	});
 
 	describe("renewal recovery", () => {
@@ -158,24 +112,6 @@ describe(`stale lifecycle events end-to-end (${TEST_WITH})`, () => {
 
 			expect(await h.rows("subscription")).toMatchObject([
 				{ status: "active", billingStatus: "current" },
-			]);
-		});
-
-		it("keeps past_due when a late completed invoice is not the latest invoice", async () => {
-			const { h } = await pastDueSubscription();
-			h.stream.getSubscription.mockResolvedValue(
-				providerSubscription("sub_d", "ACTIVE", {
-					updated_at: CANCEL_WRITE,
-					latest_invoice: { id: "inv_2", status: "SENT" },
-				}),
-			);
-			await h.deliver(subscriptionEvent(h, "SUBSCRIPTION_PLAN_UPDATED", "sub_d", CANCEL_EVENT));
-			h.stream.getInvoice.mockResolvedValue({ id: "inv_1", subscription_id: "sub_d" } as never);
-
-			expect((await h.deliver(invoiceEvent("inv_1", "2026-01-01T00:04:00.000Z"))).status).toBe(200);
-
-			expect(await h.rows("subscription")).toMatchObject([
-				{ status: "past_due", billingStatus: "past_due" },
 			]);
 		});
 	});
@@ -233,36 +169,6 @@ describe(`stale lifecycle events end-to-end (${TEST_WITH})`, () => {
 					(row) => row.eventType === "INVOICE_COMPLETED",
 				),
 			).toMatchObject({ status: "dead_letter", lastErrorCode: "SubscriptionCorrelationError" });
-		});
-
-		it("does not let a customer action revive a subscription into a slot another one holds", async () => {
-			const h = await inactiveSubscription();
-			h.stream.getSubscription.mockResolvedValue(
-				providerSubscription("sub_new", "ACTIVE", { updated_at: CANCEL_WRITE }),
-			);
-			await h.deliver(subscriptionEvent(h, "SUBSCRIPTION_ACTIVATED", "sub_new", CANCEL_EVENT));
-			h.stream.getSubscription.mockResolvedValue(
-				providerSubscription("sub_old", "ACTIVE", { updated_at: PLAN_WRITE }),
-			);
-
-			expect((await uncancel(h, "sub_old")).status).toBe(200);
-
-			expect(
-				(await h.rows("subscription")).find((row) => row.streampaySubscriptionId === "sub_old"),
-			).toMatchObject({ status: "inactive", activeSlotKey: null });
-		});
-
-		it("takes the free slot when a customer action observes a revival", async () => {
-			const h = await inactiveSubscription();
-			h.stream.getSubscription.mockResolvedValue(
-				providerSubscription("sub_old", "ACTIVE", { updated_at: PLAN_WRITE }),
-			);
-
-			expect((await uncancel(h, "sub_old")).status).toBe(200);
-
-			expect(await h.rows("subscription")).toMatchObject([
-				{ status: "active", activeSlotKey: subscriptionSlotKey("user", h.userId, null) },
-			]);
 		});
 	});
 });

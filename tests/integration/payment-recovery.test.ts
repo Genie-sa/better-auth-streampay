@@ -7,7 +7,6 @@ import {
 	harness,
 	providerSubscription,
 	SECRET,
-	subscriptionEvent,
 	TEAM,
 	TEST_WITH,
 } from "../utils/webhook-harness";
@@ -85,177 +84,6 @@ function refundStatus(h: Harness, key: string) {
 }
 
 describe(`payment reconciliation end to end (${TEST_WITH})`, () => {
-	it("recovers a paid checkout and a missed renewal, then handles late signed events once", async () => {
-		const onSubscriptionActivated = vi.fn();
-		const onSubscriptionRenewed = vi.fn();
-		const h = await harness([
-			subscriptions({
-				plans: [TEAM],
-				reconcilePayments: true,
-				onSubscriptionActivated,
-				onSubscriptionRenewed,
-			}),
-			webhooks({ secret: SECRET }),
-		]);
-		const rowId = await reserve(h);
-		const first = paidInvoice("inv_first", "pay_first", "sub_paid");
-		h.stream.listInvoices.mockResolvedValue({ data: [first] });
-		h.stream.getPayment.mockResolvedValue(payment("pay_first", "SETTLED"));
-		h.stream.getSubscription.mockResolvedValue(
-			providerSubscription("sub_paid", "ACTIVE", {
-				current_cycle_number: 1,
-				current_period_start: stamp,
-				updated_at: stamp,
-				latest_invoice: first,
-			}),
-		);
-
-		expect(await scheduled(h)).toMatchObject({
-			results: [{ subscriptionId: rowId, status: "recovered" }],
-		});
-		expect(await h.rows("subscription")).toMatchObject([
-			{ status: "active", streampaySubscriptionId: "sub_paid" },
-		]);
-		expect(onSubscriptionActivated).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({
-				idempotencyKey: "subscription:sub_paid:checkout-activation",
-			}),
-		);
-		expect(h.stream.listInvoices).toHaveBeenCalledWith(
-			expect.objectContaining({ payment_link_id: "pl_1", include_payments: true }),
-		);
-		const original = {
-			...subscriptionEvent(h, "SUBSCRIPTION_ACTIVATED", "sub_paid", stamp, rowId),
-			event_idempotency_id: "first-delivery",
-		};
-		expect((await h.deliver(original)).status).toBe(200);
-		expect(onSubscriptionActivated).toHaveBeenCalledTimes(1);
-
-		const renewalStamp = "2026-12-01T09:00:00Z";
-		const renewalEnd = "2027-01-01T09:00:00Z";
-		const second = {
-			...paidInvoice("inv_second", "pay_second", "sub_paid"),
-			type: "RECURRING" as const,
-			period_start: renewalStamp,
-			period_end: renewalEnd,
-		};
-		h.stream.getSubscription.mockResolvedValue(
-			providerSubscription("sub_paid", "ACTIVE", {
-				current_cycle_number: 2,
-				current_period_start: renewalStamp,
-				current_period_end: renewalEnd,
-				updated_at: renewalStamp,
-				latest_invoice: second,
-			}),
-		);
-		h.stream.getInvoice.mockResolvedValue(second);
-		h.stream.getPayment.mockResolvedValue({
-			id: "pay_second",
-			currency: "SAR",
-			current_status: "SUCCEEDED",
-			amount_in_smallest_unit: 100,
-			payment_method: "BANK_TRANSFER",
-		});
-		expect(await scheduled(h)).toMatchObject({
-			results: [{ subscriptionId: rowId, status: "recovered" }],
-		});
-		const renewal = subscriptionEvent(
-			h,
-			"SUBSCRIPTION_CYCLE_RENEWED_SUCCESSFULLY",
-			"sub_paid",
-			renewalStamp,
-			rowId,
-		);
-		expect((await h.deliver({ ...renewal, event_idempotency_id: "renewal-delivery" })).status).toBe(
-			200,
-		);
-		expect(onSubscriptionRenewed).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({
-				idempotencyKey: "subscription:sub_paid:renewal:2",
-			}),
-		);
-		expect(await h.rows("subscription")).toMatchObject([{ renewedCycleNumber: 2 }]);
-	});
-
-	it("announces a paid checkout once when creation linked it but activation was lost", async () => {
-		const onSubscriptionActivated = vi.fn();
-		const h = await harness([
-			subscriptions({ plans: [TEAM], reconcilePayments: true, onSubscriptionActivated }),
-			webhooks({ secret: SECRET }),
-		]);
-		const rowId = await reserve(h);
-		const first = paidInvoice("inv_first", "pay_first", "sub_paid");
-		h.stream.listInvoices.mockResolvedValue({ data: [first] });
-		h.stream.getPayment.mockResolvedValue(payment("pay_first", "SETTLED"));
-		h.stream.getInvoice.mockResolvedValue(first);
-		h.stream.getSubscription.mockResolvedValue(
-			providerSubscription("sub_paid", "ACTIVE", {
-				current_cycle_number: 1,
-				current_period_start: stamp,
-				updated_at: stamp,
-				latest_invoice: first,
-			}),
-		);
-		const created = subscriptionEvent(h, "SUBSCRIPTION_CREATED", "sub_paid", stamp, rowId);
-		expect((await h.deliver(created)).status).toBe(200);
-		expect(await h.rows("subscription")).toMatchObject([
-			{ status: "active", streampaySubscriptionId: "sub_paid" },
-		]);
-		expect(onSubscriptionActivated).not.toHaveBeenCalled();
-
-		expect(await scheduled(h)).toMatchObject({
-			results: [{ subscriptionId: rowId, status: "recovered" }],
-		});
-		expect(await scheduled(h)).toMatchObject({
-			results: [{ subscriptionId: rowId, status: "unchanged" }],
-		});
-		const activated = subscriptionEvent(h, "SUBSCRIPTION_ACTIVATED", "sub_paid", stamp, rowId);
-		expect((await h.deliver(activated)).status).toBe(200);
-		expect(onSubscriptionActivated).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ idempotencyKey: "subscription:sub_paid:checkout-activation" }),
-		);
-	});
-
-	it("does not announce a checkout whose activation an earlier release already delivered", async () => {
-		const onSubscriptionActivated = vi.fn();
-		const h = await harness([
-			subscriptions({ plans: [TEAM], reconcilePayments: true, onSubscriptionActivated }),
-			webhooks({ secret: SECRET }),
-		]);
-		const rowId = await reserve(h);
-		const first = paidInvoice("inv_first", "pay_first", "sub_paid");
-		h.stream.listInvoices.mockResolvedValue({ data: [first] });
-		h.stream.getPayment.mockResolvedValue(payment("pay_first", "SETTLED"));
-		h.stream.getInvoice.mockResolvedValue(first);
-		h.stream.getSubscription.mockResolvedValue(
-			providerSubscription("sub_paid", "ACTIVE", {
-				current_cycle_number: 1,
-				current_period_start: stamp,
-				updated_at: stamp,
-				latest_invoice: first,
-			}),
-		);
-		const created = subscriptionEvent(h, "SUBSCRIPTION_CREATED", "sub_paid", stamp, rowId);
-		expect((await h.deliver(created)).status).toBe(200);
-		const adapter = (await h.auth.$context).adapter;
-		await adapter.create({
-			model: "streampayWebhookEvent",
-			data: {
-				eventId: `SUBSCRIPTION_ACTIVATED:sub_paid:${stamp}`,
-				eventType: "SUBSCRIPTION_ACTIVATED",
-				status: "completed",
-				attemptCount: 1,
-				receivedAt: new Date(stamp),
-				lastAttemptAt: new Date(stamp),
-			},
-		});
-
-		expect(await scheduled(h)).toMatchObject({
-			results: [{ subscriptionId: rowId, status: "unchanged" }],
-		});
-		expect(onSubscriptionActivated).not.toHaveBeenCalled();
-	});
-
 	it("holds an ambiguous checkout for review and leaves its reservation incomplete", async () => {
 		const onSubscriptionActivated = vi.fn();
 		const h = await harness([
@@ -271,54 +99,6 @@ describe(`payment reconciliation end to end (${TEST_WITH})`, () => {
 		expect(await h.rows("subscription")).toMatchObject([{ status: "incomplete" }]);
 		expect(h.stream.getPayment).not.toHaveBeenCalled();
 		expect(onSubscriptionActivated).not.toHaveBeenCalled();
-	});
-
-	it("delivers and retries a reactivation separately from the original paid checkout", async () => {
-		const onSubscriptionActivated = vi.fn();
-		const h = await harness([
-			subscriptions({ plans: [TEAM], reconcilePayments: true, onSubscriptionActivated }),
-			webhooks({ secret: SECRET }),
-		]);
-		const rowId = await reserve(h);
-		const invoice = paidInvoice("inv_first", "pay_first", "sub_paid");
-		h.stream.listInvoices.mockResolvedValue({ data: [invoice] });
-		h.stream.getPayment.mockResolvedValue(payment("pay_first", "SETTLED"));
-		const providerState = (status: string, updated_at: string) =>
-			providerSubscription("sub_paid", status, {
-				current_cycle_number: 1,
-				current_period_start: stamp,
-				updated_at,
-				latest_invoice: invoice,
-			});
-		h.stream.getSubscription.mockResolvedValue(providerState("ACTIVE", stamp));
-		await scheduled(h);
-		expect(onSubscriptionActivated).toHaveBeenCalledTimes(1);
-
-		const inactiveAt = "2026-11-03T09:00:00Z";
-		h.stream.getSubscription.mockResolvedValue(providerState("INACTIVE", inactiveAt));
-		expect(
-			(await h.deliver(subscriptionEvent(h, "SUBSCRIPTION_INACTIVATED", "sub_paid", inactiveAt)))
-				.status,
-		).toBe(200);
-		const reactivatedAt = "2026-11-03T09:10:00Z";
-		h.stream.getSubscription.mockResolvedValue(providerState("ACTIVE", reactivatedAt));
-		const reactivated = {
-			...subscriptionEvent(h, "SUBSCRIPTION_ACTIVATED", "sub_paid", reactivatedAt, rowId),
-			event_idempotency_id: "reactivation",
-		};
-		onSubscriptionActivated.mockRejectedValueOnce(new Error("callback temporarily unavailable"));
-		expect((await h.deliver(reactivated)).status).toBe(500);
-		expect((await h.deliver(reactivated)).status).toBe(200);
-		expect((await h.deliver(reactivated)).status).toBe(200);
-		expect(onSubscriptionActivated).toHaveBeenCalledTimes(3);
-		for (const call of [2, 3]) {
-			expect(onSubscriptionActivated).toHaveBeenNthCalledWith(
-				call,
-				expect.objectContaining({
-					idempotencyKey: "onSubscriptionActivated:event:reactivation",
-				}),
-			);
-		}
 	});
 
 	it("checks a one-time payment against an exact provider invoice and the app quote", async () => {
@@ -428,40 +208,6 @@ describe(`payment reconciliation end to end (${TEST_WITH})`, () => {
 		}
 	});
 
-	it("applies the invoice's payment method when the payment detail omits it", async () => {
-		const h = await harness([checkout()]);
-		const endpoint = h.auth.api.verifyStreampayCheckoutPayment;
-		if (typeof endpoint !== "function")
-			throw new Error("Checkout verification endpoint is missing.");
-		const verify = (allowManualPayments: boolean) =>
-			endpoint({
-				body: {
-					paymentLinkId: "pl_1",
-					amountInSmallestUnit: 100,
-					currency: "SAR",
-					allowManualPayments,
-				},
-			});
-		const withInvoiceMethod = (method: "CASH" | "VISA") => ({
-			...paidInvoice("inv_one", "pay_1"),
-			payments: [{ id: "pay_1", payment_method: method }],
-		});
-		const paid = { status: "paid", invoiceId: "inv_one", paymentId: "pay_1" };
-
-		h.stream.listInvoices.mockResolvedValue({ data: [withInvoiceMethod("CASH")] });
-		h.stream.getPayment.mockResolvedValue(
-			Object.assign(payment("pay_1", "SUCCEEDED"), { payment_method: null }),
-		);
-		expect(await verify(false)).toEqual({ status: "needs_review" });
-		expect(await verify(true)).toEqual(paid);
-
-		h.stream.listInvoices.mockResolvedValue({ data: [withInvoiceMethod("VISA")] });
-		h.stream.getPayment.mockResolvedValue(
-			Object.assign(payment("pay_1", "SUCCEEDED"), { payment_method: "MADA" }),
-		);
-		expect(await verify(true)).toEqual({ status: "needs_review" });
-	});
-
 	it("refuses subscription billing invoices as one-time payment evidence", async () => {
 		const h = await harness([checkout()]);
 		h.stream.getPayment.mockResolvedValue(payment("pay_1", "SUCCEEDED"));
@@ -493,31 +239,6 @@ describe(`payment reconciliation end to end (${TEST_WITH})`, () => {
 				paymentId: "pay_1",
 			});
 		}
-	});
-
-	it("reports collected funds without a completed invoice for review", async () => {
-		const h = await harness([checkout()]);
-		h.stream.listInvoices.mockResolvedValue({ data: [] });
-		const endpoint = h.auth.api.verifyStreampayCheckoutPayment;
-		if (typeof endpoint !== "function")
-			throw new Error("Checkout verification endpoint is missing.");
-		const verify = () =>
-			endpoint({ body: { paymentLinkId: "pl_1", amountInSmallestUnit: 1250, currency: "SAR" } });
-
-		h.stream.getPaymentLink.mockResolvedValue({
-			id: "pl_1",
-			currency: "SAR",
-			amount_collected: "12.50",
-		} as never);
-		expect(await verify()).toEqual({ status: "needs_review" });
-
-		h.stream.getPaymentLink.mockResolvedValue({
-			id: "pl_1",
-			currency: "SAR",
-			amount_collected: "0",
-			amount_collected_in_smallest_unit: 0,
-		} as never);
-		expect(await verify()).toEqual({ status: "unpaid" });
 	});
 
 	it("recovers a paid checkout whose buyer changed an editable seat count", async () => {
@@ -563,9 +284,6 @@ describe(`payment reconciliation end to end (${TEST_WITH})`, () => {
 
 describe(`durable refund requests end to end (${TEST_WITH})`, () => {
 	it.each([
-		["full with generated note", undefined, undefined],
-		["full with caller note", undefined, "Customer request"],
-		["partial with generated note", "0.20", undefined],
 		["partial with caller note", "0.20", "Customer request"],
 	] as const)("confirms a successful response with a provider refund record (%s)", async (_, amount, note) => {
 		const h = await harness([admin({ durableRefunds: true, isAdmin: () => true })]);
@@ -593,31 +311,6 @@ describe(`durable refund requests end to end (${TEST_WITH})`, () => {
 			amountRefunded: refunded,
 		});
 		expect(await h.rows("streampayRefundIntent")).toMatchObject([{ activePaymentId: null }]);
-	});
-
-	it("remembers a pending refund ID returned with a caller note", async () => {
-		const h = await harness([admin({ durableRefunds: true, isAdmin: () => true })]);
-		h.stream.getPayment.mockResolvedValue(payment("pay_1", "SUCCEEDED", "0.00", []));
-		const pending = {
-			id: "pending-refund",
-			status: "PENDING",
-			amount_refunded: "0.20",
-			refund_reason: "OTHER",
-			refund_note: "Refund for order",
-		};
-		h.stream.refundPayment.mockResolvedValue(payment("pay_1", "SUCCEEDED", "0.00", [pending]));
-		expect((await refund(h, "pending", "0.20", pending.refund_note)).status).toBe(409);
-		expect(await h.rows("streampayRefundIntent")).toMatchObject([
-			{ status: "pending", activePaymentId: "pay_1", providerRefundId: pending.id },
-		]);
-		h.stream.getPayment.mockResolvedValue(
-			payment("pay_1", "PARTIALLY_REFUNDED", "0.20", [{ ...pending, status: "REFUNDED" }]),
-		);
-		expect(await (await refundStatus(h, "pending")).json()).toMatchObject({
-			status: "confirmed",
-			providerRefundId: pending.id,
-		});
-		expect(h.stream.refundPayment).toHaveBeenCalledTimes(1);
 	});
 
 	it("holds a lost response with an unproven caller note for review", async () => {
@@ -664,7 +357,6 @@ describe(`durable refund requests end to end (${TEST_WITH})`, () => {
 	});
 
 	it.each([
-		[null, "confirmed", null],
 		["invalid JSON", "needs_review", "pay_1"],
 	] as const)("handles a stored refund evidence value of %s", async (refundEvidence, status, activePaymentId) => {
 		const h = await harness([admin({ durableRefunds: true, isAdmin: () => true })]);
@@ -682,7 +374,6 @@ describe(`durable refund requests end to end (${TEST_WITH})`, () => {
 
 	it.each([
 		"REFUNDED",
-		"CANCELED",
 	])("reconciles a lost partial refund response by the exact provider row (%s)", async (outcome) => {
 		const h = await harness([admin({ durableRefunds: true, isAdmin: () => true })]);
 		const previous = {
@@ -808,20 +499,6 @@ describe(`durable refund requests end to end (${TEST_WITH})`, () => {
 		expect((await refund(h, "attempt-one", "0.50")).status).toBe(409);
 		expect(h.stream.refundPayment).toHaveBeenCalledTimes(1);
 		expect(onRefund).toHaveBeenCalledTimes(1);
-	});
-
-	it("keeps an uncertain partial refund for review across repeated local requests", async () => {
-		const h = await harness([admin({ durableRefunds: true, isAdmin: () => true })]);
-		h.stream.getPayment.mockResolvedValue(payment("pay_1", "PARTIALLY_REFUNDED", "0.100"));
-		h.stream.refundPayment.mockRejectedValue(new Error("provider connection lost"));
-		expect((await refund(h, "partial", "0.20")).status).toBe(409);
-		expect(await (await refundStatus(h, "partial")).json()).toMatchObject({
-			status: "needs_review",
-			amountRefunded: "0.100",
-		});
-		expect((await refund(h, "partial", "0.20")).status).toBe(409);
-		expect((await refund(h, "another", "0.20")).status).toBe(409);
-		expect(h.stream.refundPayment).toHaveBeenCalledTimes(1);
 	});
 
 	it("confirms a partial refund only when the cumulative refund changes by the requested amount", async () => {

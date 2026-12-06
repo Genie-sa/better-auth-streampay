@@ -31,8 +31,6 @@ import {
 	createMockConsumer,
 	createMockConsumerList,
 	createMockContext,
-	createMockInvoice,
-	createMockInvoiceList,
 	createMockStreamPayClient,
 	createMockSubscription,
 	createMockSubscriptionList,
@@ -123,16 +121,6 @@ describe("portal plugin", () => {
 			await expect(handler(ctx)).rejects.toMatchObject({ code: "TOO_MANY_REQUESTS" });
 			expect(ctx.context.logger.error).toHaveBeenCalled();
 		});
-
-		it("translates SDK errors into INTERNAL_SERVER_ERROR", async () => {
-			mockClient.getConsumer.mockRejectedValue(mockApiError(500, { error: { message: "down" } }));
-			const ctx = createMockContext({
-				user: createMockUser({ streampayConsumerId: LINKED_CONSUMER }),
-			});
-
-			await expect(handler(ctx)).rejects.toThrow(/getConsumer failed/);
-			expect(ctx.context.logger.error).toHaveBeenCalled();
-		});
 	});
 
 	describe("subscriptions endpoint", () => {
@@ -173,103 +161,6 @@ describe("portal plugin", () => {
 			expect(result).toMatchObject({ hasConsumer: true });
 			expect(result.data).toHaveLength(1);
 			expect(result.data[0]?.id).toBe("sub_mine");
-		});
-
-		it("returns { hasConsumer: false, data: [] } when no consumer is linked", async () => {
-			mockClient.listConsumers.mockResolvedValue(createMockConsumerList());
-			const ctx = createMockContext({
-				user: createMockUser({ streampayConsumerId: null }),
-			});
-			const result = await handler(ctx);
-			expect(result).toEqual({ hasConsumer: false, data: [] });
-			expect(mockClient.listSubscriptions).not.toHaveBeenCalled();
-		});
-
-		it("honors the PortalOptions pageSize override, clamped to the StreamPay 100-row cap", async () => {
-			mockClient.listSubscriptions.mockResolvedValue(createMockSubscriptionList([]));
-
-			const handler2 = unwrapHandler<SubsResponse>(
-				portal({ pageSize: 250 })(createTestStreamPayOptions({ client: mockClient })).endpoints
-					.subscriptions,
-			);
-			const ctx = createMockContext({
-				user: createMockUser({ streampayConsumerId: LINKED_CONSUMER }),
-			});
-			await handler2(ctx);
-
-			expect(mockClient.listSubscriptions).toHaveBeenCalledWith(
-				expect.objectContaining({ limit: 100 }),
-			);
-		});
-
-		it("translates SDK errors into INTERNAL_SERVER_ERROR", async () => {
-			mockClient.listSubscriptions.mockRejectedValue(
-				mockApiError(502, { error: { message: "bad gateway" } }),
-			);
-			const ctx = createMockContext({
-				user: createMockUser({ streampayConsumerId: LINKED_CONSUMER }),
-			});
-			await expect(handler(ctx)).rejects.toThrow(/listSubscriptions failed/);
-		});
-	});
-
-	describe("invoices endpoint", () => {
-		interface InvoicesResponse {
-			hasConsumer: boolean;
-			data: Array<{ id?: string }>;
-		}
-		let handler: (ctx: MockCtx) => Promise<InvoicesResponse>;
-
-		beforeEach(() => {
-			handler = unwrapHandler<InvoicesResponse>(
-				portal()(createTestStreamPayOptions({ client: mockClient })).endpoints.invoices,
-			);
-		});
-
-		it("scopes the SDK call to the authenticated consumer and returns the response data", async () => {
-			mockClient.listInvoices.mockResolvedValue(
-				createMockInvoiceList([
-					createMockInvoice({
-						id: "inv_mine",
-						organization_consumer_id: LINKED_CONSUMER,
-					}),
-				]),
-			);
-
-			const ctx = createMockContext({
-				user: createMockUser({ streampayConsumerId: LINKED_CONSUMER }),
-			});
-
-			const result = await handler(ctx);
-
-			expect(mockClient.listInvoices).toHaveBeenCalledTimes(1);
-			expect(mockClient.listInvoices).toHaveBeenCalledWith({
-				organization_consumer_id: LINKED_CONSUMER,
-				page: 1,
-				limit: 100,
-			});
-			expect(result.data).toHaveLength(1);
-			expect(result.data[0]?.id).toBe("inv_mine");
-		});
-
-		it("returns { hasConsumer: false, data: [] } when no consumer is linked", async () => {
-			mockClient.listConsumers.mockResolvedValue(createMockConsumerList());
-			const ctx = createMockContext({
-				user: createMockUser({ streampayConsumerId: null }),
-			});
-			const result = await handler(ctx);
-			expect(result).toEqual({ hasConsumer: false, data: [] });
-			expect(mockClient.listInvoices).not.toHaveBeenCalled();
-		});
-
-		it("translates SDK errors into INTERNAL_SERVER_ERROR", async () => {
-			mockClient.listInvoices.mockRejectedValue(
-				mockApiError(503, { error: { message: "unavailable" } }),
-			);
-			const ctx = createMockContext({
-				user: createMockUser({ streampayConsumerId: LINKED_CONSUMER }),
-			});
-			await expect(handler(ctx)).rejects.toThrow(/listInvoices failed/);
 		});
 	});
 

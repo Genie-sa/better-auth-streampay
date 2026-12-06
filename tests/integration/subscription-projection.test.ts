@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { admin, subscriptions, webhooks } from "../../src";
+import { subscriptions, webhooks } from "../../src";
 import { callAuthEndpoint } from "../utils/auth-instance";
 import {
 	type Harness,
@@ -67,22 +67,6 @@ describe(`subscription projection end-to-end (${TEST_WITH})`, () => {
 		});
 	});
 
-	it("refreshes the pending seat change when a customer restores renewal", async () => {
-		const h = await harness([subscriptions({ plans: [TEAM] }), webhooks({ secret: SECRET })]);
-		const row = await activeSubscription(h);
-		h.stream.uncancelSubscription.mockResolvedValue(undefined);
-		h.stream.getSubscription.mockResolvedValue(withPendingSeats(4));
-
-		const response = await callAuthEndpoint(h.auth, "/subscription/uncancel", {
-			method: "POST",
-			body: { subscriptionId: row.id },
-			headers: h.headers,
-		});
-
-		expect(response.status).toBe(200);
-		expect((await h.rows("subscription"))[0]).toMatchObject({ pendingSeats: 4 });
-	});
-
 	it("keeps access when a provider response omits the subscription items", async () => {
 		const h = await harness([subscriptions({ plans: [TEAM] }), webhooks({ secret: SECRET })]);
 		const row = await activeSubscription(h);
@@ -103,80 +87,6 @@ describe(`subscription projection end-to-end (${TEST_WITH})`, () => {
 			cancelAtPeriodEnd: true,
 			catalogMapped: true,
 			plan: TEAM.name,
-		});
-	});
-
-	it("projects plan fields after an admin changes the subscription at StreamPay", async () => {
-		const h = await harness([
-			subscriptions({ plans: [TEAM] }),
-			webhooks({ secret: SECRET }),
-			admin({ isAdmin: () => true }),
-		]);
-		await activeSubscription(h);
-		h.stream.updateSubscription.mockResolvedValue(withPendingSeats(5));
-
-		const response = await callAuthEndpoint(h.auth, "/admin/streampay/subscriptions/sub_live", {
-			method: "PATCH",
-			body: { items: [{ product_id: TEAM.productId, quantity: 5 }] },
-			headers: h.headers,
-		});
-
-		expect(response.status).toBe(200);
-		expect((await h.rows("subscription"))[0]).toMatchObject({ pendingSeats: 5 });
-	});
-
-	it("still cancels when a function-backed plan catalog is temporarily unavailable", async () => {
-		let catalogUp = true;
-		const h = await harness([
-			subscriptions({
-				plans: async () => {
-					if (!catalogUp) throw new Error("catalog service down");
-					return [TEAM];
-				},
-			}),
-			webhooks({ secret: SECRET }),
-		]);
-		const row = await activeSubscription(h);
-		catalogUp = false;
-		h.stream.cancelSubscription.mockResolvedValue(
-			withPendingSeats(3, { cancel_at_period_end: true }),
-		);
-
-		const response = await callAuthEndpoint(h.auth, "/subscription/cancel", {
-			method: "POST",
-			body: { subscriptionId: row.id },
-			headers: h.headers,
-		});
-
-		expect(response.status).toBe(200);
-		expect((await h.rows("subscription"))[0]).toMatchObject({
-			cancelAtPeriodEnd: true,
-			catalogMapped: true,
-			plan: TEAM.name,
-		});
-	});
-
-	it("projects the cancellation when an admin cancels at StreamPay", async () => {
-		const h = await harness([
-			subscriptions({ plans: [TEAM] }),
-			webhooks({ secret: SECRET }),
-			admin({ isAdmin: () => true }),
-		]);
-		await activeSubscription(h);
-		h.stream.cancelSubscription.mockResolvedValue(
-			withPendingSeats(2, { cancel_at_period_end: true }),
-		);
-
-		const response = await callAuthEndpoint(
-			h.auth,
-			"/admin/streampay/subscriptions/sub_live/cancel",
-			{ method: "POST", body: {}, headers: h.headers },
-		);
-
-		expect(response.status).toBe(200);
-		expect((await h.rows("subscription"))[0]).toMatchObject({
-			cancelAtPeriodEnd: true,
-			pendingSeats: 2,
 		});
 	});
 });

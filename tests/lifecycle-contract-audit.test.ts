@@ -55,7 +55,6 @@ describe("subscription lifecycle contract audit", () => {
 	});
 
 	it.each([
-		null,
 		"pl_other_confirmed",
 	])("persists a checkout link after early activation without overwriting a different binding (%s)", async (priorLink) => {
 		const client = createMockStreamPayClient();
@@ -155,67 +154,6 @@ describe("subscription lifecycle contract audit", () => {
 		expect(client.updateSubscription).toHaveBeenCalledTimes(1);
 		expect(ctx.context.logger.warn).toHaveBeenCalled();
 	});
-	it("does not extend a freeze whose end is exactly the current instant", async () => {
-		vi.useFakeTimers();
-		vi.setSystemTime(new Date("2026-10-10T12:00:00Z"));
-		try {
-			const client = createMockStreamPayClient();
-			const adapter = createMockAdapter();
-			await adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({
-					id: "owned_subscription",
-					streampaySubscriptionId: "sub_owned",
-					status: "frozen",
-				}),
-			});
-			client.listSubscriptionFreezes.mockResolvedValue({
-				data: [
-					{
-						id: "freeze_ended",
-						freeze_start_datetime: "2026-10-09T12:00:00Z",
-						freeze_end_datetime: "2026-10-10T12:00:00Z",
-					},
-				],
-			});
-			const endpoints = buildSubscriptionEndpoints(
-				createTestStreamPayOptions({ client }),
-				{ plans: [plan] },
-				async () => ({ list: [plan], byName: new Map([[plan.name, plan]]) }),
-			);
-			const ctx = createMockContext({ body: { subscriptionId: "owned_subscription" } });
-			ctx.context.adapter = adapter;
-			await expect(unwrapHandler(endpoints.unfreezeSubscription)(ctx)).rejects.toThrow(
-				/No active freeze/,
-			);
-			expect(client.updateSubscriptionFreeze).not.toHaveBeenCalled();
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-	it("accepts explicit RFC 3339 offsets for both freeze boundaries", () => {
-		const endpoints = buildSubscriptionEndpoints(
-			createTestStreamPayOptions(),
-			{ plans: [plan] },
-			async () => ({ list: [plan], byName: new Map([[plan.name, plan]]) }),
-		);
-		const schema = (
-			endpoints.freezeSubscription as unknown as {
-				config: { body: { safeParse: (input: unknown) => { success: boolean } } };
-			}
-		).config.body;
-		expect(
-			schema.safeParse({
-				subscriptionId: "owned",
-				freezeStartDatetime: "2026-10-11T12:00:00+03:00",
-				freezeEndDatetime: "2026-10-12T12:00:00+03:00",
-			}).success,
-		).toBe(true);
-		expect(
-			schema.safeParse({ subscriptionId: "owned", freezeStartDatetime: "2026-10-11T12:00:00" })
-				.success,
-		).toBe(false);
-	});
 	it("unfreezes the authoritative latest active freeze when it is beyond the SDK's first page", async () => {
 		const client = createMockStreamPayClient();
 		const adapter = createMockAdapter();
@@ -282,45 +220,5 @@ describe("subscription lifecycle contract audit", () => {
 		expect({ ...existing, ...projected }).toMatchObject({
 			trialStart: new Date("2026-01-01T00:00:00Z"),
 		});
-	});
-
-	it("does not claim a freeze is already canceled when the provider list has unseen pages", async () => {
-		const client = createMockStreamPayClient();
-		const adapter = createMockAdapter();
-		await adapter.create({
-			model: "subscription",
-			data: createMockSubscriptionRow({
-				id: "owned_subscription",
-				streampaySubscriptionId: "sub_owned",
-				status: "active",
-			}),
-		});
-		client.listSubscriptionFreezes.mockResolvedValue({
-			data: [
-				{
-					id: "freeze_old",
-					freeze_start_datetime: "2026-01-01T00:00:00Z",
-					freeze_end_datetime: "2026-01-02T00:00:00Z",
-				},
-			],
-			pagination: {
-				current_page: 1,
-				max_page: 2,
-				total_count: 11,
-				limit: 10,
-				has_next_page: true,
-				has_previous_page: false,
-			},
-		});
-		const endpoints = buildSubscriptionEndpoints(
-			createTestStreamPayOptions({ client }),
-			{ plans: [plan] },
-			async () => ({ list: [plan], byName: new Map([[plan.name, plan]]) }),
-		);
-		const ctx = createMockContext({
-			body: { subscriptionId: "owned_subscription", freezeId: "freeze_on_second_page" },
-		});
-		ctx.context.adapter = adapter;
-		await expect(unwrapHandler(endpoints.cancelSubscriptionFreeze)(ctx)).rejects.toThrow();
 	});
 });

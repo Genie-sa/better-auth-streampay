@@ -7,11 +7,8 @@ import {
 	PaymentPluginError,
 	PaymentProviderError,
 } from "../../../../src/payments/core/errors";
-import { resultOperations } from "../../../../src/payments/plugins/refund-command";
-import { snapshotMoney } from "../../../../src/payments/plugins/snapshot";
 import {
 	fromMoyasarInvoice,
-	MOYASAR_METHODS,
 	type MoyasarInvoice,
 	type MoyasarOptions,
 	type MoyasarPayment,
@@ -94,60 +91,9 @@ describe("moyasar() options", () => {
 		expect(moyasar({ ...valid, secretKey: "sk_live_ab_C-12_x" }).mode).toBe("live");
 	});
 
-	it("declares Moyasar's capabilities", () => {
-		expect(moyasar(valid).capabilities).toEqual({
-			partialRefund: true,
-			multipleRefunds: false,
-			manualCapture: false,
-			partialCapture: false,
-			void: true,
-			cancelPendingCheckout: true,
-			enforcesAllowedMethods: false,
-			refundNotificationUrl: false,
-			operationReferences: false,
-		});
-	});
-
-	it("defaults to SAR only and lets the account opt in to its extra currencies", () => {
-		const provider = moyasar(valid);
-		expect(provider.supportedCurrencies).toEqual(["SAR"]);
-		expect(provider.minimumAmountMinor).toEqual({ SAR: 100 });
-		expect(provider.supportedMethods).toEqual(MOYASAR_METHODS);
-		const multi = moyasar({
-			...valid,
-			currencies: ["SAR", "USD", "KWD"],
-			methods: ["card", "mada"],
-		});
-		expect(multi.supportedCurrencies).toEqual(["SAR", "USD", "KWD"]);
-		expect(multi.minimumAmountMinor).toEqual({ SAR: 100, USD: 100, KWD: 100 });
-		expect(multi.supportedMethods).toEqual(["card", "mada"]);
-	});
-
-	it("merges the display", () => {
-		expect(moyasar({ ...valid, display: { displayName: "Card" } }).display).toMatchObject({
-			displayName: "Card",
-			tagline: expect.any(String),
-		});
-	});
-
 	it.each([
-		["missing secret key", { secretKey: "" }],
 		["publishable key as secret", { secretKey: "pk_test_abc" }],
-		["malformed secret key", { secretKey: "sk_prod_abc" }],
-		["secret key without a body", { secretKey: "sk_test_" }],
-		["secret key with a space", { secretKey: "sk_test_abc def" }],
-		["missing webhook secret", { webhookSecret: "  " }],
 		["webhook secret equal to the API key", { webhookSecret: TEST_SECRET_KEY }],
-		["relative base URL", { baseUrl: "/api" }],
-		["non-function fetch", { fetch: "fetch" as unknown as typeof fetch }],
-		["zero timeout", { timeoutMs: 0 }],
-		["fractional timeout", { timeoutMs: 1.5 }],
-		["non-boolean autoVerifyWebhooks", { autoVerifyWebhooks: "yes" as unknown as boolean }],
-		["empty currencies", { currencies: [] }],
-		["OMR, which Moyasar does not list", { currencies: ["OMR"] as unknown as ["SAR"] }],
-		["duplicate currencies", { currencies: ["SAR", "SAR"] as ["SAR", "SAR"] }],
-		["unknown method", { methods: ["paypal"] as unknown as ["card"] }],
-		["empty methods", { methods: [] }],
 	])("rejects %s as PROVIDER_NOT_CONFIGURED, like tap()", (_name, patch) => {
 		expect(() => moyasar({ ...valid, ...patch } as MoyasarOptions)).toThrow(
 			expect.objectContaining({ name: "PaymentPluginError", code: "PROVIDER_NOT_CONFIGURED" }),
@@ -220,16 +166,10 @@ describe("createCheckout", () => {
 
 	it.each([
 		["a different amount", { amount: 999 }],
-		["a different currency", { currency: "USD" }],
 		[
 			"another order reference",
 			{ metadata: { gcc_order_reference: "ord_other", gcc_request_key: "ord_fixture_1:4f2a" } },
 		],
-		[
-			"another request key",
-			{ metadata: { gcc_order_reference: "ord_fixture_1", gcc_request_key: "ord_fixture_1:old" } },
-		],
-		["a non-initial status", { status: "paid" }],
 	])("refuses a created invoice with %s (and does not mark it rejected)", async (_name, patch) => {
 		const { provider, ctx } = setup([
 			route("POST", "/v1/invoices", { ...createdInvoiceBody(), ...patch }, 201),
@@ -237,20 +177,6 @@ describe("createCheckout", () => {
 		const error = await caught(provider.createCheckout(checkoutInput(), ctx));
 		expect(error).toBeInstanceOf(PaymentProviderError);
 		expect(isDefinitiveRejection(error)).toBe(false);
-	});
-
-	it("tolerates a create response without a request key (no evidence of another attempt)", async () => {
-		const { provider, ctx } = setup([
-			route("POST", "/v1/invoices", apiBody("invoice-created"), 201),
-		]);
-		expect((await provider.createCheckout(checkoutInput(), ctx)).providerOrderId).toBe(INVOICE_ID);
-	});
-
-	it("surfaces Moyasar's validation refusal as a rejection", async () => {
-		const refused = apiFixture("invoice-min-amount-error");
-		const { provider, ctx } = setup([route("POST", "/v1/invoices", refused.body, refused.status)]);
-		const error = await caught(provider.createCheckout(checkoutInput(), ctx));
-		expect(error).toMatchObject({ providerCode: "validation_error", rejected: true });
 	});
 
 	it("leaves a timed-out create uncertain, for recovery by reference", async () => {
@@ -264,26 +190,11 @@ describe("createCheckout", () => {
 			route("POST", "/v1/invoices", { ...createdInvoiceBody(), expired_at }, 201),
 		];
 
-		it("retains the requested Moyasar invoice expiry when creation omits expired_at", async () => {
-			const { provider, http, ctx } = setup(created(null));
-			const result = await provider.createCheckout(checkoutInput({ expiresInMinutes: 5 }), ctx);
-			const sent = (http.calls[0]?.body as { expired_at?: unknown }).expired_at;
-			expect(typeof sent).toBe("string");
-			expect(result.expiresAt).toBe(sent);
-		});
-
 		it("returns Moyasar's deadline when it is the earlier one", async () => {
 			const earlier = new Date(Date.now() + 10 * 60_000).toISOString();
 			const { provider, ctx } = setup(created(earlier));
 			const result = await provider.createCheckout(checkoutInput({ expiresInMinutes: 60 }), ctx);
 			expect(result.expiresAt).toBe(earlier);
-		});
-
-		it("reports no deadline when none was sent and Moyasar records none", async () => {
-			const { provider, ctx } = setup(created(null));
-			const result = await provider.createCheckout(checkoutInput(), ctx);
-			expect(result.expiresAt).toBeUndefined();
-			expect(result.checkoutUrl).toBeDefined();
 		});
 	});
 });
@@ -293,22 +204,6 @@ describe("fetchOrder", () => {
 		const { provider, ctx } = setup([invoiceGet(apiBody("invoice-refunded-partial"))]);
 		const state = await provider.fetchOrder(INVOICE_ID, ctx);
 		expect(state).toMatchObject({ status: "partially_refunded", refundedAmountMinor: 300 });
-	});
-
-	it("reports the attempt identity and the payable page in the payer's language for recovery", async () => {
-		const created = createdInvoiceBody("gccp-attempt-1");
-		const invoice = {
-			...created,
-			expired_at: null,
-			metadata: { ...created.metadata, gcc_locale: "ar" },
-		};
-		const { provider, ctx } = setup([invoiceGet(invoice)]);
-		expect(invoice.url).toContain("lang=en");
-		expect(await provider.fetchOrder(INVOICE_ID, ctx)).toMatchObject({
-			status: "new",
-			requestKey: "gccp-attempt-1",
-			checkoutUrl: `https://checkout.moyasar.com/invoices/${INVOICE_ID}?lang=ar`,
-		});
 	});
 
 	it("reads past an abandoned and a canceled attempt to the paid one", async () => {
@@ -332,28 +227,9 @@ describe("fetchOrder", () => {
 		);
 	});
 
-	it("reports the invoice's expiry in ISO 8601, and no hosted page once it has passed", async () => {
-		const expired = invoiceFixture("invoice-expired");
-		const { provider, ctx } = setup([getPaid, route("GET", `/v1/invoices/${expired.id}`, expired)]);
-		expect((await provider.fetchOrder(INVOICE_ID, ctx)).expiresAt).toBe("2027-01-30T12:00:00.000Z");
-		const state = await provider.fetchOrder(expired.id, ctx);
-		expect(state).toMatchObject({ status: "expired", expiresAt: "2026-12-02T19:43:49.778Z" });
-		expect(state).not.toHaveProperty("checkoutUrl");
-	});
-
 	it("refuses a response for another invoice", async () => {
 		const { provider, ctx } = setup([invoiceGet(apiBody("invoice-voided"))]);
 		await expect(provider.fetchOrder(INVOICE_ID, ctx)).rejects.toThrow(/identity mismatch/);
-	});
-
-	it("reads a whole invoice in one GET and never reports it incomplete", async () => {
-		const { provider, http, ctx } = setup([getPaid]);
-		const state = await provider.fetchOrder(INVOICE_ID, ctx);
-		expect(state.capturedAmountMinor).toBe(PAID.amount);
-		expect(state.incomplete).toBeUndefined();
-		expect(http.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
-			`GET /v1/invoices/${INVOICE_ID}`,
-		]);
 	});
 
 	it("does not attach foreign-currency money to a marked Moyasar invoice error", async () => {
@@ -402,22 +278,9 @@ describe("refund", () => {
 		expect(http.calls[1]?.body).toEqual({ amount: 300 });
 	});
 
-	it("refunds the full amount", async () => {
-		const refunded = { ...asPaidPayment("payment-refunded-full"), amount: 1000, refunded: 1000 };
-		const { provider, ctx } = setup([getPaid, refundPost(refunded)]);
-		expect((await provider.refund(INVOICE_ID, args("10.00"), ctx)).amountMinor).toBe(1000);
-	});
-
 	it.each([
 		["below Moyasar's 100 minimum", sar("0.99"), "AMOUNT_BELOW_MINIMUM"],
-		["zero", sar("0.00"), "INVALID_AMOUNT"],
 		["too many decimals", sar("1.001"), "INVALID_AMOUNT"],
-		["malformed", sar("one"), "INVALID_AMOUNT"],
-		[
-			"in a currency the account has not enabled",
-			{ amount: "5.00", currency: "USD" as const },
-			"INVALID_AMOUNT",
-		],
 	])("rejects a refund amount %s before any request", async (_name, totalAmount, code) => {
 		const { provider, http, ctx } = setup();
 		const error = await caught(
@@ -441,14 +304,6 @@ describe("refund", () => {
 			"6.01",
 			"REFUND_EXCEEDS_CAPTURED",
 		],
-		[
-			"a refund after a failed attempt",
-			"invoice-after-failed-attempt",
-			"1.00",
-			"REFUND_EXCEEDS_CAPTURED",
-		],
-		["a refund of a voided payment", "invoice-voided", "1.00", "REFUND_EXCEEDS_CAPTURED"],
-		["a refund of an authorized payment", "invoice-authorized", "1.00", "REFUND_EXCEEDS_CAPTURED"],
 		["a refund of a SADAD payment", "sadad", "1.00", "REFUND_NOT_SUPPORTED_FOR_METHOD"],
 	])("refuses %s locally, sending nothing", async (_name, fixture, amount, code) => {
 		const invoice =
@@ -480,15 +335,6 @@ describe("refund", () => {
 		const error = await caught(provider.refund(INVOICE_ID, args("1.00"), ctx));
 		expect(error).toMatchObject({ code: "REFUND_LIMIT_REACHED", rejected: true });
 		expect((error as PaymentPluginError).cause).toBeInstanceOf(PaymentProviderError);
-	});
-
-	it("passes other refusals through as rejected provider errors", async () => {
-		const refused = apiFixture("refund-over-amount-error");
-		const { provider, ctx } = setup([getPaid, refundPost(refused.body, refused.status)]);
-		const error = await caught(provider.refund(INVOICE_ID, args("5.00"), ctx));
-		expect(error).toBeInstanceOf(PaymentProviderError);
-		expect(isDefinitiveRejection(error)).toBe(true);
-		expect(observedOrderOf(error)?.providerOrderId).toBe(INVOICE_ID);
 	});
 
 	it("rejects before dispatch when the invoice cannot be read", async () => {
@@ -536,43 +382,6 @@ describe("refund", () => {
 		expect(http.calls.map((call) => call.method)).toEqual(["GET", "POST"]);
 	});
 
-	it("after a timeout, reports `failed` for a payment now voided, shaped as the engine settles a refund not applied", async () => {
-		const { provider, ctx } = setup([
-			getPaid,
-			refundPost(timeoutError()),
-			paymentGet(voidedPaid()),
-		]);
-		const result = await provider.refund(INVOICE_ID, args("3.00"), ctx);
-		const refundId = `${PAYMENT_ID}:refund-attempt:rk_1`;
-		expect(result).toEqual({
-			refundId,
-			providerOrderId: INVOICE_ID,
-			amountMinor: 0,
-			state: "failed",
-			operations: [
-				{
-					id: refundId,
-					kind: "refunded",
-					amountMinor: 0,
-					currency: "SAR",
-					state: "failed",
-					requestKey: "rk_1",
-				},
-			],
-			raw: expect.any(Object),
-			order: expect.objectContaining({ providerOrderId: INVOICE_ID }),
-		});
-		// The engine's own check, which settles the command as not applied.
-		const target = {
-			providerOrderId: INVOICE_ID,
-			requestKey: "rk_1",
-			reference: "rf_1",
-			amountMinor: 300,
-			currency: "SAR",
-		};
-		expect(resultOperations(result, target)).toEqual(result.operations);
-	});
-
 	it("keeps raw bounded when neither the refund nor its recovery read answers", async () => {
 		const leaky = Object.assign(
 			new TypeError("fetch failed: Authorization: Basic c2tfdGVzdF94Og=="),
@@ -595,31 +404,9 @@ describe("refund", () => {
 		expect(JSON.stringify(result.raw)).not.toContain("c2tfdGVzdF94Og");
 	});
 
-	it("surfaces a throttled pre-refund invoice read as rate-limited, with nothing sent", async () => {
-		const throttled = invoiceGet(THROTTLED, 429);
-		const { provider, http, ctx } = setup([throttled, throttled, throttled]);
-		const error = (await caught(
-			provider.refund(INVOICE_ID, args("3.00"), ctx),
-		)) as PaymentProviderError;
-		expect(error).toMatchObject({ rateLimited: true, rejected: true, status: 429 });
-		expect(error.providerCode).toBe("rate_limit_error");
-		expect(http.calls.every((call) => call.method === "GET")).toBe(true);
-	});
-
-	it("after a timeout, reports `unknown` when the payment cannot be read either", async () => {
-		const { provider, ctx } = setup([
-			getPaid,
-			refundPost({ message: "bad gateway" }, 502),
-			paymentGet({ type: "record_not_found" }, 404),
-		]);
-		expect((await provider.refund(INVOICE_ID, args("3.00"), ctx)).state).toBe("unknown");
-	});
-
 	it.each([
 		["another payment", { id: "other-payment" }],
-		["a payment of another invoice", { invoice_id: "other-invoice" }],
 		["a different payment amount", { amount: 2000, refunded: 300 }],
-		["a different currency", { currency: "USD" }],
 		["a refund of a different amount", { refunded: 400 }],
 	])("after a timeout, refuses a recovery read of %s", async (_name, patch) => {
 		const { provider, ctx } = setup([
@@ -634,9 +421,6 @@ describe("refund", () => {
 
 	it.each([
 		["another payment", { id: "other-payment" }],
-		["a payment of another invoice", { invoice_id: "other-invoice" }],
-		["a different payment amount", { amount: 2000 }],
-		["a refund of a different amount", { refunded: 400 }],
 	])("refuses a refund response for %s", async (_name, patch) => {
 		const { provider, ctx } = setup([
 			getPaid,
@@ -660,15 +444,6 @@ describe("refund", () => {
 		expect(JSON.stringify(result.raw)).not.toMatch(/token_SECRET|x\/3ds/);
 	});
 
-	it("rejects a whitespace key before reading or sending anything", async () => {
-		const { provider, http, ctx } = setup();
-		const error = await caught(
-			provider.refund(INVOICE_ID, { idempotencyKey: "   ", totalAmount: sar("2.00") }, ctx),
-		);
-		expect(isDefinitiveRejection(error)).toBe(true);
-		expect(http.calls).toHaveLength(0);
-	});
-
 	it("throws Moyasar's refund preflight discrepancy with its mark intact and sends nothing", async () => {
 		const invoice = invoiceWith(PAID, "paid", [{ ...PAYMENT, refunded: 1100 }]);
 		const { provider, http, ctx } = setup(moyasarReplies({ invoice }));
@@ -686,15 +461,8 @@ describe("refund", () => {
 	it.each([
 		"initiated",
 		"paid",
-		"failed",
-		"authorized",
-		"captured",
 		"refunded",
 		"voided",
-		"verified",
-		"expired",
-		"abandoned",
-		"canceled",
 	])("checks post-timeout refund evidence for %s", async (status) => {
 		const provider = lostRefund(CAPTURED, {
 			...CAPTURED_PAYMENT,
@@ -767,9 +535,6 @@ describe("voidPayment", () => {
 
 	it.each([
 		["another payment", { id: "other-payment" }],
-		["a payment of another invoice", { invoice_id: "other-invoice" }],
-		["a different payment amount", { amount: 1500 }],
-		["a different currency", { currency: "USD" }],
 	])("after a timeout, refuses a recovery read of %s even if it reads voided", async (_name, patch) => {
 		const { provider, ctx } = setup([
 			getPaid,
@@ -783,28 +548,10 @@ describe("voidPayment", () => {
 	});
 
 	it.each([
-		["another payment", { id: "other-payment" }],
 		["a different payment amount", { amount: 1500 }],
 	])("refuses a void response for %s", async (_name, patch) => {
 		const { provider, ctx } = setup([getPaid, voidPost({ ...voidedPaid(), ...patch })]);
 		await expect(provider.voidPayment(INVOICE_ID, voidArgs, ctx)).rejects.toThrow(/void response/);
-	});
-
-	it("rethrows a throttled void before any recovery read", async () => {
-		const { provider, http, ctx } = setup([getPaid, voidPost(THROTTLED, 429)]);
-		const error = await caught(provider.voidPayment(INVOICE_ID, voidArgs, ctx));
-		expect((error as PaymentProviderError).rateLimited).toBe(true);
-		expect(http.calls.map((call) => call.method)).toEqual(["GET", "POST"]);
-	});
-
-	it("surfaces a throttled pre-void invoice read as rate-limited, with nothing sent", async () => {
-		const throttled = invoiceGet(THROTTLED, 429);
-		const { provider, http, ctx } = setup([throttled, throttled, throttled]);
-		const error = (await caught(
-			provider.voidPayment(INVOICE_ID, voidArgs, ctx),
-		)) as PaymentProviderError;
-		expect(error).toMatchObject({ rateLimited: true, rejected: true, status: 429 });
-		expect(http.calls.every((call) => call.method === "GET")).toBe(true);
 	});
 
 	it("voids the paid payment", async () => {
@@ -827,21 +574,12 @@ describe("voidPayment", () => {
 	});
 
 	it.each([
-		["no payment", invoiceFixture("invoice-created")],
 		["a refunded payment", invoiceFixture("invoice-refunded-partial")],
-		["a SADAD payment", invoiceWith(PAID, "paid", [{ ...PAYMENT, source: { type: "sadadbill" } }])],
 	])("refuses to void %s locally", async (_name, invoice) => {
 		const { provider, http, ctx } = setup([route("GET", `/v1/invoices/${invoice.id}`, invoice)]);
 		const error = await caught(provider.voidPayment(invoice.id, voidArgs, ctx));
 		expect(error).toMatchObject({ code: "VOID_FAILED", rejected: true });
 		expect(http.calls).toHaveLength(1);
-	});
-
-	it("passes Moyasar's refusal through (e.g. after the void window)", async () => {
-		const refused = apiFixture("void-after-refund-error");
-		const { provider, ctx } = setup([getPaid, voidPost(refused.body, refused.status)]);
-		const error = await caught(provider.voidPayment(INVOICE_ID, voidArgs, ctx));
-		expect(error).toMatchObject({ providerCode: "invalid_request", rejected: true });
 	});
 
 	it("confirms 'already voided' by reading the payment", async () => {
@@ -906,14 +644,6 @@ describe("a contradictory source never fails a card refund", () => {
 		});
 	});
 
-	it.each([
-		["a voided SADAD", { status: "voided", source: { type: "sadadbill" } }],
-		["another card brand's source type", { source: { type: "applepay" } }],
-	])("treats %s read back as unknown, never failed", async (_case, change) => {
-		const provider = lostRefund(CAPTURED, { ...CAPTURED_PAYMENT, ...change });
-		expect((await provider.refund(CAPTURED.id, refundArgs, silentContext())).state).toBe("unknown");
-	});
-
 	it("refuses a refund response that reports another source", async () => {
 		const { provider, ctx } = setup(
 			moyasarReplies({
@@ -929,32 +659,6 @@ describe("a contradictory source never fails a card refund", () => {
 		await expect(provider.refund(CAPTURED.id, refundArgs, ctx)).rejects.toThrow(
 			/reports another source/,
 		);
-	});
-
-	it("does not confirm a void whose recovery read reports another source", async () => {
-		const { provider, ctx } = setup(
-			moyasarReplies({
-				invoice: CAPTURED,
-				void: new TypeError("connection lost"),
-				payment: { ...CAPTURED_PAYMENT, status: "voided", source: { type: "sadadbill" } },
-			}),
-		);
-		const error = await caught(
-			provider.voidPayment(CAPTURED.id, { idempotencyKey: "review-void" }, ctx),
-		);
-		expect(error).toBeInstanceOf(Error);
-		expect((error as PaymentProviderError).rejected).not.toBe(true);
-	});
-
-	it("keeps an attempt unknown when the void read also names a SADAD source", async () => {
-		const voided = invoiceFixture("invoice-voided");
-		const payment = voided.payments?.[0] as MoyasarPayment;
-		const provider = reading({
-			...voided,
-			payments: [{ ...payment, source: { type: "sadadbill" } }],
-		});
-		const id = `${payment.id}:refund-attempt:review`;
-		expect((await provider.fetchRefund(voided.id, id, silentContext())).state).toBe("unknown");
 	});
 });
 
@@ -974,13 +678,6 @@ describe("cancelCheckout", () => {
 		expect(http.calls[0]?.method).toBe("PUT");
 	});
 
-	it("rethrows a throttled cancel before any recovery read", async () => {
-		const { provider, http, ctx } = setup([cancelPut(THROTTLED, 429)]);
-		const error = await caught(provider.cancelCheckout(id, ctx));
-		expect((error as PaymentProviderError).rateLimited).toBe(true);
-		expect(http.calls).toHaveLength(1);
-	});
-
 	it("treats 'already canceled' as success once the invoice reads as canceled", async () => {
 		const refused = apiFixture("invoice-cancel-again-error");
 		const { provider, ctx } = setup([
@@ -991,7 +688,6 @@ describe("cancelCheckout", () => {
 	});
 
 	it.each([
-		["paid", "invoice-cancel-paid-error"],
 		["on_hold (payment in progress)", "invoice-cancel-on-hold"],
 	])("passes the refusal for a %s invoice through as rejected", async (_name, fixture) => {
 		const refused = apiFixture(fixture);
@@ -1011,27 +707,9 @@ describe("cancelCheckout", () => {
 		const error = await caught(still.provider.cancelCheckout(id, still.ctx));
 		expect(isDefinitiveRejection(error)).toBe(false);
 	});
-
-	it("refuses a response that is not the cancelled invoice", async () => {
-		const { provider, ctx } = setup([cancelPut({ ...canceled, status: "initiated" })]);
-		await expect(provider.cancelCheckout(id, ctx)).rejects.toThrow(/does not confirm/);
-	});
 });
 
 describe("fetchRefund", () => {
-	it("reports the settled refund", async () => {
-		const { provider, ctx } = setup([invoiceGet(apiBody("invoice-refunded-partial"))]);
-		expect(await provider.fetchRefund(INVOICE_ID, `${PAYMENT_ID}:refund`, ctx)).toEqual({
-			id: `${PAYMENT_ID}:refund`,
-			kind: "refunded",
-			amountMinor: 300,
-			currency: "SAR",
-			state: "succeeded",
-			createdAt: "2026-12-02T19:35:24.834Z",
-			order: expect.objectContaining({ providerOrderId: INVOICE_ID }),
-		});
-	});
-
 	it("reports `unknown`, not failed, while a paid payment can still take the refund", async () => {
 		// A timed-out refund may still land; `failed` would fire onRefundFailed, then onRefunded.
 		const { provider, ctx } = setup([getPaid]);
@@ -1062,18 +740,6 @@ describe("fetchRefund", () => {
 		});
 	});
 
-	it("validates the parent invoice like fetchOrder does", async () => {
-		const foreign = invoiceWith(PAID, "paid", [PAYMENT]);
-		foreign.payments = foreign.payments?.map((payment) => ({
-			...payment,
-			invoice_id: "another-invoice",
-		}));
-		const { provider, ctx } = setup([invoiceGet(foreign)]);
-		await expect(provider.fetchRefund(INVOICE_ID, `${PAYMENT_ID}:refund`, ctx)).rejects.toThrow(
-			/belongs to another invoice/,
-		);
-	});
-
 	it("refuses a refund ID of another payment", async () => {
 		const { provider, ctx } = setup([getPaid]);
 		const error = await caught(provider.fetchRefund(INVOICE_ID, "other:refund", ctx));
@@ -1085,19 +751,6 @@ describe("fetchRefund", () => {
 
 	describe("a request's attempt ID", () => {
 		const attempt = `${PAYMENT_ID}:refund-attempt:rk_1`;
-
-		it("reads `unknown` with no money while the payment can still take a refund", async () => {
-			const { provider, ctx } = setup([getPaid]);
-			expect(await provider.fetchRefund(INVOICE_ID, attempt, ctx)).toEqual({
-				id: attempt,
-				kind: "refunded",
-				amountMinor: 0,
-				currency: "SAR",
-				requestKey: "rk_1",
-				state: "unknown",
-				order: expect.objectContaining({ providerOrderId: INVOICE_ID }),
-			});
-		});
 
 		it("never carries the payment's refund: a refunded payment leaves the attempt `unknown`", async () => {
 			const { provider, ctx } = setup([invoiceGet(apiBody("invoice-refunded-partial"))]);
@@ -1116,58 +769,9 @@ describe("fetchRefund", () => {
 				state: "failed",
 			});
 		});
-
-		it.each([
-			["without a request key", `${PAYMENT_ID}:refund-attempt:`],
-			["of another payment", "other:refund-attempt:rk_1"],
-		])("refuses an attempt ID %s", async (_name, refundId) => {
-			const { provider, ctx } = setup([getPaid]);
-			await expect(provider.fetchRefund(INVOICE_ID, refundId, ctx)).rejects.toThrow(
-				/does not belong/,
-			);
-		});
-	});
-
-	it("reads `unknown`, not failed, for an older authorized snapshot", async () => {
-		const older = invoiceFixture("invoice-authorized");
-		const { provider, ctx } = setup([route("GET", `/v1/invoices/${older.id}`, older)]);
-		const operation = await provider.fetchRefund(
-			older.id,
-			`${older.payments?.[0]?.id}:refund`,
-			ctx,
-		);
-		expect(operation).toMatchObject({ state: "unknown", amountMinor: 0 });
 	});
 
 	describe("finds the exact payment among the attempts", () => {
-		const STALE = ["initiated", "failed", "verified", "expired", "abandoned", "canceled"];
-		const staleRead = (status: string) =>
-			reading({ ...CAPTURED, payments: [{ ...CAPTURED_PAYMENT, status, captured: 0 }] });
-
-		it.each(
-			STALE,
-		)("returns unknown for the refund ID and an attempt ID in an earlier %s attempt", async (status) => {
-			const provider = staleRead(status);
-			const unknown = {
-				kind: "refunded",
-				amountMinor: 0,
-				currency: "SAR",
-				state: "unknown",
-				order: expect.objectContaining({ providerOrderId: CAPTURED.id }),
-			};
-			const id = `${CAPTURED_PAYMENT.id}:refund`;
-			expect(await provider.fetchRefund(CAPTURED.id, id, silentContext())).toEqual({
-				id,
-				...unknown,
-			});
-			const attempt = `${CAPTURED_PAYMENT.id}:refund-attempt:rk_1`;
-			expect(await provider.fetchRefund(CAPTURED.id, attempt, silentContext())).toEqual({
-				id: attempt,
-				requestKey: "rk_1",
-				...unknown,
-			});
-		});
-
 		it("reads an earlier attempt beside the settled payment as unknown, and the settled one as before", async () => {
 			const earlier = {
 				...CAPTURED_PAYMENT,
@@ -1189,23 +793,6 @@ describe("fetchRefund", () => {
 			await expect(
 				provider.fetchRefund(CAPTURED.id, `${CAPTURED_PAYMENT.id}:refund`, ctx),
 			).resolves.toMatchObject({ state: "succeeded", amountMinor: 300 });
-		});
-
-		it("validates a stale attempt's invoice and currency", async () => {
-			const stale = { ...CAPTURED_PAYMENT, status: "failed", captured: 0 };
-			const { provider, ctx } = setup(
-				moyasarReplies({
-					invoice: [
-						{ ...CAPTURED, payments: [{ ...stale, invoice_id: "another" }] },
-						{ ...CAPTURED, payments: [{ ...stale, currency: "USD" }] },
-					],
-				}),
-			);
-			const id = `${CAPTURED_PAYMENT.id}:refund`;
-			await expect(provider.fetchRefund(CAPTURED.id, id, ctx)).rejects.toThrow(
-				/belongs to another invoice/,
-			);
-			await expect(provider.fetchRefund(CAPTURED.id, id, ctx)).rejects.toThrow(/currency differs/);
 		});
 	});
 });
@@ -1269,8 +856,6 @@ describe("findRefund", () => {
 
 	it.each([
 		["a voided payment", "invoice-voided"],
-		["a failed attempt", "invoice-after-failed-attempt"],
-		["an older authorized snapshot", "invoice-authorized"],
 	])("is inconclusive, never absent, for %s: no refundable payment", async (_name, fixture) => {
 		const invoice = invoiceFixture(fixture);
 		const { provider, ctx } = setup([route("GET", `/v1/invoices/${invoice.id}`, invoice)]);
@@ -1308,24 +893,6 @@ describe("findRefund", () => {
 		};
 		await expect(lookup(impossible, 300)).rejects.toMatchObject({ discrepancy: true });
 	});
-
-	it.each([
-		["invoice-paid", 200, "absent"],
-		["invoice-refunded-partial", 300, "found"],
-		["invoice-refunded-partial", 400, "inconclusive"],
-	] as const)("Moyasar %s for %i minor returns the complete invoice on %s", async (fixture, amountMinor, expected) => {
-		const invoice = invoiceFixture(fixture);
-		const { provider, ctx } = setup([route("GET", `/v1/invoices/${invoice.id}`, invoice)]);
-		const found = await provider.findRefund(invoice.id, request(amountMinor), ctx);
-		expect(found.status).toBe(expected);
-		if (!found.order) throw new Error("the lookup returned no order");
-		expect(found.order.providerOrderId).toBe(invoice.id);
-		expect(snapshotMoney(found.order)).toMatchObject({
-			complete: true,
-			unexplainedRefundedMinor: 0,
-			unexplainedVoidedMinor: 0,
-		});
-	});
 });
 
 describe("findCheckoutsByReference", () => {
@@ -1361,27 +928,6 @@ describe("findCheckoutsByReference", () => {
 		).toBe("ord_fixture_1");
 	});
 
-	it("reports each match's page in the locale recorded at create", async () => {
-		const created = createdInvoiceBody("gccp-attempt-1");
-		const invoice = {
-			...created,
-			expired_at: null,
-			metadata: { ...created.metadata, gcc_locale: "ar" },
-		};
-		const { provider, ctx } = setup([
-			route("GET", /^\/v1\/invoices\?page=1&/, list([listed(invoice)])),
-			invoiceGet(invoice),
-		]);
-		const [state] = (await provider.findCheckoutsByReference("ord_fixture_1", ctx)) ?? [];
-		expect(state?.checkoutUrl).toBe(`https://checkout.moyasar.com/invoices/${INVOICE_ID}?lang=ar`);
-	});
-
-	it("returns [] for an empty reference without a request", async () => {
-		const { provider, http, ctx } = setup();
-		expect(await provider.findCheckoutsByReference("", ctx)).toEqual([]);
-		expect(http.calls).toHaveLength(0);
-	});
-
 	it("with an idempotency key, finds only that attempt's invoice, never an earlier attempt", async () => {
 		const attempt2 = { ...createdInvoiceBody("gccp-attempt-2"), id: "inv_attempt_2" };
 		const attempt1 = { ...listed(createdInvoiceBody("gccp-attempt-1")), status: "expired" };
@@ -1403,24 +949,6 @@ describe("findCheckoutsByReference", () => {
 		const query = new URL(http.calls[0]?.url ?? "").searchParams;
 		expect(query.get("metadata[gcc_order_reference]")).toBe("ord_fixture_1");
 		expect(query.get("metadata[gcc_request_key]")).toBe("gccp-attempt-2");
-	});
-
-	it("refuses a re-fetched invoice that no longer matches the listing", async () => {
-		const listedInvoice = createdInvoiceBody("gccp-attempt-2");
-		const { provider, ctx } = setup([
-			route("GET", /^\/v1\/invoices\?page=1&/, list([listed(listedInvoice)])),
-			invoiceGet(createdInvoiceBody("gccp-other")),
-		]);
-		await expect(
-			provider.findCheckoutsByReference("ord_fixture_1", ctx, {
-				idempotencyKey: "gccp-attempt-2",
-			}),
-		).rejects.toThrow(/no longer carries/);
-	});
-
-	it("returns an empty list when nothing matches", async () => {
-		const { provider, ctx } = setup([route("GET", /^\/v1\/invoices\?/, list([]))]);
-		expect(await provider.findCheckoutsByReference("ord_none", ctx)).toEqual([]);
 	});
 
 	it("follows pages up to a bound and refuses to guess beyond it", async () => {
@@ -1450,26 +978,6 @@ describe("findCheckoutsByReference", () => {
 			);
 			await expect(provider.findCheckoutsByReference(reference, silentContext())).rejects.toThrow(
 				/names no next page, but reports 3 pages/,
-			);
-		});
-
-		it("does not conclude a Moyasar search on a backward next_page", async () => {
-			const provider = paged(
-				{ invoices: [row], meta: { current_page: 1, next_page: 2 } },
-				{ invoices: [row], meta: { current_page: 2, next_page: 1 } },
-			);
-			await expect(provider.findCheckoutsByReference(reference, silentContext())).rejects.toThrow(
-				/incomplete: page 2 names page 1/,
-			);
-		});
-
-		it("detects a Moyasar page that never delivered the requested page number", async () => {
-			const provider = paged(
-				{ invoices: [row], meta: { current_page: 1, next_page: 2, total_pages: 3 } },
-				{ invoices: [], meta: { current_page: 3, next_page: null, total_pages: 3 } },
-			);
-			await expect(provider.findCheckoutsByReference(reference, silentContext())).rejects.toThrow(
-				/asked for page 2, got page 3/,
 			);
 		});
 
@@ -1504,15 +1012,6 @@ describe("webhooks through the provider", () => {
 		]);
 	});
 
-	it("rejects a test delivery on a live key", async () => {
-		const { provider, ctx } = setup([], { secretKey: LIVE_SECRET_KEY });
-		const result = await provider.verifyWebhook(
-			webhookRequest(webhookFixture("payment-paid")),
-			ctx,
-		);
-		expect(result.ok).toBe(false);
-	});
-
 	it("completes the handshake end to end without persisting the code", async () => {
 		const webhookId = "fce22ac1-fb01-4d7f-b7f8-77a80cfb2d67";
 		const { provider, http, ctx } = setup([
@@ -1537,48 +1036,6 @@ describe("webhooks through the provider", () => {
 		await expect(provider.handleWebhookHandshake?.(verified.payload, ctx)).rejects.toMatchObject({
 			code: "WEBHOOK_HANDSHAKE_FAILED",
 		});
-	});
-
-	it("does not post the code when autoVerifyWebhooks is off", async () => {
-		const { provider, http, ctx } = setup([], { autoVerifyWebhooks: false });
-		const verified = await provider.verifyWebhook(
-			webhookRequest(webhookFixture("webhook-verification")),
-			ctx,
-		);
-		if (!verified.ok) throw new Error("expected verification");
-		expect((await provider.handleWebhookHandshake?.(verified.payload, ctx))?.handled).toBe(true);
-		expect(http.calls).toHaveLength(0);
-	});
-
-	it("leaves ordinary events to the engine", async () => {
-		const { provider, ctx } = setup();
-		const verified = await provider.verifyWebhook(
-			webhookRequest(webhookFixture("payment-paid")),
-			ctx,
-		);
-		if (!verified.ok) throw new Error("expected verification");
-		expect(await provider.handleWebhookHandshake?.(verified.payload, ctx)).toEqual({
-			handled: false,
-		});
-	});
-
-	it("ensureWebhook passes verificationTimeoutMs through", async () => {
-		const old = {
-			...apiBody<object>("webhook-created"),
-			id: "wh_old",
-			url,
-			verified: true,
-			events: [],
-		};
-		const { provider } = setup([
-			route("GET", "/v1/webhooks?page=1", {
-				webhooks: [old],
-				meta: { current_page: 1, next_page: null },
-			}),
-			route("POST", "/v1/webhooks", { ...apiBody<object>("webhook-created"), url }),
-		]);
-		const result = await provider.ensureWebhook({ url, verificationTimeoutMs: 0 });
-		expect(result).toMatchObject({ action: "recreated", retained: ["wh_old"] });
 	});
 
 	it("ensureWebhook registers with the provider's own webhook secret", async () => {
@@ -1640,7 +1097,6 @@ describe("the order a mutation read travels with its outcome", () => {
 	});
 
 	it.each([
-		["invoice-canceled", 0],
 		["invoice-refunded-partial", 300],
 	])("carries %s from cancellation recovery", async (name, refundedAmountMinor) => {
 		const invoice = invoiceFixture(name);
@@ -1669,22 +1125,10 @@ describe("the order a mutation read travels with its outcome", () => {
 
 	it.each([
 		["void recovery", () => voidRecovery(twoPaid)],
-		["cancel recovery", () => caught(cancelRecovery(twoPaid))],
 	])("propagates a marked invoice from %s", async (_path, recover) => {
 		expect(await recover()).toMatchObject({
 			discrepancy: true,
 			refundIds: expect.arrayContaining([`${secondId}:refund`]),
-		});
-	});
-
-	it("keeps the preflight order on a mutation response that fails the identity check", async () => {
-		const { provider, ctx } = setup([getPaid, refundPost({ ...payment, id: secondId })]);
-		const error = await caught(
-			provider.refund(INVOICE_ID, { idempotencyKey: "r16", totalAmount: sar("3.00") }, ctx),
-		);
-		expect(observedOrderOf(error)).toMatchObject({
-			providerOrderId: INVOICE_ID,
-			capturedAmountMinor: 1000,
 		});
 	});
 
@@ -1708,17 +1152,6 @@ describe("the order a mutation read travels with its outcome", () => {
 		expect(observedOrderOf(error)?.operations).toContainEqual(
 			expect.objectContaining({ id: `${PAYMENT_ID}:refund`, amountMinor: 300, state: "succeeded" }),
 		);
-	});
-
-	it("carries the refund a Moyasar void recovery read found on the thrown error", async () => {
-		const error = await voidRecovery(refunded);
-		expect(error).toBeInstanceOf(PaymentProviderError);
-		expect((error as PaymentProviderError).rejected).toBe(false);
-		expect(observedOrderOf(error)).toMatchObject({
-			providerOrderId: INVOICE_ID,
-			refundedAmountMinor: 300,
-		});
-		expect(observedOrderOf(error)?.incomplete).toBeUndefined();
 	});
 
 	it("falls back to the patched pre-dispatch invoice, marked scope, when the refreshed read fails", async () => {

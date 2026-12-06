@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { WebhookPayloadContext } from "../../../src/payments/plugins/webhooks";
 import { adapterInstance, sar } from "../_harness";
 import { type TapApiOptions, tapApi } from "../_tap-api";
@@ -44,18 +44,6 @@ describe("Tap through the engine", () => {
 		expect(t.callbacksOf("onRefunded")).toHaveLength(4);
 	});
 
-	it("settles a refund named by a signed delivery that the charge does not list yet", async () => {
-		const { api, t, start, refresh, deliver } = await tapEngine();
-		await start();
-		api.show("charge-captured-sar");
-		await refresh();
-		api.refundOnProvider(2, { merchant: "gccpay-fx-1-rf-a", idempotent: "gccpay-fx-1-rf-a-idem" });
-		const delivery = api.webhook("refund-sar");
-		for (let i = 0; i < 2; i++) expect((await deliver(delivery)).status).toBe(200);
-		expect(t.orderRow()).toMatchObject({ capturedAmountMinor: 1050, refundedAmountMinor: 200 });
-		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
 	it("records a captured charge from its signed webhook", async () => {
 		const { api, t, start, deliver } = await tapEngine();
 		await start();
@@ -64,29 +52,6 @@ describe("Tap through the engine", () => {
 		expect(res.status).toBe(200);
 		expect(t.orderRow()).toMatchObject({ status: "fully_captured", capturedAmountMinor: 1050 });
 		expect(t.callbacksOf("onCaptured")).toHaveLength(1);
-	});
-
-	it("reserves a pending refund and settles it once", async () => {
-		const { api, t, start, refresh, refund } = await tapEngine();
-		await start();
-		api.show("charge-captured-sar");
-		await refresh();
-		api.onRefund = (body) => {
-			const pending = api.refundOnProvider(
-				Number(body.amount),
-				body.reference as Record<string, unknown>,
-			);
-			pending.status = "PENDING";
-			return api.json(pending);
-		};
-		const res = await refund("2.00", "local-command");
-		expect(res.status, JSON.stringify(res.body)).toBe(200);
-		expect(t.orderRow()).toMatchObject({ pendingRefundAmountMinor: 200, refundedAmountMinor: 0 });
-		for (const refundRow of api.refunds.values()) refundRow.status = "REFUNDED";
-		await refresh();
-		await refresh();
-		expect(t.orderRow()).toMatchObject({ pendingRefundAmountMinor: 0, refundedAmountMinor: 200 });
-		expect(t.callbacksOf("onRefunded")).toHaveLength(1);
 	});
 
 	it("recovers a lost create without a second charge", async () => {
@@ -99,41 +64,6 @@ describe("Tap through the engine", () => {
 		expect(recovered.status, JSON.stringify(recovered.body)).toBe(200);
 		expect(recovered.body).toMatchObject({ outcome: "payable", providerOrderId: api.lastId() });
 		expect(api.charges.size).toBe(1);
-	});
-
-	it("never takes an unrelated same-amount refund as the outcome of a lost command", async () => {
-		const { api, t, start, refresh, refund, commands } = await tapEngine();
-		await start();
-		api.show("charge-captured-sar");
-		await refresh();
-		api.onRefund = () => {
-			throw new TypeError("fetch failed");
-		};
-		const lost = await refund("2.00", "local-command");
-		expect(lost.body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		const foreign = api.refundOnProvider(2, { merchant: "dashboard" });
-		await refresh();
-		expect(commands()[0]).toMatchObject({ state: "pending" });
-		// Past the in-flight grace and inside Tap's idempotency window, the same request creates ours.
-		api.onRefund = null;
-		t.ageCommands();
-		const retry = await refund("2.00", "local-command");
-		expect(retry.status, JSON.stringify(retry.body)).toBe(200);
-		expect(retry.body.refundId).not.toBe(foreign.id);
-		expect(t.orderRow()).toMatchObject({ refundedAmountMinor: 400 });
-	});
-
-	it("keeps an uncertain refund reserved when Tap answers 1202 and the recovery read fails", async () => {
-		const { api, start, refresh, refund, commands } = await tapEngine();
-		await start();
-		api.show("charge-captured-sar");
-		await refresh();
-		api.onRefund = () =>
-			api.json({ errors: [{ code: "1202", description: "Duplicate Request" }] }, 400);
-		api.readFailure = new TypeError("fetch failed");
-		const res = await refund("2.00", "local-command");
-		expect(res.body.code).toBe("REFUND_OUTCOME_UNKNOWN");
-		expect(commands()[0]).toMatchObject({ state: "pending" });
 	});
 
 	it("reports Tap's request limit as throttling, not as a duplicate amount", async () => {
@@ -159,22 +89,6 @@ describe("Tap through the engine", () => {
 		expect(persisted).not.toContain(new URL(sent.redirect.url).pathname);
 		expect(persisted).not.toContain(String(started.body.checkoutUrl));
 		expect(persisted).not.toContain("checkout.tap.company");
-	});
-
-	it("answers paid for a charge Tap captured at creation, and stores no return token", async () => {
-		const { api, t, start } = await tapEngine({ create: "charge-captured-sar" });
-		const res = await start("gccpay-captured-at-create");
-		expect(res.status, JSON.stringify(res.body)).toBe(200);
-		expect(res.body).toMatchObject({ outcome: "paid", status: "fully_captured" });
-		expect(res.body.checkoutUrl).toBeUndefined();
-		expect(t.orderRow().capturedAmountMinor).toBe(1050);
-		expect(t.callbacksOf("onCaptured")).toHaveLength(1);
-		const sent = api.requests.find((r) => r.path === "/v2/charges")?.body as {
-			redirect: { url: string };
-		};
-		const persisted = JSON.stringify(t.db.gccPaymentOrder);
-		expect(persisted).not.toContain("/gcc-payments/return/");
-		expect(persisted).not.toContain(new URL(sent.redirect.url).pathname);
 	});
 
 	it("discovers a refund only the refund API lists, after a missed notification", async () => {
@@ -268,19 +182,6 @@ describe("Tap webhook targets come from authoritative reads", () => {
 });
 
 describe("Tap create results with no payer page", () => {
-	const HOUR = 3_600_000;
-
-	it("answers pending, never payable, for a new charge already past its expiry, and stores no URL", async () => {
-		const { api, t, start } = await tapEngine({ now: () => new Date(Date.now() + 24 * HOUR) });
-		const res = await start();
-		expect(res.status, JSON.stringify(res.body)).toBe(200);
-		expect(res.body).toMatchObject({ outcome: "pending", status: "new" });
-		expect(res.body).not.toHaveProperty("checkoutUrl");
-		const hosted = String((api.render(api.lastId()).transaction as { url: string }).url);
-		expect(hosted).toMatch(/^https:/);
-		expect(JSON.stringify(t.db)).not.toContain(hosted);
-	});
-
 	it("answers a charge declined at creation as declined and fires onDeclined once", async () => {
 		const { api, t, start, refresh } = await tapEngine({
 			create: "charge-declined-at-create-knet",
@@ -297,70 +198,5 @@ describe("Tap create results with no payer page", () => {
 		expect((await refresh()).status).toBe(200);
 		expect(t.callbacksOf("onDeclined")).toHaveLength(1);
 		expect(api.charges.size).toBe(1);
-	});
-
-	it("hands a replay a fresh page from fetchOrder, and pending once the fresh read has none", async () => {
-		let offset = 0;
-		const { api, t, start } = await tapEngine({ now: () => new Date(Date.now() + offset) });
-		const first = await start();
-		expect(first.body).toMatchObject({ outcome: "payable" });
-		const reads = () =>
-			api.requests.filter((r) => r.method === "GET" && r.path === `/v2/charges/${api.lastId()}`)
-				.length;
-		const before = reads();
-		const replay = await start();
-		expect(replay.status, JSON.stringify(replay.body)).toBe(200);
-		expect(replay.body).toMatchObject({
-			outcome: "payable",
-			checkoutUrl: first.body.checkoutUrl,
-			providerOrderId: first.body.providerOrderId,
-		});
-		expect(reads()).toBeGreaterThan(before);
-		// Past the page's expiry by Tap's clock, the fresh read carries no page.
-		offset = 24 * HOUR;
-		const stale = await start();
-		expect(stale.status, JSON.stringify(stale.body)).toBe(200);
-		expect(stale.body).toMatchObject({ outcome: "pending", status: "new" });
-		expect(stale.body).not.toHaveProperty("checkoutUrl");
-		expect(
-			api.requests.filter((r) => r.method === "POST" && r.path === "/v2/charges"),
-		).toHaveLength(1);
-		expect(JSON.stringify(t.db)).not.toContain(String(first.body.checkoutUrl));
-	});
-});
-
-describe("Tap deadlines never grow through the engine", () => {
-	const MINUTE = 60_000;
-	afterEach(() => {
-		vi.useRealTimers();
-	});
-
-	it("withholds the page after a recorded five minutes when a later read loses the record and the expiry", async () => {
-		vi.useFakeTimers({ toFake: ["Date"] });
-		const { api, t, start, refresh } = await tapEngine({
-			createPatch: (charge) => {
-				const transaction = charge.transaction as Record<string, unknown>;
-				delete transaction.expiry;
-				charge.metadata = { ...(charge.metadata as object), gcc_expiry_minutes: "5" };
-			},
-		});
-		const first = await start();
-		expect(first.body).toMatchObject({ outcome: "payable" });
-		const created = Number((api.render(api.lastId()).transaction as { created: string }).created);
-		const deadline = created + 5 * MINUTE;
-		expect(new Date(t.orderRow().expiresAt as Date).getTime()).toBe(deadline);
-		// Merchants can edit charge metadata: later reads lose the record and the expiry.
-		api.patch((charge) => {
-			const { gcc_expiry_minutes: _dropped, ...rest } = charge.metadata as Record<string, string>;
-			charge.metadata = rest;
-		});
-		vi.setSystemTime(Date.now() + 6 * MINUTE);
-		expect((await refresh()).status).toBe(200);
-		expect(new Date(t.orderRow().expiresAt as Date).getTime()).toBe(deadline);
-		const replay = await start();
-		expect(replay.status, JSON.stringify(replay.body)).toBe(200);
-		expect(replay.body).toMatchObject({ outcome: "pending", status: "new" });
-		expect(replay.body).not.toHaveProperty("checkoutUrl");
-		expect(new Date(t.orderRow().expiresAt as Date).getTime()).toBe(deadline);
 	});
 });

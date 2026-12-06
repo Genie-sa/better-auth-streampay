@@ -580,7 +580,14 @@ export async function makeInstance(options: InstanceOptions = {}) {
 		baseURL: BASE_URL,
 		secret: SECRET,
 		database: memoryAdapter(db),
-		emailAndPassword: { enabled: true },
+		emailAndPassword: {
+			enabled: true,
+			// Password hashing is Better Auth's concern; the slow default hash dominated setup time.
+			password: {
+				hash: async (password) => password,
+				verify: async ({ hash, password }) => hash === password,
+			},
+		},
 		rateLimit: { enabled: false },
 		logger: { disabled: true },
 		...options.auth,
