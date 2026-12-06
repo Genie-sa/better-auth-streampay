@@ -1,8 +1,0 @@
-{
-	"status": 400,
-	"body": {
-		"type": "invalid_request",
-		"message": "Only paid or authorized payments may be voided.",
-		"errors": null
-	}
-}

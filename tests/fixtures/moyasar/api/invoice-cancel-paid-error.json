@@ -1,8 +1,0 @@
-{
-	"status": 400,
-	"body": {
-		"type": "invalid_request_error",
-		"message": "Cancel failed. The Invoice is already paid.",
-		"errors": null
-	}
-}
