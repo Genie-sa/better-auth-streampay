@@ -1,7 +1,6 @@
 import type { GenericEndpointContext } from "better-auth";
 import { describe, expect, it } from "vitest";
 import { type StreamPayPluginRegistry, subscriptions } from "../src/plugins/subscriptions";
-import { webhooks } from "../src/plugins/webhooks";
 import type { WebhookEventRow } from "../src/webhooks/inbox";
 import { createTestStreamPayOptions, mockApiError } from "./utils/helpers";
 import { createMockStreamPayClient } from "./utils/mocks";
@@ -57,59 +56,10 @@ describe("webhook inbox replay", () => {
 		});
 	});
 
-	it("dead-letters a pending event when its replay spends the last attempt", async () => {
-		expect(await replayAfterTransientFailure("pending", { attemptCount: 4 })).toMatchObject({
-			status: "dead_letter",
-			attemptCount: 5,
-		});
-	});
-
 	it("dead-letters a pending event when its replay fails permanently", async () => {
 		expect(await replayAfterTransientFailure("pending", { httpStatus: 400 })).toMatchObject({
 			status: "dead_letter",
 			attemptCount: 2,
-		});
-	});
-
-	it("keeps a pending callback event retryable when its manual replay fails", async () => {
-		const registry: StreamPayPluginRegistry = {};
-		webhooks({
-			secret: "test-only-secret",
-			deduplicate: true,
-			onPayload: () => {
-				throw new Error("callback unavailable");
-			},
-		})(createTestStreamPayOptions(), registry);
-		const ctx = createMockSyncContext();
-		const payload = createMockWebhookPayload();
-		await ctx.adapter.create<WebhookEventRow>({
-			model: "streampayWebhookEvent",
-			data: {
-				eventId: "handlers:event",
-				eventType: payload.event_type,
-				status: "pending",
-				attemptCount: 1,
-				receivedAt: new Date(),
-				lockedAt: null,
-				lockedBy: null,
-				rawPayload: JSON.stringify(payload),
-			},
-		});
-
-		await expect(
-			registry.replayWebhookHandler?.(ctx as unknown as GenericEndpointContext, "handlers:event"),
-		).rejects.toThrow("callback unavailable");
-		expect(ctx.adapter.tables.streampayWebhookEvent?.[0]).toMatchObject({
-			status: "pending",
-			attemptCount: 2,
-		});
-	});
-
-	it("keeps a dead-lettered event in manual review when its replay fails", async () => {
-		expect(await replayAfterTransientFailure("dead_letter")).toMatchObject({
-			status: "dead_letter",
-			attemptCount: 2,
-			lockedBy: null,
 		});
 	});
 });

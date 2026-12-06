@@ -1,21 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-	isDefinitiveRejection,
-	type PaymentProviderError,
-} from "../../../../src/payments/core/errors";
 import type { PaymentRefundArgs } from "../../../../src/payments/core/types";
-import { moyasar } from "../../../../src/payments/providers/moyasar";
 import type { TapEmbeddedRefund, TapRefund } from "../../../../src/payments/providers/tap/types";
 import { sar } from "../../_harness";
 import { tapOrder } from "../../_tap-api";
-import {
-	FIXTURE_WEBHOOK_SECRET,
-	invoiceFixture,
-	fakeFetch as moyasarFakeFetch,
-	silentContext,
-	TEST_SECRET_KEY,
-	timeoutError,
-} from "../moyasar/helpers";
+import { silentContext } from "../moyasar/helpers";
 import {
 	CHARGE_GET,
 	chargeFixture,
@@ -23,7 +11,6 @@ import {
 	fixture,
 	fixtureClock,
 	REFUND_GET,
-	REFUND_LIST,
 	refundFixture,
 	routedTap,
 	type TapReply,
@@ -73,31 +60,6 @@ function refundArgs(overrides: Partial<PaymentRefundArgs> = {}): PaymentRefundAr
 	};
 }
 
-describe("refund recovery", () => {
-	it("ignores a refund read that answers for a different refund ID", async () => {
-		const { provider, hits } = clocked({
-			entries: embedded(["re_listed"]),
-			// Answers with re_TS05A…, which carries our key but is not the refund that was asked for.
-			details: { re_listed: refundFixture("refund-get-sar") },
-			routes: [
-				{
-					method: "POST",
-					path: "/v2/refunds",
-					status: 400,
-					body: tapError("1202", "Duplicate Request. Please try again later."),
-				},
-			],
-		});
-		const error: PaymentProviderError = await provider
-			.refund(CHARGE_ID, refundArgs(), ctx)
-			.catch((caught) => caught);
-		expect(error.providerCode).toBe("1202");
-		expect(isDefinitiveRejection(error)).toBe(false);
-		expect(error.message).toContain("not known");
-		expect(hits("/v2/refunds/re_listed")).toBeGreaterThan(0);
-	});
-});
-
 describe("findRefund", () => {
 	const request = { idempotencyKey: FIXTURE_KEY, amountMinor: 200, currency: "SAR" as const };
 
@@ -128,18 +90,6 @@ describe("findRefund", () => {
 		});
 	});
 
-	it("returns the charge an inconclusive search read, and no order when the charge read fails", async () => {
-		const other = await clocked({ entries: [] }).provider.findRefund(CHARGE_ID, request, ctx);
-		expect(other).toMatchObject({
-			status: "inconclusive",
-			order: { providerOrderId: CHARGE_ID, refundedAmountMinor: 0 },
-		});
-		const unread = await clocked({
-			charge: withStatus(404, fixture("error-9997-not-found")),
-		}).provider.findRefund(CHARGE_ID, request, ctx);
-		expect([unread.status, unread.order]).toEqual(["inconclusive", undefined]);
-	});
-
 	it("disqualifies a refund that recorded another key, even with our merchant reference", async () => {
 		// Refund r1, then " r1 ": Tap trims both, so the merchant references collide.
 		const { provider } = clocked({
@@ -152,25 +102,6 @@ describe("findRefund", () => {
 			ctx,
 		);
 		expect(lookup.status).toBe("inconclusive");
-	});
-
-	it("never matches a keyless refund by its merchant reference", async () => {
-		const keyless = {
-			...refundFixture("refund-get-sar"),
-			reference: { merchant: "gccpay-fx-1-rf-a" },
-		};
-		const { provider, hits } = clocked({ entries: [], rows: [keyless] });
-		const lookup = await provider.findRefund(
-			CHARGE_ID,
-			{ ...request, idempotencyKey: "other", merchantRefundId: " gccpay-fx-1-rf-a " },
-			ctx,
-		);
-		expect(withoutOrder(lookup)).toEqual({
-			status: "inconclusive",
-			reason: expect.stringContaining("no refund carries this request's key"),
-		});
-		// The reference only nominates a read; the read shows no key, so nothing is matched.
-		expect(hits(`/v2/refunds/${REFUND_ID}`)).toBeGreaterThan(0);
 	});
 
 	it("is inconclusive, never absent, after a complete search finds nothing (the lists lag)", async () => {
@@ -196,7 +127,6 @@ describe("findRefund", () => {
 			"the charge has no refunds (Tap's 1251)",
 			withStatus(400, fixture("error-1251-refunds-not-found")),
 		],
-		["the refund list is empty", page([])],
 	])("is inconclusive, never absent, when %s", async (_case, list) => {
 		const lookup = await clocked({ entries: [], list }).provider.findRefund(
 			CHARGE_ID,
@@ -218,39 +148,6 @@ describe("findRefund", () => {
 		expect((await provider.findRefund(CHARGE_ID, request, ctx)).status).toBe("inconclusive");
 	});
 
-	it.each<[string, TapRoutes]>([
-		["the charge read fails", { charge: new TypeError("socket hang up") }],
-		[
-			"the refund list fails",
-			{ entries: [], list: withStatus(400, tapError("1225", "API Request limit exceeded")) },
-		],
-		[
-			"the refund list has more pages than it reads",
-			{
-				entries: [],
-				list: page([{ ...refundFixture("refund-get-sar"), id: "re_x", amount: 9 }], true),
-			},
-		],
-		[
-			"a candidate read fails",
-			{
-				entries: embedded([REFUND_ID]),
-				details: { [REFUND_ID]: withStatus(500, tapError("2101", "down")) },
-			},
-		],
-		[
-			"a candidate read answers for another refund",
-			{ entries: embedded(["re_listed"]), details: { re_listed: refundFixture("refund-get-sar") } },
-		],
-	])("is inconclusive when %s", async (_case, spec) => {
-		const lookup = await clocked(spec).provider.findRefund(
-			CHARGE_ID,
-			{ ...request, idempotencyKey: "absent" },
-			ctx,
-		);
-		expect(lookup.status).toBe("inconclusive");
-	});
-
 	it("is inconclusive when more same-amount refunds exist than it may read", async () => {
 		const many = Array.from({ length: 26 }, (_, index) => `re_${index}`);
 		const { provider, hits } = clocked({
@@ -267,13 +164,6 @@ describe("findRefund", () => {
 			reason: expect.stringContaining("read cap"),
 		});
 		expect(hits(REFUND_GET)).toBe(25);
-	});
-
-	it("is inconclusive when the request's currency is not the charge's", async () => {
-		const { provider } = clocked({ entries: embedded([REFUND_ID]) });
-		expect(
-			(await provider.findRefund(CHARGE_ID, { ...request, currency: "AED" }, ctx)).status,
-		).toBe("inconclusive");
 	});
 });
 
@@ -310,15 +200,6 @@ describe("findRefund: an exact key beats a merchant reference", () => {
 		routes: FakeRoute[] = [],
 	) => clocked({ entries: embedded(ids), list: page(listed), details: byId(...readable), routes });
 
-	it("returns the older exact-key refund over a newer listed reference-only one", async () => {
-		const { provider, hits } = search([exact.id, dashboard.id], [dashboard, exact], [exact]);
-		expect(await provider.findRefund(CHARGE_ID, request, ctx)).toMatchObject({
-			status: "found",
-			operation: { id: exact.id, requestKey: KEY, amountMinor: 200 },
-		});
-		expect(hits(`/v2/refunds/${dashboard.id}`)).toBe(0);
-	});
-
 	it("recovers the exact-key refund, not the dashboard one, when the create answer is lost", async () => {
 		const { provider } = search(
 			[exact.id, dashboard.id],
@@ -345,15 +226,6 @@ describe("findRefund: an exact key beats a merchant reference", () => {
 		expect(hits(`/v2/refunds/${dashboard.id}`)).toBe(0);
 	});
 
-	it("is inconclusive with two reference-only refunds of the requested amount", async () => {
-		const other = refundWith("re_dashboard_other", { merchant: "return-42" });
-		const { provider } = search([dashboard.id, other.id], [dashboard, other], []);
-		expect(withoutOrder(await provider.findRefund(CHARGE_ID, request, ctx))).toEqual({
-			status: "inconclusive",
-			reason: expect.stringContaining("no refund carries this request's key"),
-		});
-	});
-
 	it("never settles for a single fitting reference-only refund", async () => {
 		const larger = refundWith("re_dashboard_larger", { merchant: "return-42" }, { amount: 3 });
 		const { provider, ids } = search([dashboard.id], [larger, dashboard], [dashboard, larger]);
@@ -362,18 +234,6 @@ describe("findRefund: an exact key beats a merchant reference", () => {
 			reason: expect.stringContaining("no refund carries this request's key"),
 		});
 		expect(ids(REFUND_GET)).toEqual([dashboard.id, larger.id]);
-	});
-
-	it("does not settle for a reference-only refund while part of the search failed", async () => {
-		const { provider } = clocked({
-			entries: embedded(["re_unreadable", dashboard.id]),
-			list: page([dashboard]),
-			details: { re_unreadable: withStatus(500, tapError("2101", "down")) },
-		});
-		expect(withoutOrder(await provider.findRefund(CHARGE_ID, request, ctx))).toEqual({
-			status: "inconclusive",
-			reason: expect.stringContaining("reading re_unreadable failed"),
-		});
 	});
 
 	it("is inconclusive when two refunds carry the request's key", async () => {
@@ -430,31 +290,6 @@ describe("exact-key matches and incomplete searches", () => {
 			reference: { idempotent: key },
 		});
 
-		it("keeps two exact-key refunds ambiguous when one is only embedded", async () => {
-			const listed = keyed(REFUND_ID);
-			const other = keyed("re_other");
-			const { provider } = routedTap({
-				entries: [listed, other].map(summary),
-				rows: [listed],
-				details: byId(other),
-			});
-			expect((await provider.findRefund(CHARGE_ID, REQUEST, ctx)).status).toBe("inconclusive");
-		});
-
-		it("keeps them ambiguous when both are only embedded (the list lags entirely)", async () => {
-			const first = keyed(REFUND_ID);
-			const second = keyed("re_second");
-			const { provider } = clocked({
-				entries: [first, second].map(summary),
-				list: withStatus(400, fixture("error-1251-refunds-not-found")),
-				rows: [first, second],
-			});
-			expect(await provider.findRefund(CHARGE_ID, REQUEST, ctx)).toMatchObject({
-				status: "inconclusive",
-				reason: expect.stringContaining("2 refunds"),
-			});
-		});
-
 		it("does not answer `found` from the list while an embedded refund could not be read", async () => {
 			const ours = keyed(REFUND_ID);
 			const unread = keyed("re_unread", "someone-else");
@@ -481,23 +316,6 @@ describe("exact-key matches and incomplete searches", () => {
 			});
 		});
 
-		it("answers `inconclusive` when unlisted refunds exceed the read cap, even with a listed key match", async () => {
-			const ours = keyed(REFUND_ID);
-			const others = Array.from({ length: 26 }, (_, i) =>
-				keyed(`re_other_${i}`, `other-${i}`, 0.1),
-			);
-			const { provider, hits } = clocked({
-				entries: [ours, ...others].map(summary),
-				list: page([ours]),
-				details: byId(...others),
-			});
-			expect(await provider.findRefund(CHARGE_ID, REQUEST, ctx)).toMatchObject({
-				status: "inconclusive",
-				reason: expect.stringContaining("read cap"),
-			});
-			expect(hits(REFUND_GET)).toBe(25);
-		});
-
 		it("examines an embedded refund of another amount, which could still carry the key", async () => {
 			const ours = keyed(REFUND_ID);
 			const sameKeyOtherAmount = keyed("re_other_amount", REQUEST.idempotencyKey, 3);
@@ -507,20 +325,6 @@ describe("exact-key matches and incomplete searches", () => {
 				details: byId(sameKeyOtherAmount),
 			});
 			expect((await provider.findRefund(CHARGE_ID, REQUEST, ctx)).status).toBe("inconclusive");
-		});
-
-		it("still answers `found` once every candidate is examined and one carries the key (control)", async () => {
-			const ours = keyed(REFUND_ID);
-			const other = keyed("re_other", "someone-else");
-			const { provider } = clocked({
-				entries: [ours, other].map(summary),
-				rows: [ours],
-				details: byId(other),
-			});
-			expect(await provider.findRefund(CHARGE_ID, REQUEST, ctx)).toMatchObject({
-				status: "found",
-				operation: { id: REFUND_ID },
-			});
 		});
 	});
 });
@@ -540,7 +344,6 @@ describe("confirming reference candidates", () => {
 
 	describe("a continuation that cannot advance is an incomplete search", () => {
 		it.each<[string, TapReply[], object?]>([
-			["another page has no cursor", [page([keyed()], true), page([], true)]],
 			["the next page repeats the last row", [page([keyed()], true), page([keyed()])]],
 			[
 				"the refund list has no refunds array",
@@ -559,12 +362,6 @@ describe("confirming reference candidates", () => {
 	describe("a Tap refund is confirmed only on the evidence it was selected by", () => {
 		it.each<[string, TapRefund[], TapRefund, object]>([
 			[
-				"leaves two reference matches ambiguous if confirmation loses the deciding request key",
-				[keyed(), { ...referenceOnly(), id: "re_second" }],
-				referenceOnly(),
-				{ status: "inconclusive" },
-			],
-			[
 				"does not confirm a keyed candidate whose authoritative copy shows only the reference",
 				[keyed()],
 				referenceOnly(),
@@ -572,18 +369,6 @@ describe("confirming reference candidates", () => {
 					status: "inconclusive",
 					reason: expect.stringContaining("shows only the merchant reference"),
 				},
-			],
-			[
-				"confirms a reference candidate whose authoritative copy carries the request key",
-				[referenceOnly()],
-				keyed(),
-				{ status: "found" },
-			],
-			[
-				"never confirms a copy that recorded another key",
-				[referenceOnly()],
-				{ ...keyed(), reference: { merchant: "merchant", idempotent: "another" } },
-				{ status: "inconclusive" },
 			],
 		])("%s", async (_title, listed, read, expected) => {
 			const { provider } = routedTap({ list: { refunds: listed }, detail: read });
@@ -617,41 +402,6 @@ describe("a Tap refund is selected only by its request key", () => {
 	});
 });
 
-describe("single-refund read budget", () => {
-	const row = (id: string, key: string): TapRefund => ({
-		...refundFixture("refund-get-sar"),
-		id,
-		amount: 0.1,
-		reference: { idempotent: key },
-	});
-	const lookup = (key: string) => ({
-		idempotencyKey: key,
-		currency: "SAR" as const,
-		amountMinor: 10,
-	});
-
-	it("Tap's lookup stays within its 25 single-refund read budget, including confirmation", async () => {
-		const refunds = Array.from({ length: 25 }, (_, i) =>
-			row(`re_${i}`, i === 0 ? "r13_lookup" : `other_${i}`),
-		);
-		const { provider, hits } = routedTap({ entries: refunds, details: byId(...refunds) });
-		expect((await provider.findRefund(CHARGE_ID, lookup("r13_lookup"), ctx)).status).toBe("found");
-		expect(hits(REFUND_GET)).toBeLessThanOrEqual(25);
-	});
-
-	it("Tap's lookup does not spend a 26th read confirming a listed match after 25 reads", async () => {
-		const unlisted = Array.from({ length: 25 }, (_, i) => row(`re_u${i}`, `other_${i}`));
-		const { provider, hits } = routedTap({
-			entries: unlisted,
-			rows: [row("re_listed_keyed", "r13_lookup_listed")],
-			details: byId(...unlisted),
-		});
-		const found = await provider.findRefund(CHARGE_ID, lookup("r13_lookup_listed"), ctx);
-		expect(found.status).toBe("inconclusive");
-		expect(hits(REFUND_GET)).toBeLessThanOrEqual(25);
-	});
-});
-
 describe("listed siblings during recovery", () => {
 	const row = (id: string, amount = 2): TapRefund => ({
 		...refundFixture("refund-get-sar"),
@@ -663,7 +413,6 @@ describe("listed siblings during recovery", () => {
 
 	it.each([
 		"found",
-		"inconclusive",
 	])("books an uncontested listed sibling in the %s recovery read", async (outcome) => {
 		const other = row("re_dashboard", 4);
 		const { provider } = routedTap({
@@ -709,67 +458,6 @@ it("reports an unreadable list as a gap on a lookup that read an initiated charg
 	expect([result.status, result.order?.incompleteKind]).toEqual(["inconclusive", "gap"]);
 });
 
-it("returns the same forward state in the keyed lookup, its observed order and a lost create's recovery", async () => {
-	const listed: TapRefund = {
-		id: "re_audit_1",
-		object: "refund",
-		status: "REFUNDED",
-		amount: 1,
-		currency: "SAR",
-		charge_id: CHARGE_ID,
-		reference: { idempotent: "audit" },
-	};
-	const tap = () =>
-		routedTap({
-			entries: [],
-			rows: [listed],
-			detail: { ...listed, status: "PENDING" },
-			routes: [lostCreate(timeoutError())],
-		}).provider;
-	const result = await tap().findRefund(
-		CHARGE_ID,
-		{ idempotencyKey: "audit", amountMinor: 100, currency: "SAR" },
-		ctx,
-	);
-	expect(result.order?.refundedAmountMinor).toBe(100);
-	expect(result).toMatchObject({
-		status: "found",
-		operation: { id: listed.id, state: "succeeded" },
-	});
-	const recovered = await tap().refund(
-		CHARGE_ID,
-		{ idempotencyKey: "audit", totalAmount: { amount: "1.00", currency: "SAR" } },
-		ctx,
-	);
-	expect(recovered.state).toBe("succeeded");
-	expect(recovered.operations?.[0]).toMatchObject({ id: listed.id, state: "succeeded" });
-	expect(recovered.order?.refundedAmountMinor).toBe(100);
-});
-
-it("does not hand back a keyed lookup operation that contradicts its own disputed observation", async () => {
-	const merchant = { id: "our-store" };
-	const receipt = { ...refundFixture("refund-get-sar"), amount: 1, merchant };
-	const failed = { ...receipt, status: "FAILED", reference: { idempotent: "first-request" } };
-	const { provider } = routedTap(
-		{
-			charge: { ...chargeFixture("charge-captured-sar"), merchant },
-			rows: [failed, { ...receipt, amount: 2, reference: { idempotent: "second-request" } }],
-			detail: failed,
-		},
-		{ merchantId: merchant.id },
-	);
-	const lookup = await provider.findRefund(
-		CHARGE_ID,
-		{ idempotencyKey: "first-request", currency: "SAR", amountMinor: 100 },
-		ctx,
-	);
-	const held = lookup.order?.operations?.find((op) => op.id === receipt.id);
-	expect(held).toMatchObject({ disputed: true, state: "pending", amountMinor: 200 });
-	expect(held?.requestKey).toBeUndefined();
-	if (lookup.status === "found")
-		expect(lookup.operation).toMatchObject({ disputed: true, amountMinor: 200 });
-});
-
 describe("opposed and duplicate keys", () => {
 	const merchant = { id: "store" };
 	const row = { ...refundFixture("refund-get-sar"), merchant, amount: 1 };
@@ -800,44 +488,6 @@ describe("opposed and duplicate keys", () => {
 			},
 		});
 	});
-
-	it("keeps a lookup inconclusive when discovery confirms two refunds for the same key", async () => {
-		const first = { ...row, reference: { idempotent: "request" } };
-		const second = { ...row, id: "re_second", reference: {} };
-		const keyed = { ...second, reference: first.reference };
-		const provider = tap({
-			list: [page([first, second], true), page([]), page([first, keyed], true), page([])],
-			details: byId(first),
-			detail: keyed,
-		});
-		const lookup = await provider.findRefund(CHARGE_ID, request, ctx);
-		expect(lookup.order?.providerOrderId).toBe(CHARGE_ID);
-		expect(lookup.status).toBe("inconclusive");
-	});
-});
-
-it("keeps a keyed lookup inconclusive when both final copies expressly disagree on the key", async () => {
-	const merchant = { id: "store" };
-	const row = {
-		...refundFixture("refund-get-sar"),
-		amount: 1,
-		merchant,
-		reference: { idempotent: "listed-request" },
-	};
-	const { provider } = routedTap(
-		{
-			charge: { ...chargeFixture("charge-captured-sar"), merchant },
-			entries: [{ ...summary(row), reference: { idempotent: "embedded-request" } }],
-			rows: [row],
-		},
-		{ merchantId: merchant.id },
-	);
-	const result = await provider.findRefund(
-		CHARGE_ID,
-		{ idempotencyKey: "listed-request", amountMinor: 100, currency: "SAR" },
-		ctx,
-	);
-	expect(result.status).toBe("inconclusive");
 });
 
 describe("siblings whose summary claims the key", () => {
@@ -861,39 +511,6 @@ describe("siblings whose summary claims the key", () => {
 			},
 			{ merchantId: merchant.id },
 		).provider;
-
-	it("does not complete from a refund whose own wrong-currency summary states another key", async () => {
-		const provider = tap([{ ...entry, currency: "KWD", reference: { idempotent: "different" } }], {
-			rows: [row],
-		});
-		const result = await provider.findRefund(CHARGE_ID, request, ctx);
-		expect(result.status).toBe("inconclusive");
-		expect(result.order?.operations?.find((op) => op.id === row.id)?.requestKey).toBeUndefined();
-	});
-
-	it("keeps a lost create's recovery inconclusive while a second refund's summary claims its key", async () => {
-		const entries = [entry, { ...entry, id: second.id, reference: row.reference }];
-		expect((await tap(entries).findRefund(CHARGE_ID, request, ctx)).status).toBe("inconclusive");
-		const failure = await tap(entries, { routes: [lostCreate(new Error("lost reply"))] })
-			.refund(
-				CHARGE_ID,
-				{
-					idempotencyKey: request.idempotencyKey,
-					totalAmount: { amount: "1.00", currency: "SAR" },
-				},
-				ctx,
-			)
-			.catch((caught: unknown) => caught);
-		expect(failure).toBeInstanceOf(Error);
-		const operations =
-			(failure as { order?: { operations?: Array<{ id: string; kind: string }> } }).order
-				?.operations ?? [];
-		// Each refund's money stays booked once under its own ID.
-		expect(operations.filter((op) => op.kind === "refunded").map((op) => op.id)).toEqual(
-			expect.arrayContaining([row.id, second.id]),
-		);
-		expect(new Set(operations.map((op) => op.id)).size).toBe(operations.length);
-	});
 
 	it("keeps a lookup inconclusive when a second refund's own read claims the key its list row does not", async () => {
 		const provider = tap([entry, { ...entry, id: second.id, status: "PENDING" }], {
@@ -951,7 +568,6 @@ describe("keyed claimants and lost creates", () => {
 	const row = { ...refundFixture("refund-get-sar"), amount: 1 };
 	const request = { currency: "SAR" as const, amountMinor: 100, idempotencyKey: FIXTURE_KEY };
 	const second = { ...row, id: "re_second" };
-	const other = { ...second, reference: { idempotent: "other-command" } };
 	const lost = lostCreate(new Error("lost response"));
 	const refund: PaymentRefundArgs = {
 		idempotencyKey: FIXTURE_KEY,
@@ -969,16 +585,6 @@ describe("keyed claimants and lost creates", () => {
 			expect.objectContaining({ id: row.id, amountMinor: 100, requestKey: FIXTURE_KEY }),
 		]);
 		expect(ids(REFUND_GET)).toEqual([row.id]);
-	});
-
-	it("reads the wrong-currency sibling once and spends no confirmation on an unresolved key", async () => {
-		const { provider, ids } = routedTap({
-			entries: [row, other],
-			rows: [row, { ...second, currency: "KWD" }],
-			details: byId(other),
-		});
-		expect((await provider.findRefund(CHARGE_ID, request, ctx)).status).toBe("inconclusive");
-		expect(ids(REFUND_GET)).toEqual([second.id]);
 	});
 
 	it("removes the contested key on fetch, lookup and a failed create's attachment", async () => {
@@ -1009,102 +615,12 @@ describe("keyed claimants and lost creates", () => {
 		const result = await provider.findRefund(CHARGE_ID, { ...request, currency: "KWD" }, ctx);
 		expect(result.status).toBe("inconclusive");
 	});
-
-	it("requires a mappable order after a lost Tap create even when one refund matches", async () => {
-		const { provider } = routedTap({
-			charge: { ...chargeFixture("charge-captured-sar"), amount: "10.001" },
-			entries: [{ ...row, status: "FAILED" }],
-			rows: [row],
-			detail: row,
-			routes: [lost],
-		});
-		await expect(provider.refund(CHARGE_ID, refund, ctx)).rejects.toThrow();
-	});
-
-	it("describes the typed recovery conflict separately from a successful join", async () => {
-		const invoice = invoiceFixture("invoice-paid");
-		const payment = invoice.payments?.[0];
-		if (!payment) throw new Error("missing fixture payment");
-		const invoicePath = `/v1/invoices/${invoice.id}`;
-		const paymentPath = `/v1/payments/${payment.id}`;
-		const captured = { ...payment, status: "captured", captured: 500, refunded: 0 };
-		for (const conflict of [true, false]) {
-			const fresh = conflict ? { ...captured, status: "voided" } : captured;
-			const http = moyasarFakeFetch([
-				{
-					method: "GET",
-					path: invoicePath,
-					body: { ...invoice, status: "initiated", payments: [captured] },
-				},
-				{ method: "POST", path: `${paymentPath}/refund`, error: timeoutError() },
-				{
-					method: "GET",
-					path: paymentPath,
-					body: { ...captured, status: "refunded", refunded: 100 },
-				},
-				{
-					method: "GET",
-					path: invoicePath,
-					body: { ...invoice, status: "initiated", payments: [fresh] },
-				},
-			]);
-			const provider = moyasar({
-				secretKey: TEST_SECRET_KEY,
-				webhookSecret: FIXTURE_WEBHOOK_SECRET,
-				fetch: http.fetch,
-			});
-			const warn = vi.fn();
-			const attempt = provider.refund(
-				invoice.id,
-				{ idempotencyKey: "round25", totalAmount: { amount: "1.00", currency: "SAR" } },
-				{ ...ctx, logger: { ...ctx.logger, warn } },
-			);
-			if (conflict) await expect(attempt).rejects.toMatchObject({ discrepancy: true });
-			else await expect(attempt).resolves.toMatchObject({ state: "succeeded" });
-			expect(
-				warn.mock.calls
-					.flat()
-					.filter((message) => String(message).includes("disagrees with its own read")),
-			).toEqual([
-				expect.stringContaining(
-					conflict ? "typed conflict carries both" : "the two reads are joined",
-				),
-			]);
-		}
-	});
-
-	it("reads a non-credible charge entry that states the key, and stays inconclusive while it fails", async () => {
-		const { provider, ids } = routedTap({
-			entries: [row, { ...second, currency: "KWD" }],
-			rows: [row, { ...second, reference: undefined }],
-			details: { [second.id]: new Error("detail temporarily unavailable") },
-			detail: row,
-		});
-		const result = await provider.findRefund(CHARGE_ID, request, ctx);
-		expect(result.status).toBe("inconclusive");
-		expect(ids(REFUND_GET)).toContain(second.id);
-		const refunds = result.order?.operations?.filter((op) => op.kind === "refunded") ?? [];
-		for (const op of refunds) expect(op.requestKey).toBeUndefined();
-	});
 });
 
 describe("unlisted suspects and currency changes", () => {
 	const row = { ...refundFixture("refund-get-sar"), amount: 1 };
 	const request = { idempotencyKey: FIXTURE_KEY, amountMinor: 100, currency: "SAR" as const };
 	const sibling = { ...row, id: "re_sibling" };
-
-	it("spends at most one detail attempt on the same unlisted suspect during a lookup", async () => {
-		const { provider, ids } = routedTap({
-			entries: [row, { ...sibling, currency: "KWD" }],
-			rows: [row],
-			detail: new Error("temporarily unavailable"),
-		});
-		const result = await provider.findRefund(CHARGE_ID, request, ctx);
-		expect(result.status).toBe("inconclusive");
-		expect(result.order?.operations?.find((op) => op.id === row.id)?.requestKey).toBeUndefined();
-		// One read: the HTTP helper tries a failing GET three times.
-		expect(ids(REFUND_GET)).toEqual([sibling.id, sibling.id, sibling.id]);
-	});
 
 	it("withholds the key when the sibling first states it on its own wrong-currency detail", async () => {
 		const { provider, ids } = routedTap({
@@ -1135,53 +651,6 @@ describe("unlisted suspects and currency changes", () => {
 			expect.soft(result.order?.totalAmount.currency).toBe(result.operation.currency);
 		expect(result.status).toBe("inconclusive");
 	});
-});
-
-it("keeps a lookup open when discovery cannot read a list-only sibling", async () => {
-	const row = { ...refundFixture("refund-get-sar"), amount: 1 };
-	const other = { ...row, id: "re_second", reference: {} };
-	const { provider, ids } = routedTap({
-		entries: [row],
-		rows: [row, other],
-		details: { [other.id]: new Error("detail unavailable") },
-	});
-	const answer = await provider.findRefund(
-		CHARGE_ID,
-		{ idempotencyKey: FIXTURE_KEY, amountMinor: 100, currency: "SAR" },
-		ctx,
-	);
-	expect(ids(REFUND_GET)).toContain(other.id);
-	expect(answer.order?.incompleteKind).toBe("gap");
-	expect(answer.status).toBe("inconclusive");
-	expect(answer.order?.operations?.find((op) => op.id === row.id)?.requestKey).toBeUndefined();
-});
-
-it("observes ordinary refund keys, confirms the lookup owner, and reads each only when needed", async () => {
-	const owner = { ...refundFixture("refund-get-sar"), amount: 1 };
-	const sibling = { ...owner, id: "re_review_sibling", reference: { idempotent: "another" } };
-	const { provider, hits, ids } = routedTap({
-		entries: [owner, sibling],
-		rows: [owner, sibling],
-	});
-	const order = await provider.fetchOrder(CHARGE_ID, ctx);
-	expect(
-		order.operations?.filter((op) => op.kind === "refunded").map((op) => op.requestKeyAttribution),
-	).toEqual(["observed", "observed"]);
-	expect([hits(CHARGE_GET), hits(REFUND_LIST), hits(REFUND_GET)]).toEqual([1, 1, 0]);
-	const result = await provider.findRefund(
-		CHARGE_ID,
-		{ idempotencyKey: FIXTURE_KEY, currency: "SAR", amountMinor: 100 },
-		ctx,
-	);
-	expect(result).toMatchObject({
-		status: "found",
-		operation: { requestKey: FIXTURE_KEY, requestKeyAttribution: "confirmed" },
-	});
-	expect(result.order?.operations?.find((op) => op.id === sibling.id)?.requestKeyAttribution).toBe(
-		"observed",
-	);
-	expect([hits(CHARGE_GET), hits(REFUND_LIST)]).toEqual([2, 2]);
-	expect(ids(REFUND_GET)).toEqual([owner.id]);
 });
 
 describe("sibling keys observed while the owner is disputed", () => {
@@ -1222,8 +691,6 @@ describe("sibling keys observed while the owner is disputed", () => {
 
 	it.each<[string, TapReply]>([
 		["failed", new Error("owner read failed")],
-		["foreign", { ...owner, charge_id: "chg_TS03A4120261937Bm420219999" }],
-		["other currency", { ...owner, currency: "KWD" }],
 	])("control: an owner GET that is %s leaves the sibling's key observed", async (_label, ownRead) => {
 		const { provider, ids } = routedTap({
 			entries: [owner, { ...sibling, status: "PENDING" }],

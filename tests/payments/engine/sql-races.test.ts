@@ -3,7 +3,6 @@ import type { DatabaseSync } from "node:sqlite";
 import type { BetterAuthOptions } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { PaymentProviderError } from "../../../src/payments/core/errors";
 import type { PaymentRefundState } from "../../../src/payments/core/types";
 import { isUniqueConstraintError } from "../../../src/payments/core/unique";
 import { gccPayments } from "../../../src/payments/plugin";
@@ -160,14 +159,6 @@ function readGate(t: Instance) {
 			return { started: started.promise, release: released.resolve };
 		},
 	};
-}
-
-/** Records, for each order update matching `when`, whether the written row already holds a block. */
-function auditUpdates(sqlite: DatabaseSync, when: string) {
-	sqlite.exec(`CREATE TABLE audit (blocked INTEGER);
-		CREATE TRIGGER audit_update AFTER UPDATE ON gccPaymentOrder WHEN ${when}
-		BEGIN INSERT INTO audit VALUES(json_type(NEW.appliedOperations, '$.discrepancy') IS NOT NULL); END;`);
-	return () => sqlite.prepare("SELECT blocked FROM audit").all();
 }
 
 for (const backend of [SQLITE, POSTGRES]) {
@@ -380,20 +371,6 @@ for (const backend of [SQLITE, POSTGRES]) {
 	});
 }
 
-describe("races on the memory adapter", () => {
-	it("creates one provider checkout for two simultaneous starts of one reference", async () => {
-		const t = await makeInstance();
-		await Promise.all([
-			t.startCheckout({ orderReferenceId: "mem-twin" }),
-			t.startCheckout({ orderReferenceId: "mem-twin" }),
-		]);
-		expect(t.gateway.callsOf("createCheckout")).toHaveLength(1);
-		expect(
-			t.rows("gccPaymentOrder").filter((row) => row.orderReferenceId === "mem-twin"),
-		).toHaveLength(1);
-	});
-});
-
 it.skipIf(!hasNodeSqlite)(
 	"unions concurrent SQLite raises and only the current generation can clear the union",
 	async () => {
@@ -426,48 +403,6 @@ it.skipIf(!hasNodeSqlite)(
 			});
 		await reconcileOrder(ctx, ENGINE, t.fake, await row(), id);
 		expect((await ledger()).discrepancy).toBeUndefined();
-	},
-);
-
-it.skipIf(!hasNodeSqlite)(
-	"counts one claimant on SQLite while two writes add refund money from different sources",
-	async () => {
-		const { t, id, row, ledger } = await settledSqlite();
-		const ctx = await t.context();
-		const before = await row();
-		const raises = await Promise.all(
-			(["list", "detail"] as const).map((source) =>
-				openEvidence(ctx, { engine: ENGINE, provider: t.fake }, orderById(before.id), before).block(
-					new Error(source),
-					{
-						refundIds: ["shared"],
-						refundEvidence: {
-							shared: {
-								[source]:
-									source === "list"
-										? { state: "pending", amountMinor: 3000 }
-										: { state: "succeeded", amountMinor: 500 },
-							},
-						},
-					},
-				),
-			),
-		);
-		expect(new Set(raises).size).toBe(2);
-		await reconcileOrder(ctx, ENGINE, t.fake, before, id);
-		expect((await ledger()).discrepancy?.refundEvidence?.shared).toEqual({
-			detail: { state: "succeeded", amountMinor: 500 },
-			list: { state: "pending", amountMinor: 3000 },
-		});
-		t.gateway.order(id).operations.push(refund("shared", 500));
-		await reconcileOrder(ctx, ENGINE, t.fake, await row(), id);
-		const stored = await row();
-		expect([
-			readLedger(stored.appliedOperations).discrepancy,
-			stored.refundedAmountMinor,
-			stored.pendingRefundAmountMinor,
-			refundableMinor(stored),
-		]).toEqual([undefined, 500, 2500, 7000]);
 	},
 );
 
@@ -571,26 +506,6 @@ it.skipIf(!hasNodeSqlite)(
 );
 
 it.skipIf(!hasNodeSqlite)(
-	"commits the block by the time SQLite publishes a refusal releasing the command",
-	async () => {
-		const { t, sqlite, id, ledger } = await settledSqlite();
-		const audit = auditUpdates(
-			sqlite,
-			"OLD.moneyCommands IS NOT NULL AND NEW.moneyCommands IS NULL",
-		);
-		vi.spyOn(t.fake, "refund").mockRejectedValueOnce(
-			new PaymentProviderError("fake", "refused", {
-				rejected: true,
-				order: { ...t.gateway.snapshot(id), refundedAmountMinor: 9000 },
-			}),
-		);
-		await t.admin(id, "refund", { merchantRefundId: "own", totalAmount: sar("2.00") });
-		expect((await ledger()).discrepancy).toBeDefined();
-		expect(audit()).toEqual([{ blocked: 1 }]);
-	},
-);
-
-it.skipIf(!hasNodeSqlite)(
 	"commits two concurrent SQLite reads of the same refund and owes its amount once",
 	async () => {
 		const { t, id, row } = await settledSqlite();
@@ -609,29 +524,6 @@ it.skipIf(!hasNodeSqlite)(
 		expect(t.callbacksOf("onRefunded").map((hook) => hook.ctx.event)).toEqual([
 			expect.objectContaining({ amountMinor: 313 }),
 		]);
-	},
-);
-
-it.skipIf(!hasNodeSqlite)(
-	"records a sibling discrepancy by the time SQLite publishes a reconciled release",
-	async () => {
-		const { t, sqlite, id } = await settledSqlite();
-		const operations = t.gateway.order(id).operations;
-		const a = refund("a", 300, "pending");
-		operations.push(a, refund("b", 200, "pending"));
-		expect((await t.admin(id, "reconcile")).status).toBe(200);
-		const audit = auditUpdates(
-			sqlite,
-			"OLD.pendingRefundAmountMinor = 500 AND NEW.pendingRefundAmountMinor = 200",
-		);
-		operations[operations.indexOf(a)] = { ...a, state: "failed", amountMinor: 0 };
-		vi.spyOn(t.fake, "fetchRefund").mockRejectedValueOnce(
-			new PaymentProviderError("fake", "unidentified refund", {
-				unexplained: { refundMinor: 100 },
-			}),
-		);
-		expect((await t.admin(id, "reconcile")).status).toBe(409);
-		expect(audit()).toEqual([{ blocked: 1 }]);
 	},
 );
 

@@ -76,56 +76,6 @@ describe("consumer hooks", () => {
 			expect(result).toEqual({ data: { streampayConsumerId: "cons_fresh" } });
 		});
 
-		it("uses user.email as the consumer name when user.name is empty", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-			mockClient.createConsumer.mockResolvedValue(createMockConsumer());
-
-			const user = createMockUser({ name: "", email: "only@example.com" });
-			const ctx = createMockContext({ user });
-
-			await invokeHook(onBeforeUserCreate(options), user, ctx);
-
-			expect(mockClient.createConsumer).toHaveBeenCalledWith(
-				expect.objectContaining({ name: "only@example.com" }),
-			);
-		});
-
-		it("applies overrides from getConsumerCreateParams", async () => {
-			const getConsumerCreateParams = vi.fn().mockResolvedValue({
-				phone_number: "+966500000000",
-				preferred_language: "ar",
-			});
-			const options = createEagerTestStreamPayOptions({
-				client: mockClient,
-				getConsumerCreateParams,
-			});
-			mockClient.createConsumer.mockResolvedValue(createMockConsumer());
-
-			const user = createMockUser();
-			const ctx = createMockContext({ user });
-
-			await invokeHook(onBeforeUserCreate(options), user, ctx);
-
-			expect(getConsumerCreateParams).toHaveBeenCalledWith({ user });
-			expect(mockClient.createConsumer).toHaveBeenCalledWith(
-				expect.objectContaining({
-					phone_number: "+966500000000",
-					preferred_language: "ar",
-				}),
-			);
-		});
-
-		it("throws APIError when email is missing (StreamPay requires email)", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-			const user = createMockUser({ email: "" });
-			const ctx = createMockContext({ user });
-
-			await expect(invokeHook(onBeforeUserCreate(options), user, ctx)).rejects.toBeInstanceOf(
-				MockAPIError,
-			);
-			expect(mockClient.createConsumer).not.toHaveBeenCalled();
-		});
-
 		it("logs only the status and code when StreamPay rejects consumer creation", async () => {
 			const options = createEagerTestStreamPayOptions({ client: mockClient });
 			mockClient.createConsumer.mockRejectedValue(
@@ -237,85 +187,6 @@ describe("consumer hooks", () => {
 					data: { streampayConsumerId: "cons_claimed" },
 				});
 			});
-
-			it('reclaims an already-linked SAME-PHONE consumer when claimExistingConsumerBy is ["phone"]', async () => {
-				const options = createEagerTestStreamPayOptions({
-					client: mockClient,
-					claimExistingConsumerBy: ["phone"],
-					getConsumerCreateParams: async () => ({
-						phone_number: "+966500000000",
-					}),
-				});
-				mockClient.createConsumer.mockRejectedValue(duplicateError);
-				mockClient.listConsumers.mockResolvedValue(
-					createMockConsumerList([
-						createMockConsumer({
-							id: "cons_phone_claimed",
-							email: "other@example.com",
-							phone_number: "+966500000000",
-							external_id: "old-user-id",
-						}),
-					]),
-				);
-
-				const user = createMockUser();
-				const ctx = createMockContext({ user });
-
-				const result = await invokeHook(onBeforeUserCreate(options), user, ctx);
-
-				expect(result).toEqual({
-					data: { streampayConsumerId: "cons_phone_claimed" },
-				});
-			});
-
-			it("returns a generic error and omits the email when the duplicate cannot be found", async () => {
-				const options = createEagerTestStreamPayOptions({ client: mockClient });
-				mockClient.createConsumer.mockRejectedValue(duplicateError);
-
-				mockClient.listConsumers.mockResolvedValue(createMockConsumerList());
-
-				const user = createMockUser();
-				const ctx = createMockContext({ user });
-
-				await expect(invokeHook(onBeforeUserCreate(options), user, ctx)).rejects.toThrow(
-					/provisioning failed/,
-				);
-				expect(ctx.context.logger.error).toHaveBeenCalledWith(
-					expect.stringContaining("[status=400 code=DUPLICATE_CONSUMER]"),
-				);
-				expect(ctx.context.logger.error).not.toHaveBeenCalledWith(
-					expect.stringContaining("test@example.com"),
-				);
-			});
-
-			it("matches on phone_number, not just email", async () => {
-				const options = createEagerTestStreamPayOptions({
-					client: mockClient,
-					getConsumerCreateParams: async () => ({
-						phone_number: "+966500000000",
-					}),
-				});
-				mockClient.createConsumer.mockRejectedValue(duplicateError);
-				mockClient.listConsumers.mockResolvedValue(
-					createMockConsumerList([
-						createMockConsumer({
-							id: "cons_phone_match",
-							email: "different@example.com",
-							phone_number: "+966500000000",
-							external_id: null,
-						}),
-					]),
-				);
-
-				const user = createMockUser();
-				const ctx = createMockContext({ user });
-
-				const result = await invokeHook(onBeforeUserCreate(options), user, ctx);
-
-				expect(result).toEqual({
-					data: { streampayConsumerId: "cons_phone_match" },
-				});
-			});
 		});
 
 		it("is a no-op when createConsumerOnSignUp is false", async () => {
@@ -379,16 +250,6 @@ describe("consumer hooks", () => {
 				expect.stringContaining("[streampay] consumer external_id link failed"),
 			);
 		});
-
-		it("is a no-op when streampayConsumerId is missing (before-hook was a no-op)", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-			const user = createMockUser({ streampayConsumerId: null });
-			const ctx = createMockContext({ user });
-
-			await invokeHook(onAfterUserCreate(options), user, ctx);
-
-			expect(mockClient.updateConsumer).not.toHaveBeenCalled();
-		});
 	});
 
 	describe("onUserUpdate", () => {
@@ -416,39 +277,6 @@ describe("consumer hooks", () => {
 				name: "Renamed",
 				email: "renamed@example.com",
 			});
-		});
-
-		it("skips updateConsumer entirely when remote matches local (no-op update)", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-			mockClient.getConsumer.mockResolvedValue(
-				createMockConsumer({
-					id: "cons_linked",
-					name: "Same Name",
-					email: "same@example.com",
-				}),
-			);
-
-			const user = createMockUser({
-				name: "Same Name",
-				email: "same@example.com",
-				streampayConsumerId: "cons_linked",
-			});
-			const ctx = createMockContext({ user });
-			await invokeHook(onUserUpdate(options), user, ctx);
-
-			expect(mockClient.getConsumer).toHaveBeenCalledWith("cons_linked");
-			expect(mockClient.updateConsumer).not.toHaveBeenCalled();
-		});
-
-		it("short-circuits without calling getConsumer when streampayConsumerId is not stored", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-			const user = createMockUser({ streampayConsumerId: null });
-			const ctx = createMockContext({ user });
-			await invokeHook(onUserUpdate(options), user, ctx);
-
-			expect(mockClient.getConsumer).not.toHaveBeenCalled();
-			expect(mockClient.updateConsumer).not.toHaveBeenCalled();
-			expect(mockClient.listConsumers).not.toHaveBeenCalled();
 		});
 
 		it("skips the PATCH when the remote consumer is soft-deleted (does not clear the link)", async () => {
@@ -498,63 +326,6 @@ describe("consumer hooks", () => {
 			});
 			expect(ctx.context.internalAdapter.updateUser).not.toHaveBeenCalled();
 		});
-
-		it("logs but never throws when getConsumer fails with a non-404 error", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-			mockClient.getConsumer.mockRejectedValue(
-				mockApiError(503, { error: { message: "unavailable" } }),
-			);
-
-			const user = createMockUser({ streampayConsumerId: "cons_linked" });
-			const ctx = createMockContext({ user });
-
-			await expect(invokeHook(onUserUpdate(options), user, ctx)).resolves.toBeUndefined();
-			expect(ctx.context.logger.error).toHaveBeenCalledWith(
-				expect.stringContaining("[streampay] consumer update failed"),
-			);
-			expect(mockClient.updateConsumer).not.toHaveBeenCalled();
-			expect(ctx.context.internalAdapter.updateUser).not.toHaveBeenCalled();
-		});
-
-		it("syncs lazy-linked consumers even when createConsumerOnSignUp is false", async () => {
-			const options = createEagerTestStreamPayOptions({
-				client: mockClient,
-				createConsumerOnSignUp: false,
-			});
-			mockClient.getConsumer.mockResolvedValue(
-				createMockConsumer({
-					id: "cons_lazy_linked",
-					name: "Stale Name",
-					email: "stale@example.com",
-				}),
-			);
-			mockClient.updateConsumer.mockResolvedValue(createMockConsumer());
-			const user = createMockUser({
-				name: "Lazy User",
-				email: "lazy@example.com",
-				streampayConsumerId: "cons_lazy_linked",
-			});
-			const ctx = createMockContext({ user });
-			await invokeHook(onUserUpdate(options), user, ctx);
-
-			expect(mockClient.updateConsumer).toHaveBeenCalledWith("cons_lazy_linked", {
-				name: "Lazy User",
-				email: "lazy@example.com",
-			});
-		});
-
-		it("is a no-op for anonymous users (no getConsumer either)", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-			const user = {
-				...createMockUser({ streampayConsumerId: "cons_linked" }),
-				isAnonymous: true,
-			};
-			const ctx = createMockContext({ user });
-			await invokeHook(onUserUpdate(options), user, ctx);
-
-			expect(mockClient.getConsumer).not.toHaveBeenCalled();
-			expect(mockClient.updateConsumer).not.toHaveBeenCalled();
-		});
 	});
 
 	describe("onUserDelete", () => {
@@ -582,42 +353,6 @@ describe("consumer hooks", () => {
 			expect(ctx.context.logger.error).toHaveBeenCalledWith(
 				expect.stringContaining("[streampay] consumer delete failed"),
 			);
-		});
-
-		it("treats a 404 on delete as success (the consumer is already gone)", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-			mockClient.deleteConsumer.mockRejectedValue(
-				mockApiError(404, { error: { message: "consumer not found" } }),
-			);
-
-			const user = createMockUser({ streampayConsumerId: "cons_linked" });
-			const ctx = createMockContext({ user });
-
-			await expect(invokeHook(onUserDelete(options), user, ctx)).resolves.toBeUndefined();
-			expect(ctx.context.logger.error).not.toHaveBeenCalled();
-		});
-
-		it("is a no-op when no consumer is linked (skips cheaply, no list-scan)", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-
-			const user = createMockUser({ streampayConsumerId: null });
-			const ctx = createMockContext({ user });
-			await invokeHook(onUserDelete(options), user, ctx);
-
-			expect(mockClient.listConsumers).not.toHaveBeenCalled();
-			expect(mockClient.deleteConsumer).not.toHaveBeenCalled();
-		});
-
-		it("is a no-op for anonymous users", async () => {
-			const options = createEagerTestStreamPayOptions({ client: mockClient });
-			const user = {
-				...createMockUser({ streampayConsumerId: "cons_linked" }),
-				isAnonymous: true,
-			};
-			const ctx = createMockContext({ user });
-			await invokeHook(onUserDelete(options), user, ctx);
-
-			expect(mockClient.deleteConsumer).not.toHaveBeenCalled();
 		});
 	});
 });

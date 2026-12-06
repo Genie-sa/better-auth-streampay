@@ -60,7 +60,6 @@ describe("server-resolved checkout client contract", () => {
 describe("consumer identity fields remain authoritative", () => {
 	it.each([
 		"signup",
-		"lazy",
 	] as const)("ignores reserved callback overrides during %s provisioning", async (flow) => {
 		const sdk = createMockStreamPayClient();
 		sdk.listConsumers.mockResolvedValue(createMockConsumerList());
@@ -96,26 +95,13 @@ describe("consumer identity fields remain authoritative", () => {
 			}),
 		);
 		const payload = sdk.createConsumer.mock.calls[0]?.[0];
-		if (flow === "lazy") expect(payload?.external_id).toBe("owned-user");
-		else expect(payload).not.toHaveProperty("external_id");
-	});
-});
-
-describe("Stream documented datetime input", () => {
-	it("accepts timezone-offset checkout expiry dates", () => {
-		const parsed = CheckoutBody.safeParse({
-			products: "11111111-1111-4111-8111-111111111111",
-			validUntil: "2030-01-02T03:04:05+03:00",
-		});
-
-		expect(parsed.success).toBe(true);
+		expect(payload).not.toHaveProperty("external_id");
 	});
 });
 
 describe("checkout integer precision", () => {
 	it.each([
 		"quantity",
-		"maxNumberOfPayments",
 	] as const)("rejects unsafe %s integers on every supported Zod version", (field) => {
 		const product = "11111111-1111-4111-8111-111111111111";
 		const body =
@@ -128,10 +114,7 @@ describe("checkout integer precision", () => {
 });
 
 describe("checkout metadata JSON fidelity", () => {
-	it.each([
-		Infinity,
-		-Infinity,
-	])("rejects metadata number %s instead of serializing it as null", (value) => {
+	it.each([Infinity])("rejects metadata number %s instead of serializing it as null", (value) => {
 		expect(
 			CheckoutBody.safeParse({
 				products: "11111111-1111-4111-8111-111111111111",

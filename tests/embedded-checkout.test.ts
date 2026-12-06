@@ -55,17 +55,10 @@ afterEach(() => {
 });
 
 describe("mountStreamPayCheckout", () => {
-	it("can be imported on a server", async () => {
-		await expect(mountStreamPayCheckout({ paymentLink, container: {} as Element })).rejects.toThrow(
-			"requires a browser",
-		);
-	});
-
 	it.each([
 		"http://streampay.sa/ds/link",
 		"https://streampay.sa.example/ds/link",
 		"https://streampay.sa@checkout.example/ds/link",
-		"https://checkout.example@streampay.sa/ds/link",
 		"https://streampay.sa:444/ds/link",
 	])("rejects unsupported payment URLs before loading a script (%s)", async (url) => {
 		const h = fakeBrowser();

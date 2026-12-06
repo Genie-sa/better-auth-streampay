@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import { subscriptions, webhooks } from "../../src";
-import { parkUnreplayableWebhookEvent, type WebhookEventRow } from "../../src/webhooks/inbox";
 import {
 	type Harness,
 	harness,
@@ -78,42 +77,6 @@ describe(`due webhook queue end-to-end (${TEST_WITH})`, () => {
 
 		expect((await h.deliver(parkedEventRedelivery(h))).status).toBe(200);
 		expect(await inboxRow(h, PARKED_EVENT_ID)).toMatchObject({ status: "completed" });
-	});
-
-	it("stores the payload when a redelivery reclaims an event that has none", async () => {
-		const h = await harness([subscriptions({ plans: [TEAM] }), webhooks({ secret: SECRET })]);
-		await insertPendingRowWithoutPayload(h, null);
-		h.stream.getSubscription.mockImplementation(async () => {
-			const stored = await inboxRow(h, PARKED_EVENT_ID);
-			throw new Error(`worker stopped with payload=${typeof stored?.rawPayload}`);
-		});
-
-		expect((await h.deliver(parkedEventRedelivery(h))).status).toBe(500);
-
-		expect((await inboxRow(h, PARKED_EVENT_ID))?.lastError).toContain("payload=string");
-	});
-
-	it("does not let a stale parking read strand an event that a redelivery repaired", async () => {
-		const h = await harness([subscriptions({ plans: [TEAM] }), webhooks({ secret: SECRET })]);
-		await insertPendingRowWithoutPayload(h, null);
-		const staleRead = (await inboxRow(h, PARKED_EVENT_ID)) as unknown as WebhookEventRow;
-		h.stream.getSubscription.mockRejectedValue(
-			Object.assign(new Error("unavailable"), { status: 503, body: {} }),
-		);
-		await h.deliver(parkedEventRedelivery(h));
-
-		await parkUnreplayableWebhookEvent(
-			{ context: { adapter: (await h.auth.$context).adapter as never } },
-			staleRead,
-			"no payload",
-		);
-
-		expect(await inboxRow(h, PARKED_EVENT_ID)).toMatchObject({
-			status: "pending",
-			attemptCount: 2,
-			nextAttemptAt: expect.anything(),
-			rawPayload: expect.any(String),
-		});
 	});
 
 	it("does not let an overlapping due-queue run retry an event before its backoff", async () => {

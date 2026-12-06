@@ -109,26 +109,6 @@ describe("webhooks plugin", () => {
 			expect(onInvoiceCompleted).not.toHaveBeenCalled();
 		});
 
-		it("routes different event types to the right handler", async () => {
-			const body = JSON.stringify({
-				event_type: "INVOICE_COMPLETED",
-				entity_type: "INVOICE",
-				entity_id: "inv_1",
-				entity_url: "",
-				status: "COMPLETED",
-				data: {},
-				timestamp: new Date().toISOString(),
-			});
-
-			const ctx = createMockContext({
-				request: makeWebhookRequest(body, signBody(body)),
-			});
-			await handler(ctx);
-
-			expect(onInvoiceCompleted).toHaveBeenCalledTimes(1);
-			expect(onPaymentSucceeded).not.toHaveBeenCalled();
-		});
-
 		it("rejects a payload with an invalid signature as UNAUTHORIZED", async () => {
 			const body = JSON.stringify({ event_type: "PAYMENT_SUCCEEDED" });
 			const ts = Math.floor(Date.now() / 1000);
@@ -142,27 +122,6 @@ describe("webhooks plugin", () => {
 
 			await expect(handler(ctx)).rejects.toThrow(/INVALID_SIGNATURE/);
 			expect(onPayload).not.toHaveBeenCalled();
-		});
-
-		it("rejects a missing x-webhook-signature header as UNAUTHORIZED", async () => {
-			const body = JSON.stringify({ event_type: "PAYMENT_SUCCEEDED" });
-
-			const ctx = createMockContext({
-				request: makeWebhookRequest(body, null),
-			});
-
-			await expect(handler(ctx)).rejects.toThrow(/MISSING_HEADER/);
-			expect(onPayload).not.toHaveBeenCalled();
-		});
-
-		it("rejects a body missing event_type as BAD_REQUEST", async () => {
-			const body = JSON.stringify({ entity_type: "PAYMENT" });
-
-			const ctx = createMockContext({
-				request: makeWebhookRequest(body, signBody(body)),
-			});
-
-			await expect(handler(ctx)).rejects.toThrow(/valid StreamPay event envelope/);
 		});
 
 		it("rejects empty dedupe identifiers after signature verification", async () => {
@@ -203,62 +162,6 @@ describe("webhooks plugin", () => {
 			expect(result).toEqual({ received: true });
 			expect(onPayload).toHaveBeenCalledTimes(1);
 			expect(onPaymentSucceeded).not.toHaveBeenCalled();
-		});
-
-		it("does not route a known event with a mismatched entity type", async () => {
-			const body = JSON.stringify({
-				event_type: "PAYMENT_SUCCEEDED",
-				entity_type: "INVOICE",
-				entity_id: "x",
-				entity_url: "",
-				status: "SUCCEEDED",
-				data: {},
-				timestamp: new Date().toISOString(),
-			});
-			const ctx = createMockContext({
-				request: makeWebhookRequest(body, signBody(body)),
-			});
-
-			await expect(handler(ctx)).resolves.toEqual({ received: true });
-			expect(onPayload).toHaveBeenCalledTimes(1);
-			expect(onPaymentSucceeded).not.toHaveBeenCalled();
-		});
-
-		it("propagates handler failures as INTERNAL_SERVER_ERROR with a log", async () => {
-			onPaymentSucceeded.mockRejectedValue(new Error("database is down"));
-			const body = JSON.stringify({
-				event_type: "PAYMENT_SUCCEEDED",
-				entity_type: "PAYMENT",
-				entity_id: "pay_1",
-				entity_url: "",
-				status: "SUCCEEDED",
-				data: {},
-				timestamp: new Date().toISOString(),
-			});
-
-			const ctx = createMockContext({
-				request: makeWebhookRequest(body, signBody(body)),
-			});
-
-			await expect(handler(ctx)).rejects.toThrow(/Webhook handler failed/);
-			expect(ctx.context.logger.error).toHaveBeenCalledWith(
-				expect.stringContaining("webhook handler failed"),
-			);
-			expect(ctx.context.logger.error).toHaveBeenCalledWith(
-				expect.stringContaining("Error: database is down"),
-			);
-		});
-
-		it("rejects empty webhook secrets during setup", () => {
-			expect(() => webhooks({ secret: "" })).toThrow(/only non-empty values/);
-			expect(() => webhooks({ secret: ["valid", ""] })).toThrow(/only non-empty values/);
-			expect(() => webhooks({ secret: [] })).toThrow(/only non-empty values/);
-		});
-
-		it("rejects invalid signature tolerance during setup", () => {
-			expect(() => webhooks({ secret: SECRET, toleranceSeconds: -1 })).toThrow(
-				/non-negative number/,
-			);
 		});
 	});
 

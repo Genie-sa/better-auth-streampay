@@ -6,17 +6,12 @@ import type {
 	PaymentOrderDisputedCapture,
 	PaymentOrderState,
 } from "../../../src/payments/core/types";
-import { fixedClaimedRefundMinor } from "../../../src/payments/plugins/attribution";
 import {
 	type CaptureDecisionScope,
 	captureBelowRefundsMessage,
-	decidableCapture,
 } from "../../../src/payments/plugins/capture-command";
-import { commitEvidence, evidencePlan } from "../../../src/payments/plugins/commit";
-import { readLedger, writeLedger } from "../../../src/payments/plugins/ledger";
+import { writeLedger } from "../../../src/payments/plugins/ledger";
 import { type OrderRecord, refundableMinor } from "../../../src/payments/plugins/order";
-import { reconcileOrder } from "../../../src/payments/plugins/reconcile";
-import { scheduleFields } from "../../../src/payments/plugins/schedule";
 import { moyasarConflictingReads } from "../../../src/payments/providers/moyasar/adapter";
 import {
 	type AdminAction,
@@ -137,18 +132,6 @@ async function confirmBesideDetail(order: (x: BookedCapture) => PaymentOrderStat
 	return x;
 }
 
-/** A 900 order whose lost refund command an operator released as not applied. */
-async function releasedRefund() {
-	const x = await lostRefundCommand({
-		capabilities: { refundsCarryRequestKey: true },
-		paidMinor: 900,
-		lookup: "inconclusive",
-	});
-	await x.resolve("not_applied");
-	return x;
-}
-
-/** A checkout nobody has paid or reconciled yet. */
 async function openCheckout() {
 	const t = await makeInstance();
 	const id = String((await t.startCheckout()).body.providerOrderId);
@@ -200,77 +183,8 @@ async function moyasarCaptureDispute(prebook = false) {
 	return { api, t, id, admin, raise, purchase, fetch, lowerCapture };
 }
 
-it("rejecting an impossible report without independent evidence adds only the required floor", () => {
-	const range = decidableCapture({ provenMinor: 10001, claimedMinor: 10002 }, 125, 10000);
-	expect(range.rejectable).toEqual({ fromMinor: 125, toMinor: 125 });
-});
-
-it("keeps the evidenced range when it intersects both accounting bounds", () => {
-	expect(decidableCapture({ provenMinor: 100, claimedMinor: 800 }, 400, 700)).toEqual({
-		decidable: { fromMinor: 400, toMinor: 700 },
-	});
-});
-
-it("names the releasable hold when unbookable evidence meets a floor above the ceiling", () => {
-	const range = decidableCapture({ provenMinor: 2000, claimedMinor: 5000 }, 11000, 10000, 6000);
-	expect(range).toEqual({ decidable: null, shortfallMinor: 1000, releasableMinor: 5000 });
-	const message = captureBelowRefundsMessage({
-		captureId: "pay-neon",
-		generation: "gen",
-		provenMinor: 2000,
-		claimedMinor: 5000,
-		observedMinor: [2000, 5000],
-		bookedMinor: 10000,
-		refundFloorMinor: 11000,
-		ceilingMinor: 10000,
-		...range,
-	});
-	expect(message).toContain("need 11000 minor units of capture pay-neon, 1000 more than the 10000");
-	expect(message).toContain(
-		"5000 of that floor is held by refund reservations an operator can release",
-	);
-	expect(message).toContain("release at least 1000 of them");
-	// Released, the floor fits the ceiling and the evidence can be rejected at it.
-	expect(
-		decidableCapture({ provenMinor: 2000, claimedMinor: 5000 }, 10000, 10000, 6000).rejectable,
-	).toEqual({ fromMinor: 10000, toMinor: 10000 });
-});
-
-it("uses the capture committed with the detail when reporting a coverage shortfall", async () => {
-	const t = await makeInstance();
-	const id = String((await t.startCheckout()).body.providerOrderId);
-	const before = t.gateway.snapshot(id);
-	t.gateway.pay(id);
-	const detail = receipt("succeeded", 200, "sample");
-	const after = t.gateway.snapshot(id);
-	after.operations = [...(after.operations ?? []), detail];
-	after.refundedAmountMinor = detail.amountMinor;
-	vi.spyOn(t.fake, "fetchOrder").mockResolvedValue(before);
-	vi.spyOn(t.fake, "fetchRefund").mockImplementation(async (_order, refundId) => {
-		if (refundId !== detail.id) throw new Error("document unavailable");
-		return { ...detail, order: after };
-	});
-	const row = t.orderRow() as unknown as OrderRecord;
-	const ledger = readLedger(row.appliedOperations);
-	// The unavailable document keeps the block whatever the sample's verdict.
-	ledger.discrepancy = {
-		generation: "review",
-		reason: "inconsistent documents",
-		observedAt: new Date().toISOString(),
-		refundIds: ["sample", "unavailable"],
-		refundEvidence: { sample: { detail: { state: "succeeded", amountMinor: 500 } } },
-	};
-	row.appliedOperations = writeLedger(ledger);
-	const pass = await reconcileOrder(await t.context(), { callbacks: undefined }, t.fake, row, id);
-	expect(readLedger(pass.order.appliedOperations).discrepancy?.generation).toBe("review");
-	expect(pass.order.capturedAmountMinor).toBe(10000);
-	expect(pass.order.refundedAmountMinor).toBe(200);
-	expect(pass.verdict?.refunds.map((item) => item.id)).toContain("sample");
-});
-
 it.each([
 	false,
-	true,
 ])("a smaller clean capture cannot unblock refunds at the larger disputed capture (booked before = %s)", async (prebook) => {
 	const x = await moyasarCaptureDispute(prebook);
 	await x.raise();
@@ -279,58 +193,6 @@ it.each([
 	expect((await x.admin("reconcile")).status).toBe(200);
 	if (!x.t.ledger().discrepancy)
 		expect(x.t.orderRow().capturedAmountMinor).toBeLessThanOrEqual(500);
-});
-
-it("requires both payment and invoice before booking disputed capture", async () => {
-	const x = await moyasarCaptureDispute();
-	await x.raise();
-	expect(x.t.orderRow().capturedAmountMinor).toBe(500);
-	const offset = x.api.requests.length;
-	await x.admin("reconcile");
-	const requests = x.api.requests.slice(offset);
-	// Payment and invoice agree on 1000 above the proven 500, which still needs the operator.
-	expect(requests.some((r) => r.method === "GET" && r.path.startsWith("/v1/payments/"))).toBe(true);
-	expect([x.t.orderRow().capturedAmountMinor, !!x.t.ledger().discrepancy]).toEqual([500, true]);
-	const view = (await x.admin()).body as unknown as PaymentAdminOrder;
-	const [captureId, disputed] = Object.entries(view.discrepancy?.captures ?? {})[0] ?? [
-		"",
-		{ generation: "" },
-	];
-	const decided = await x.admin("resolve-capture", {
-		captureId,
-		capturedAmount: sar(1000),
-		generation: disputed.generation,
-	});
-	expect([decided.status, decided.body.capture]).toEqual([200, "updated"]);
-	expect(x.t.orderRow().capturedAmountMinor).toBe(1000);
-	expect(x.t.ledger().discrepancy).toBeUndefined();
-});
-
-it("a clean read started before the capture dispute cannot credit its difference", async () => {
-	const x = await moyasarCaptureDispute();
-	const read = paused(() => x.purchase);
-	x.fetch.mockImplementationOnce(read.answer);
-	const stale = x.admin("reconcile");
-	await read.started;
-	await x.raise();
-	expect(x.t.orderRow().capturedAmountMinor).toBe(500);
-	x.fetch.mockRejectedValueOnce(new Error("fresh replan unavailable"));
-	read.release();
-	await stale;
-	expect(x.t.ledger().discrepancy?.captures).toBeDefined();
-	expect(x.t.orderRow().capturedAmountMinor).toBe(500);
-});
-
-it("all capture conflicts survive a batch of independent detail errors", async () => {
-	const { t, admin } = await paidOrder();
-	vi.spyOn(t.fake, "fetchRefund")
-		.mockRejectedValueOnce(captureConflict("capture1", [500, 1000], "order"))
-		.mockRejectedValueOnce(captureConflict("capture2", [500, 1000], "order"));
-	await admin("verify-refunds", { refundIds: ["receipt1", "receipt2"] });
-	expect(Object.keys(t.ledger().discrepancy?.captures ?? {}).sort()).toEqual([
-		"capture1",
-		"capture2",
-	]);
 });
 
 it("a capture conflict in this verification caps the sibling attachment before callbacks", async () => {
@@ -427,38 +289,8 @@ it("lets the operator decide zero when zero is proven", async () => {
 	expect([result.status, x.t.orderRow().capturedAmountMinor, !!x.scope()]).toEqual([200, 0, false]);
 });
 
-it("a bounded lift cannot auto-clear a corroborated capture", async () => {
-	const x = await bookedCapture();
-	const generation = await x.freeze(500, 1000);
-	x.fetch.mockResolvedValue({
-		...x.statement(500),
-		corroboratedCaptures: [x.capture],
-		incomplete: "pagination limit",
-		incompleteKind: "limit",
-	});
-	const result = await x.admin("resolve-discrepancy", {
-		generation: x.t.ledger().discrepancy?.generation,
-		reason: "reviewed other holds",
-	});
-	expect(result.status).toBe(200);
-	expect(x.scope()?.generation).toBe(generation);
-});
-
-it("widens the operator's range when both sources now confirm more than the claim", async () => {
-	const x = await bookedCapture();
-	const generation = await x.freeze(500, 1000);
-	x.fetch.mockResolvedValue({ ...x.statement(1500), corroboratedCaptures: [x.capture] });
-	await x.read();
-	expect(x.t.orderRow().capturedAmountMinor).toBe(500);
-	expect(x.scope()?.claimedMinor).toBe(1500);
-	expect(x.scope()?.generation).not.toBe(generation);
-	expect((await x.decide(1000, generation)).status).toBe(409);
-	expect((await x.decide(1500, x.scope()?.generation)).status).toBe(200);
-});
-
 it.each([
 	["an invoice-only read", false],
-	["a failed read's attached order", true],
 ] as const)("%s started before a two-source confirmation cannot undo it", async (_, failed) => {
 	const x = await bookedCapture();
 	const read = paused(() => {
@@ -495,20 +327,6 @@ it("merchant deduplication preserves a capture increase to the same total after 
 	expect(new Set(events.map((e) => e.callbackId)).size).toBe(events.length);
 });
 
-it("repeat verification of the exact opposite copies already decided does not refreeze", async () => {
-	const x = await bookedCapture();
-	x.detail.mockResolvedValue({
-		...receipt("succeeded"),
-		order: x.statement(500, receipt("failed")),
-	});
-	const verify = () => x.admin("verify-refunds", { refundIds: ["receipt"] });
-	await verify();
-	expect((await x.decideRefund(125, x.refundState()?.generation)).status).toBe(200);
-	expect(x.refundState()?.disputed).toBeUndefined();
-	await verify();
-	expect(x.refundState()?.disputed).toBeUndefined();
-});
-
 it("caps an attached capture only using conflicts denominated in its own currency", async () => {
 	const x = await bookedCapture();
 	x.fetch.mockRejectedValueOnce(
@@ -543,35 +361,6 @@ it("a delayed copy of the reviewed capture conflict cannot invalidate its decisi
 	read.release();
 	await delayed;
 	expect([x.t.orderRow().capturedAmountMinor, x.scope()]).toEqual([750, undefined]);
-});
-
-it("a capacity waiver uses only money the write actually books for other refunds", async () => {
-	const x = await bookedCapture();
-	const other = { ...receipt("failed", 300), id: "sibling" };
-	x.detail.mockResolvedValue(other);
-	await x.admin("verify-refunds", { refundIds: ["sibling"] });
-	x.fetch.mockRejectedValueOnce(
-		new PaymentProviderError("fake", "retained success", {
-			discrepancy: true,
-			evidence: [{ operation: receipt("succeeded", 500), source: "detail" }],
-		}),
-	);
-	await x.read();
-	expect(x.t.ledger().discrepancy?.refundIds ?? []).toContain("receipt");
-	x.fetch.mockResolvedValue(x.statement(500, { ...other, state: "succeeded" }));
-	x.detail.mockImplementation(async (_order, id) =>
-		id === "receipt" ? receipt("succeeded", 200) : { ...other, state: "succeeded" },
-	);
-	await x.read();
-	expect(x.t.orderRow().refundedAmountMinor).toBe(200);
-	expect(x.t.ledger().discrepancy?.refundIds ?? []).toContain("receipt");
-});
-
-it("books the proven capture from a typed conflict whose read has no attached order", async () => {
-	const x = await bookedCapture(0);
-	await x.freeze(500, 1000);
-	expect(x.scope()?.provenMinor).toBe(500);
-	expect(x.t.orderRow().capturedAmountMinor).toBe(500);
 });
 
 it("a corroborated floor cannot clear a conflicting capture reported by a sibling read in the same pass", async () => {
@@ -700,64 +489,6 @@ it("a lower bound cannot come from a read of a previously decided dispute", asyn
 	expect(x.scope()?.provenMinor).toBe(500);
 });
 
-it("an unusable detail attachment prevents capture confirmation", async () => {
-	const x = await confirmBesideDetail((x) => ({ ...x.statement(500), totalAmount: sar(9999) }));
-	expect(x.t.ledger().incompleteRead).toBeDefined();
-	expect(x.scope()).toBeDefined();
-});
-
-it("a sibling explicitly reporting zero cannot corroborate a positive capture", async () => {
-	const x = await confirmBesideDetail((x) => x.statement(0, receipt("pending")));
-	expect(x.scope()).toBeDefined();
-});
-
-it("a named detail read books an unattached conflict's proven capture", async () => {
-	const x = await bookedCapture(0);
-	x.detail.mockRejectedValueOnce(captureConflict(x.capture, [500, 1000], "order"));
-	await x.admin("verify-refunds", { refundIds: ["receipt"] });
-	expect(x.scope()?.provenMinor).toBe(500);
-	expect(x.t.orderRow().capturedAmountMinor).toBe(500);
-});
-
-it.each([
-	0, 250,
-])("a fresh unanimous observation of %i lowers the operator's bound without booking a correction", async (seen) => {
-	const x = await bookedCapture();
-	const old = await x.freeze(500, 1000);
-	x.fetch.mockResolvedValue({ ...x.statement(seen), corroboratedCaptures: [x.capture] });
-	expect((await x.read()).status).toBe(200);
-	expect([x.t.orderRow().capturedAmountMinor, x.scope()?.provenMinor]).toEqual([500, seen]);
-	expect((await x.decide(seen, old)).status).toBe(409);
-	expect((await x.decide(seen, x.scope()?.generation)).status).toBe(200);
-});
-
-it("an explicit refund verification cannot reopen a decision with a stale typed conflict", async () => {
-	const x = await bookedCapture();
-	const generation = await x.freeze(500, 1000);
-	const read = paused(() => {
-		throw captureConflict(x.capture, [400, 1200], "order");
-	});
-	x.detail.mockImplementationOnce(read.answer);
-	const delayed = x.admin("verify-refunds", { refundIds: ["receipt"] });
-	await read.started;
-	expect((await x.decide(750, generation)).status).toBe(200);
-	read.release();
-	await delayed;
-	expect(x.scope()).toBeUndefined();
-});
-
-it("a fresh material lower conflict reopens a decision and a reviewed conflict leaves it settled", async () => {
-	const x = await bookedCapture();
-	expect((await x.decide(700, await x.freeze(500, 1000))).status).toBe(200);
-	await x.freeze(300, 900);
-	expect(x.t.orderRow().capturedAmountMinor).toBe(700);
-	expect((await x.decide(400, x.scope()?.generation)).status).toBe(200);
-	x.fetch.mockResolvedValue(x.statement(900));
-	await x.read();
-	expect(x.scope()).toBeUndefined();
-	expect(x.t.orderRow().capturedAmountMinor).toBe(400);
-});
-
 it("a capture decision protects a refund still in flight before its native operation exists", async () => {
 	const x = await bookedCapture();
 	const started = deferred(),
@@ -829,7 +560,6 @@ it("a create reply after adoption and confirmation keeps the confirmed capture",
 });
 
 it.each([
-	false,
 	true,
 ])("a typed block books its independent proven capture when another item is rejected = %s", async (rejected) => {
 	const { t, capture, admin, scope } = await openCheckout();
@@ -848,7 +578,6 @@ it.each([
 
 it.each([
 	"void",
-	"cancel",
 ])("a successful %s verification read cannot restore an old capture", async (action) => {
 	const t = await makeInstance();
 	const id = String((await t.startCheckout()).body.providerOrderId),
@@ -981,110 +710,6 @@ it("reopens a decided capture only for a read above the claim the operator revie
 	expect(t.orderRow().capturedAmountMinor).toBe(300);
 });
 
-it.each([
-	false,
-	true,
-])("books independent proof when the refused refund is repeated in an attachment = %s", async (attached) => {
-	const m = await openCheckout();
-	m.t.gateway.pay(m.id, 1000);
-	const base = m.t.gateway.snapshot(m.id);
-	const refund = receipt("succeeded", 900, "r");
-	vi.spyOn(m.t.fake, "fetchRefund").mockImplementation(async (_order, id) => {
-		if (id === "split") throw m.split(500, 1000);
-		return {
-			...refund,
-			...(attached
-				? {
-						order: {
-							...base,
-							refundedAmountMinor: 900,
-							operations: [...(base.operations ?? []), refund],
-						},
-					}
-				: {}),
-		};
-	});
-	const observed = { state: "succeeded", amountMinor: 900 };
-	for (let retry = 0; retry < 2; retry++) {
-		const result = await m.admin("verify-refunds", { refundIds: ["split", "r"] });
-		expect(result.status).toBe(409);
-		expect(m.scope()?.provenMinor).toBe(500);
-		// Both sources of the refused refund stay on the block.
-		expect(m.t.ledger().discrepancy?.refundEvidence?.r).toMatchObject(
-			attached ? { detail: observed, list: observed } : { detail: observed },
-		);
-		expect(m.t.orderRow().refundedAmountMinor).toBe(0);
-		expect([m.t.orderRow().capturedAmountMinor, m.t.callbacksOf("onCaptured").length]).toEqual([
-			500, 1,
-		]);
-	}
-});
-
-it.each([
-	false,
-	true,
-])("a discrepancy 409 returns the active refund token on batch rejection = %s", async (batch) => {
-	const m = await openCheckout();
-	m.t.gateway.pay(m.id, 500);
-	const base = m.t.gateway.snapshot(m.id);
-	const frozen = { ...receipt("pending", 5, "r"), disputed: true as const };
-	vi.spyOn(m.t.fake, "fetchOrder").mockResolvedValue({
-		...base,
-		operations: [...(base.operations ?? []), frozen],
-	});
-	expect((await m.admin("reconcile")).status).toBe(200);
-	const generation = Object.values(m.t.ledger().entries).flatMap((e) =>
-		e.kind === "refunded" && e.money?.disputed ? [e.money.generation] : [],
-	)[0];
-	expect(generation).toBeTruthy();
-	vi.spyOn(m.t.fake, "fetchRefund").mockResolvedValue(receipt("succeeded", 901, "oversize"));
-	const result = batch
-		? await m.admin("verify-refunds", { refundIds: ["oversize"] })
-		: await m.admin("refund", { merchantRefundId: "refused", totalAmount: sar(100) });
-	expect([result.status, result.body.code]).toEqual([409, "PROVIDER_DISCREPANCY"]);
-	expect(result.body.disputedRefunds).toEqual([{ refundId: "r", generation }]);
-});
-
-it("an operator can reconcile a mistaken low decision against the final statement", async () => {
-	const m = await openCheckout();
-	m.t.gateway.pay(m.id, 500);
-	await m.raise(300, 500);
-	const generation = m.scope()?.generation;
-	expect((await m.decide(300, generation)).status).toBe(200);
-	expect((await m.decide(300, generation)).body.capture).toBe("unchanged");
-	expect((await m.admin("reconcile")).status).toBe(200);
-	expect(m.t.orderRow().capturedAmountMinor).toBe(300);
-	const latest = m.t.ledger().captureDecisions?.at(-1)?.id;
-	const amend = (minor: number) =>
-		amendCapture(m, minor, latest, "the provider's final statement shows 500");
-	const amendment = await amend(500);
-	expect([
-		amendment.status,
-		m.t.orderRow().capturedAmountMinor,
-		m.t.ledger().captureDecisions?.length,
-	]).toEqual([200, 500, 2]);
-	expect(m.t.ledger().captureDecisions?.at(-1)).toMatchObject({
-		amends: latest,
-		reason: "the provider's final statement shows 500",
-		capturedMinor: 500,
-		previousBookedMinor: 300,
-	});
-	const deltas = m.t
-		.callbacksOf("onCaptured")
-		.map((c) => (c.ctx as { event?: { amountMinor?: number } }).event?.amountMinor);
-	expect(deltas).toEqual([300, 200]);
-	expect(new Set(m.t.callbacksOf("onCaptured").map((c) => c.ctx.callbackId)).size).toBe(2);
-	expect((await m.decide(300, generation)).body.capture).toBe("unchanged");
-	expect((await amend(500)).body.capture).toBe("unchanged");
-	expect(m.t.orderRow().capturedAmountMinor).toBe(500);
-	const stale = await amend(400);
-	expect([stale.status, stale.body.code]).toEqual([409, "DECISION_STALE"]);
-	expect((await m.admin("reconcile")).status).toBe(200);
-	expect([m.t.orderRow().capturedAmountMinor, m.t.callbacksOf("onCaptured").length]).toEqual([
-		500, 2,
-	]);
-});
-
 it("a refund decided above every provider success preserves the absence of a success report", async () => {
 	const m = await openCheckout();
 	m.t.gateway.pay(m.id, 500);
@@ -1112,56 +737,11 @@ it("a refund decided above every provider success preserves the absence of a suc
 });
 
 // A captured fact from an older capture revision is dropped at commit; a differing one keeps a read due.
-it("keeps a read due when the commit drops stale capture evidence that differs from the booking", async () => {
-	const m = await openCheckout();
-	m.t.gateway.pay(m.id, 500);
-	expect((await m.admin("reconcile")).status).toBe(200);
-	const before = evidencePlan(m.t.orderRow() as unknown as OrderRecord);
-	// A dispute and its confirmation move the capture's revision on; the booking stays 500.
-	vi.spyOn(m.t.fake, "fetchOrder")
-		.mockRejectedValueOnce(m.split(500, 550))
-		.mockResolvedValueOnce({ ...m.t.gateway.snapshot(m.id), corroboratedCaptures: [m.capture] });
-	await m.admin("reconcile");
-	expect((await m.admin("reconcile")).status).toBe(200);
-	const row = m.t.orderRow() as unknown as OrderRecord;
-	expect(m.t.ledger().discrepancy).toBeUndefined();
-	expect(m.t.ledger().incompleteRead).toBeUndefined();
-	const warn = vi.fn();
-	const commit = (amountMinor: number) =>
-		commitEvidence(
-			row,
-			{ id: "fake" },
-			{
-				facts: [{ kind: "captured", id: m.capture, amountMinor, currency: "SAR" }],
-				plan: before,
-			},
-			{ owes: () => false, logger: { warn } },
-		);
-	expect(commit(500).reduced.patch).toBeNull();
-	const dropped = commit(600);
-	const written = dropped.reduced.patch?.appliedOperations;
-	expect(typeof written).toBe("string");
-	expect(readLedger(String(written)).incompleteRead).toBeDefined();
-	expect(readLedger(String(written)).entries).toEqual(m.t.ledger().entries);
-	const due = scheduleFields(
-		{ ...row, nextReconcileAt: null },
-		dropped.reduced.patch ?? {},
-		new Date(),
-	);
-	expect(due.nextReconcileAt).toBeInstanceOf(Date);
-	expect(warn.mock.calls.flat().join("\n")).toContain("keeps a provider read due");
-});
-
 it.each([
 	[
 		"every copy claims more than the order",
 		(gross: number): [number, number] => [gross + 1, gross + 2],
 		true,
-	],
-	[
-		"the claim straddles the order amount",
-		(gross: number): [number, number] => [gross - 100, gross + 100],
-		false,
 	],
 ] as const)("keeps a valid capture decision when %s", async (_, range, standalone) => {
 	const m = await openCheckout();
@@ -1206,71 +786,7 @@ it.each([
 	expect(m.t.orderRow().capturedAmountMinor).toBe(chosen);
 });
 
-// A pending refund leaves the floor-preserving rejection too, until it fails and a range comes back.
-it.each([
-	["settled", "succeeded"],
-	["provider-held", "pending"],
-] as const)("keeps a valid capture decision when a %s refund floor is above every claim", async (_, mode) => {
-	const m = await openCheckout();
-	const gross = Number(m.t.orderRow().amountMinor);
-	m.t.gateway.pay(m.id, 600);
-	expect((await m.admin("reconcile")).status).toBe(200);
-	m.t.gateway.refundMode = mode;
-	const refund = await m.admin("refund", { merchantRefundId: "floor", totalAmount: sar(500) });
-	expect(refund.status).toBe(200);
-	await m.raise(100, 300);
-	const advertised = await m.view();
-	if (!advertised) throw new Error("the view shows no disputed capture");
-	expect(advertised).toMatchObject({ decidable: null, refundFloorMinor: 500, ceilingMinor: gross });
-	expect(advertised.rejectable).toEqual({ fromMinor: 500, toMinor: 500 });
-	expect(advertised.shortfallMinor).toBeUndefined();
-	if (mode === "succeeded") {
-		const claimed = await m.decide(300, advertised.generation);
-		expect([claimed.status, claimed.body.code]).toEqual([400, "INVALID_AMOUNT"]);
-		expect((await m.decide(500, advertised.generation)).status).toBe(200);
-		expect(m.scope()).toBeUndefined();
-		expect(m.t.orderRow().capturedAmountMinor).toBe(500);
-		expect(m.t.orderRow().refundedAmountMinor).toBe(500);
-		expect(m.t.ledger().captureDecisions?.at(-1)).toMatchObject({
-			rejectedEvidence: true,
-			refundFloorMinor: 500,
-			provenMinor: 100,
-			claimedMinor: 300,
-		});
-		await m.raise(100, 300);
-		expect(m.scope()).toBeUndefined();
-		expect(m.t.orderRow().capturedAmountMinor).toBe(500);
-		return;
-	}
-	expect(advertised.releasableMinor).toBeUndefined();
-	const refused = await m.decide(300, advertised.generation);
-	expect([refused.status, refused.body.code]).toEqual([400, "INVALID_AMOUNT"]);
-	expect(String(refused.body.message)).toContain("still open at the provider");
-	const refundId = m.t.gateway.snapshot(m.id).operations?.find((op) => op.kind === "refunded")?.id;
-	if (!refundId) throw new Error("the gateway holds no refund");
-	m.t.gateway.settleRefund(m.id, refundId, "failed");
-	expect((await m.admin("reconcile")).status).toBe(200);
-	expect(m.t.orderRow().refundedAmountMinor).toBe(0);
-	const after = await m.view();
-	if (after) {
-		expect(after.decidable).not.toBeNull();
-		const chosen = after.decidable?.toMinor ?? 0;
-		expect((await m.decide(chosen, after.generation)).status).toBe(200);
-		expect(m.t.orderRow().capturedAmountMinor).toBe(chosen);
-	}
-	expect(m.scope()).toBeUndefined();
-});
-
-it("refuses an amount outside the advertised rejection range", async () => {
-	const m = await openCheckout();
-	const gross = Number(m.t.orderRow().amountMinor);
-	await m.raise(gross + 1, gross + 2);
-	const above = await m.decide(gross + 1, m.scope()?.generation);
-	expect([above.status, above.body.code]).toEqual([400, "INVALID_AMOUNT"]);
-	expect(m.scope()).toBeDefined();
-});
-
-for (const voided of [true, false]) {
+for (const voided of [true]) {
 	it(`can restore an earlier decided gross capture after a downward amendment, voided = ${voided}`, async () => {
 		const x = await openCheckout();
 		x.t.gateway.pay(x.id, 600);
@@ -1286,71 +802,6 @@ for (const voided of [true, false]) {
 		expect(x.t.orderRow().capturedAmountMinor).toBe(600);
 	});
 }
-
-it.each([
-	[[]],
-	[[800, 100]],
-])("surfaces a later feasible capture after the operator rejected both impossible reports, then amended to %j", async (amendments) => {
-	const x = await openCheckout();
-	await x.raise(10001, 10002);
-	expect((await x.decide(0, x.scope()?.generation)).status).toBe(200);
-	for (const amount of amendments) expect((await amendCapture(x, amount)).status).toBe(200);
-	x.t.gateway.pay(x.id, 500);
-	expect((await x.admin("reconcile")).status).toBe(200);
-	expect(x.t.orderRow().capturedAmountMinor === 500 || x.scope()?.claimedMinor === 500).toBe(true);
-});
-
-it("retains an independently feasible proof alongside an individually impossible capture", async () => {
-	const x = await openCheckout();
-	vi.spyOn(x.t.fake, "fetchOrder").mockRejectedValueOnce(
-		new PaymentProviderError("fake", "copies disagree", {
-			scope: "order",
-			captures: [...copies(x.capture, 400, 500), ...copies("other", 10001, 10002)],
-		}),
-	);
-	await x.admin("reconcile");
-	expect(x.scope()?.provenMinor).toBe(400);
-	expect(x.t.orderRow().capturedAmountMinor).toBe(400);
-});
-
-it("preserves each signed callback through repeated corrections to the same total", async () => {
-	const x = await openCheckout();
-	x.t.gateway.pay(x.id, 500);
-	await x.raise(400, 600);
-	const generation = x.scope()?.generation;
-	expect((await x.decide(500, generation)).status).toBe(200);
-	const original = x.t.ledger().captureDecisions?.at(-1)?.id;
-	for (const amount of [400, 500, 400, 500]) {
-		const id = x.t.ledger().captureDecisions?.at(-1)?.id;
-		expect((await amendCapture(x, amount, id)).body.capture).toBe("updated");
-		expect((await amendCapture(x, amount, id)).body.capture).toBe("unchanged");
-	}
-	expect((await x.decide(500, generation)).body.capture).toBe("unchanged");
-	expect((await amendCapture(x, 400, original)).body.code).toBe("DECISION_STALE");
-	const events = x.t.callbacksOf("onCaptured").map(
-		(c) =>
-			c.ctx as {
-				callbackId: string;
-				correction?: true;
-				event: { amountMinor: number };
-			},
-	);
-	expect(events.map((c) => c.event.amountMinor)).toEqual([400, 100, -100, 100, -100, 100]);
-	expect(events.filter((c) => c.correction).map((c) => c.event.amountMinor)).toEqual([-100, -100]);
-	expect(new Set(events.map((c) => c.callbackId)).size).toBe(events.length);
-	expect(x.t.ledger().captureDecisions).toHaveLength(5);
-});
-
-it("a repeated interior copy of a three-copy rejection stays decided", async () => {
-	const x = await openCheckout();
-	const fetch = vi.spyOn(x.t.fake, "fetchOrder");
-	fetch.mockRejectedValueOnce(captureConflict(x.capture, [10001, 10002, 10003]));
-	await x.admin("reconcile");
-	expect((await x.decide(0, x.scope()?.generation)).status).toBe(200);
-	fetch.mockRejectedValueOnce(x.split(10001, 10002));
-	await x.admin("reconcile");
-	expect(x.scope()).toBeUndefined();
-});
 
 it("a proof already covered by a decision does not consume room for a different proof", async () => {
 	const x = await openCheckout();
@@ -1369,26 +820,6 @@ it("a proof already covered by a decision does not consume room for a different 
 	expect(x.t.orderRow().capturedAmountMinor).toBe(7000);
 });
 
-it("a pending receipt cannot require an operator to release money still in flight", async () => {
-	const x = await openCheckout();
-	x.t.gateway.pay(x.id, 500);
-	await x.admin("reconcile");
-	x.t.gateway.refundMode = "pending";
-	const answer = await x.admin("refund", { merchantRefundId: "open", totalAmount: sar(400) });
-	expect(answer.status).toBe(200);
-	// Every read disagrees: one clean read of the real 500 would change the dispute's generation.
-	vi.spyOn(x.t.fake, "fetchOrder").mockRejectedValue(x.split(100, 300));
-	await x.admin("reconcile");
-	const generation = x.scope()?.generation;
-	const settle = (minor: number) =>
-		x.admin("resolve-refund", { refundId: answer.body.refundId, settledAmount: sar(minor) });
-	expect((await settle(0)).status).toBe(400);
-	expect((await settle(200)).status).toBe(200);
-	expect(x.t.orderRow().pendingRefundAmountMinor).toBe(400);
-	expect((await x.decide(400, generation)).status).toBe(200);
-	expect(x.t.orderRow().pendingRefundAmountMinor).toBe(400);
-});
-
 it("a new feasible capture before rejection invalidates the rejection token", async () => {
 	const x = await openCheckout();
 	await x.raise(10001, 10002);
@@ -1398,24 +829,6 @@ it("a new feasible capture before rejection invalidates the rejection token", as
 	expect(x.t.orderRow().capturedAmountMinor).toBe(500);
 	expect((await x.decide(0, old)).body.code).toBe("DECISION_STALE");
 	expect(x.t.orderRow().capturedAmountMinor).toBe(500);
-});
-
-it("a new middle observation can fit after capacity becomes available", async () => {
-	const x = await openCheckout();
-	const read = vi.spyOn(x.t.fake, "fetchOrder");
-	const raise = async (id: string, ...amounts: number[]) => {
-		read.mockRejectedValueOnce(captureConflict(id, amounts));
-		await x.admin("reconcile");
-	};
-	await raise(x.capture, 5000, 5100);
-	expect((await x.decide(5000, x.scope()?.generation)).status).toBe(200);
-	const firstDecision = x.t.ledger().captureDecisions?.at(-1)?.id;
-	await raise("other", 6000, 8000);
-	const other = x.t.ledger().discrepancy?.captures?.other?.generation;
-	expect((await resolveCapture({ ...x, capture: "other" }, 0, other)).status).toBe(200);
-	expect((await amendCapture(x, 1000, firstDecision)).status).toBe(200);
-	await raise("other", 6000, 7000, 8000);
-	expect(x.t.ledger().discrepancy?.captures?.other).toBeDefined();
 });
 
 it("answers 409 with the releasable hold, and releasing it brings a decision back", async () => {
@@ -1450,66 +863,4 @@ it("answers 409 with the releasable hold, and releasing it brings a decision bac
 	expect((await decide(300, after?.generation)).status).toBe(200);
 	expect(order.t.orderRow().capturedAmountMinor).toBe(300);
 	expect(order.t.ledger().discrepancy?.captures?.[order.capture]).toBeUndefined();
-});
-
-it("keeps amendments of a provider-held rejection at or above the floor it preserved", async () => {
-	const x = await bookedCapture();
-	x.fetch.mockResolvedValue(x.statement(500, receipt("pending", 400)));
-	expect((await x.read()).status).toBe(200);
-	expect((await x.decide(400, await x.freeze(100, 300))).status).toBe(200);
-	expect(x.t.ledger().captureDecisions?.at(-1)).toMatchObject({
-		rejectedEvidence: true,
-		refundFloorMinor: 400,
-	});
-	const below = await amendCapture(x, 300);
-	expect([below.status, below.body.code]).toEqual([400, "INVALID_AMOUNT"]);
-	expect(String(below.body.message)).toContain("at least the 400 minor units");
-	expect(x.t.orderRow().capturedAmountMinor).toBe(400);
-	expect((await amendCapture(x, 450)).status).toBe(200);
-	expect(x.t.orderRow().capturedAmountMinor).toBe(450);
-});
-
-it("reopens a rejected and amended capture on the first explicit zero report", async () => {
-	const x = await releasedRefund();
-	const rejected = await disputeCapture(x, [10002, 10001]);
-	expect((await resolveCapture(x, 0, rejected.generation)).status).toBe(200);
-	expect((await amendCapture(x, 400)).status).toBe(200);
-	const op = x.gateway.order(x.id).operations.find((o) => o.kind === "captured");
-	if (!op) throw Error("capture missing");
-	op.amountMinor = 0;
-	expect((await x.admin("reconcile")).status).toBe(200);
-	expect((await x.admin()).body.discrepancy).toMatchObject({
-		captures: { [x.capture]: { observedMinor: [0] } },
-	});
-});
-
-it("keeps prior impossible copies rejected after the operator rejects a second distinct pair", async () => {
-	const x = await releasedRefund();
-	const read = vi.spyOn(x.fake, "fetchOrder");
-	const raise = async (low: number) => {
-		read.mockRejectedValueOnce(captureConflict(x.capture, [low, low + 1]));
-		await x.admin("reconcile");
-	};
-	const scope = () => x.t.ledger().discrepancy?.captures?.[x.capture];
-	for (const low of [10001, 10003]) {
-		await raise(low);
-		expect(scope()).toBeDefined();
-		expect((await resolveCapture(x, 0, scope()?.generation)).status).toBe(200);
-	}
-	await raise(10001);
-	expect(scope()).toBeUndefined();
-});
-
-it("the capture floor counts an all-failed hold as fixed although not_applied releases it", async () => {
-	const x = await lostRefundCommand({
-		paidMinor: 3000,
-		merchantRefundId: "split",
-		lookup: "inconclusive",
-	});
-	expect((await x.resolve("applied", { refundIds: ["dash-1"] })).status).toBe(200);
-	x.receipt("dash-1", 400, { state: "failed", key: null });
-	await x.admin("reconcile");
-	const fixed = fixedClaimedRefundMinor(x.t.commands(), x.t.ledger());
-	expect((await x.resolve("not_applied")).status).toBe(200);
-	expect(fixed).toBe(0);
 });

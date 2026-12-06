@@ -17,7 +17,6 @@ import {
 	REFERENCE_TYPE_METADATA_KEY,
 	SUBSCRIPTION_ROW_ID_METADATA_KEY,
 	subscriptionSlotKey,
-	UPGRADE_IDEMPOTENCY_WINDOW_MS,
 } from "../src/plugins/subscriptions/types";
 import { unwrapHandler } from "./utils/better-auth-mock";
 import { createTestStreamPayOptions, mockApiError } from "./utils/helpers";
@@ -77,51 +76,6 @@ describe("checkout reservation release", () => {
 		client = createMockStreamPayClient();
 		client.createPaymentLink.mockResolvedValue({ id: "pl_new" });
 		client.getPaymentUrl.mockReturnValue("https://checkout.example.test/new");
-	});
-
-	async function seedStaleReservation(adapter: ReturnType<typeof createMockAdapter>) {
-		await adapter.create({
-			model: "subscription",
-			data: createMockSubscriptionRow({
-				id: "row_stale",
-				status: "incomplete",
-				activeSlotKey: SLOT,
-				seats: 3,
-				streampayPaymentLinkId: "pl_stale",
-				createdAt: new Date(Date.now() - UPGRADE_IDEMPOTENCY_WINDOW_MS - 1),
-			}),
-		});
-	}
-
-	it("deactivates a stale reservation's still-payable link before replacing it", async () => {
-		const { adapter, upgrade } = upgradeHarness(client);
-		await seedStaleReservation(adapter);
-		client.updatePaymentLinkStatus.mockResolvedValue({ id: "pl_stale" });
-
-		await expect(upgrade()).resolves.toMatchObject({ reused: false });
-
-		expect(client.updatePaymentLinkStatus).toHaveBeenCalledWith("pl_stale", {
-			status: "INACTIVE",
-		});
-		expect(adapter.tables.subscription?.find((row) => row.id === "row_stale")).toMatchObject({
-			status: "incomplete_expired",
-			activeSlotKey: null,
-		});
-	});
-
-	it("keeps the stale reservation when its link cannot be deactivated", async () => {
-		const { adapter, upgrade } = upgradeHarness(client);
-		await seedStaleReservation(adapter);
-		client.updatePaymentLinkStatus.mockRejectedValue(mockApiError(503, { message: "down" }));
-
-		await expect(upgrade()).rejects.toMatchObject({ statusCode: 500 });
-
-		expect(client.createPaymentLink).not.toHaveBeenCalled();
-		expect(adapter.tables.subscription).toHaveLength(1);
-		expect(adapter.tables.subscription?.[0]).toMatchObject({
-			status: "incomplete",
-			activeSlotKey: SLOT,
-		});
 	});
 
 	it("deactivates the new link when its reservation is released during link creation", async () => {

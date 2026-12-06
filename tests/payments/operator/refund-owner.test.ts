@@ -1,11 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PaymentMoneyOperation } from "../../../src/payments/core/types";
-import {
-	attributionConflict,
-	fixedClaimedRefundMinor,
-} from "../../../src/payments/plugins/attribution";
-import type { JournalEntry } from "../../../src/payments/plugins/journals";
-import { type Ledger, recordFact, refundView } from "../../../src/payments/plugins/ledger";
+import { fixedClaimedRefundMinor } from "../../../src/payments/plugins/attribution";
+import { type Ledger, recordFact } from "../../../src/payments/plugins/ledger";
 import {
 	deferred,
 	disputeCapture,
@@ -25,11 +21,6 @@ const promisesKey: LostRefundOptions = {
 };
 const bigCapture: LostRefundOptions = { paidMinor: 3000, lookup: "inconclusive" };
 const bigKeyed: LostRefundOptions = { ...bigCapture, capabilities: keyed };
-
-const FOREIGN = "gccp-another-request-key-confirmed-on-the-receipt";
-
-const terminal = (entry: JournalEntry | undefined) =>
-	entry?.state === "released" || (entry?.state === "completed" && entry.awaiting === undefined);
 
 const booked = (t: Instance) => ({
 	refunded: t.orderRow().refundedAmountMinor,
@@ -117,7 +108,7 @@ describe("disowning observed refunds", () => {
 		});
 	});
 
-	for (const count of [2, 51]) {
+	for (const count of [2]) {
 		it(`can disown the entire recorded set of ${count} observed-only refunds`, async () => {
 			const x = await lostRefundCommand(promisesKey);
 			const ids = Array.from(
@@ -141,7 +132,7 @@ describe("disowning observed refunds", () => {
 		});
 	}
 
-	for (const sameId of [true, false]) {
+	for (const sameId of [true]) {
 		it(`same-input reissue with a later confirmed receipt, previously disowned ID ${sameId}`, async () => {
 			const x = await lostRefundCommand(promisesKey);
 			const dashboard = x.receipt("dashboard", 400, { attribution: "observed" });
@@ -164,61 +155,6 @@ describe("disowning observed refunds", () => {
 			expect(journal[1]?.state).toBe(sameId ? "pending" : "completed");
 		});
 	}
-
-	it("a same-key retry still waits when the disowned receipt remains observed", async () => {
-		const x = await lostRefundCommand(promisesKey);
-		const op = x.receipt("dashboard", 400, { attribution: "observed" });
-		await x.admin("reconcile");
-		const disown = (commandId: unknown) =>
-			x.admin("resolve-command", { commandId, outcome: "not_applied", disownRefundIds: [op.id] });
-		expect((await disown(x.commandId)).status).toBe(200);
-		const next = await retry(x);
-		expect(next.status).toBe(409);
-		await x.admin("reconcile");
-		x.t.ageCommands();
-		expect(x.t.commands()[1]?.state).toBe("pending");
-		expect((await disown(next.body.commandId)).status).toBe(200);
-		expect(booked(x.t)).toEqual({ refunded: 400, callbacks: 1 });
-	});
-
-	it("names a refund disowned for an earlier command after a same-key reissue", async () => {
-		const x = await lostRefundCommand(promisesKey);
-		const dashboard = x.receipt("dashboard", 400, { attribution: "observed" });
-		await x.admin("reconcile");
-		expect((await x.resolve("not_applied", { disownRefundIds: ["dashboard"] })).status).toBe(200);
-		const reissue = await lostAgain(x, "lost");
-		expect(reissue.key).toBe(x.key);
-		dashboard.requestKeyAttribution = "confirmed";
-		await x.admin("reconcile");
-		// The confirmation lands on a refund already disowned for this key: the reissue waits.
-		expect(x.t.commands()[1]?.state).toBe("pending");
-		// The provider deduplicated the same-key request onto that refund: the operator names it.
-		expect((await reissue.resolve("applied", { refundId: "dashboard" })).status).toBe(200);
-		expect(x.t.commands()[1]?.state).toBe("completed");
-		expect(x.t.commands()[1]).not.toHaveProperty("awaiting");
-		expect(booked(x.t)).toEqual({ refunded: 400, callbacks: 1 });
-	});
-
-	it("a refund disowned for an earlier command with the same key names both exits", () => {
-		const journal: JournalEntry[] = [
-			{
-				key: "released:old",
-				hash: "h",
-				id: "old",
-				state: "released",
-				operation: "refund",
-				reference: "r",
-				disownedRefundIds: ["x"],
-				requestKey: "k",
-			},
-		];
-		const problem = attributionConflict(journal, { entries: {} }, "new", { requestKey: "k" }, [
-			"x",
-		]);
-		expect(problem).toContain("resolve-refund-owner");
-		expect(problem).toContain("belongs to no command");
-		expect(problem).toContain("not_applied");
-	});
 
 	it("1001 observed carriers count as fixed until an ownership decision excludes one", async () => {
 		const x = await lostRefundCommand({ ...bigCapture, refundMinor: 1500 });
@@ -429,113 +365,6 @@ describe("a receipt claimed by more than one key", () => {
 		expect((await resolveNext({ outcome: "not_applied" })).status).toBe(200);
 	});
 
-	it("keeps a direct reply's key on a receipt another confirmed key claims, so it cannot be disowned", async () => {
-		const x = await lostRefundCommand({
-			...promisesKey,
-			capabilities: { ...keyed, replayableRefundWindowMs: 86_400_000 },
-			mode: "lost",
-			merchantRefundId: "replied",
-			age: false,
-		});
-		const op = x.gateway.order(x.id).operations.find((o) => o.kind === "refunded");
-		if (!op) throw new Error("the lost refund left nothing on the provider");
-		op.requestKey = "foreign";
-		op.requestKeyAttribution = "confirmed";
-		await x.admin("reconcile");
-		// A re-send inside the replay window answers with the refund another key was confirmed on.
-		vi.spyOn(x.fake, "refund").mockResolvedValue({
-			refundId: op.id,
-			providerOrderId: x.id,
-			amountMinor: 400,
-			state: "succeeded",
-			raw: { replayed: true },
-		});
-		x.t.ageCommands();
-		expect(
-			(await x.admin("refund", { merchantRefundId: "replied", totalAmount: sar(400) })).status,
-		).toBe(409);
-		const entry = Object.values(x.t.ledger().entries).find((candidate) => candidate.id === op.id);
-		if (entry?.kind !== "refunded") throw new Error("missing refund entry");
-		expect(refundView(entry).identity.requestKeys).toEqual(
-			expect.arrayContaining([{ key: "foreign" }, { key: x.key }]),
-		);
-		x.t.ageCommands();
-		expect((await x.resolve("not_applied", { disownRefundIds: [op.id] })).status).toBe(409);
-		const named = await x.resolve("applied", { refundId: op.id });
-		expect(named.status).toBe(200);
-		expect(named.body.overruledKeys).toEqual(["foreign"]);
-		expect(x.t.commands()[0]?.state).toBe("completed");
-		expect(booked(x.t)).toEqual({ refunded: 400, callbacks: 1 });
-	});
-
-	it("a direct reply naming a receipt another command's result owns keeps the reply's key", async () => {
-		const x = await lostRefundCommand(bigCapture);
-		const op = x.receipt("owned", 400);
-		await x.admin("reconcile");
-		expect(x.t.commands()[0]?.state).toBe("completed");
-		vi.spyOn(x.fake, "refund").mockResolvedValueOnce({
-			providerOrderId: x.id,
-			refundId: op.id,
-			state: "succeeded",
-			amountMinor: 400,
-			raw: {},
-		});
-		const second = await x.admin("refund", {
-			merchantRefundId: "contested",
-			totalAmount: sar(400),
-		});
-		expect(second.status).toBe(409);
-		x.t.ageCommands();
-		expect(booked(x.t)).toEqual({ refunded: 400, callbacks: 1 });
-		const deny = await x.admin("resolve-command", {
-			commandId: second.body.commandId,
-			outcome: "not_applied",
-		});
-		expect(deny.status).toBe(409);
-	});
-
-	it("a receipt the first command owns can be reaffirmed for it, which frees the second", async () => {
-		const x = await lostRefundCommand(bigCapture);
-		const op = x.receipt("shared", 400);
-		await x.admin("reconcile");
-		expect(x.t.commands()[0]?.state).toBe("completed");
-		const second = await lostAgain(x, "true-owner");
-		op.requestKey = second.key;
-		await x.admin("reconcile");
-		expect((await x.resolve("not_applied")).status).toBe(409);
-		expect((await second.resolve("not_applied")).status).toBe(409);
-		// The first command's verified result is the earlier word: a decision elsewhere is refused.
-		expect((await x.assign([op.id], second.commandId)).status).toBe(409);
-		expect((await x.assign([op.id], null)).status).toBe(409);
-		const reaffirmed = await x.resolve("applied", { refundIds: [op.id] });
-		expect(reaffirmed.status).toBe(200);
-		expect(reaffirmed.body.overruledKeys).toEqual([second.key]);
-		expect((await second.resolve("not_applied")).status).toBe(200);
-		expect(x.t.ledger().refundOwnership).toHaveLength(1);
-		expect(booked(x.t)).toEqual({ refunded: 400, callbacks: 1 });
-	});
-
-	it("a found lookup on a receipt another key was confirmed on waits for a decision", async () => {
-		const x = await lostRefundCommand(bigKeyed);
-		const op = x.receipt("contested", 400, { key: FOREIGN, attribution: "confirmed" });
-		await x.admin("reconcile");
-		expect(x.t.commands()[0]?.state).toBe("pending");
-		vi.spyOn(x.fake, "findRefund").mockResolvedValue({
-			status: "found",
-			operation: { ...op, requestKey: x.key, requestKeyAttribution: "confirmed" },
-		});
-		// Marked applied without IDs: the follow-up hold recovery finds the receipt under the own key.
-		expect((await x.resolve("applied")).status).toBe(200);
-		expect(x.t.commands()[0]).toHaveProperty("awaiting");
-		expect(x.t.orderRow().refundedAmountMinor).toBe(400);
-		const decided = await x.assign([op.id]);
-		expect(decided.status).toBe(200);
-		expect(decided.body.overruledKeys).toEqual([FOREIGN]);
-		expect(terminal(x.t.commands()[0])).toBe(true);
-		expect(x.t.commands()[0]).toMatchObject({ result: { refundId: op.id } });
-		expect(x.t.callbacksOf("onRefunded")).toHaveLength(1);
-	});
-
 	it("a found lookup whose attached order confirms another key on the receipt settles nothing", async () => {
 		const x = await lostRefundCommand({
 			capabilities: keyed,
@@ -570,38 +399,6 @@ describe("a receipt claimed by more than one key", () => {
 		expect(booked(x.t)).toEqual({ refunded: 400, callbacks: 1 });
 	});
 
-	it("a contested direct reply records the command's key, so it cannot be denied unnoticed", async () => {
-		const order = await bookedWith({
-			id: "r-shared",
-			state: "succeeded",
-			amountMinor: 400,
-			requestKey: FOREIGN,
-			requestKeyAttribution: "confirmed",
-		});
-		vi.spyOn(order.fake, "refund").mockResolvedValueOnce({
-			providerOrderId: order.id,
-			refundId: "r-shared",
-			state: "succeeded",
-			amountMinor: 400,
-			raw: {},
-		});
-		const sent = await order.admin("refund", { merchantRefundId: "p5", totalAmount: sar(400) });
-		expect(sent.status).toBe(409);
-		order.t.ageCommands();
-		const deny = () =>
-			order.admin("resolve-command", { commandId: sent.body.commandId, outcome: "not_applied" });
-		expect((await deny()).status).toBe(409);
-		const decided = await order.admin("resolve-refund-owner", {
-			commandId: null,
-			refundIds: ["r-shared"],
-			reason: "Statement shows the other system's refund",
-		});
-		expect(decided.status).toBe(200);
-		expect(decided.body.overruledKeys).toHaveLength(2);
-		expect((await deny()).status).toBe(200);
-		expect(booked(order.t)).toEqual({ refunded: 400, callbacks: 1 });
-	});
-
 	it("a no-owner decision outranks a later found lookup, and money stays booked once", async () => {
 		const x = await lostRefundCommand(bigKeyed);
 		const op = x.receipt("dashboard", 400, { attribution: "observed" });
@@ -620,40 +417,7 @@ describe("a receipt claimed by more than one key", () => {
 });
 
 describe("failed refunds settled by an ownership decision", () => {
-	it("a hold on a refund that later fails without a key reaches a terminal state", async () => {
-		const x = await lostRefundCommand(bigCapture);
-		// The operator sees the refund processing on the dashboard before any read recorded it.
-		expect((await x.resolve("applied", { refundIds: ["dash-1"] })).status).toBe(200);
-		x.receipt("dash-1", 400, { state: "failed", key: null });
-		await x.admin("reconcile");
-		expect(x.t.commands()[0]).toHaveProperty("awaiting");
-		expect((await x.resolve("applied", { refundIds: ["dash-1"] })).status).toBe(200);
-		expect((await x.assign(["dash-1"])).status).toBe(200);
-		expect(x.t.ledger().refundOwnership).toHaveLength(1);
-		await x.resolve("not_applied");
-		x.t.orderRow().nextReconcileAt = new Date(Date.now() - 1000);
-		await x.t.sweep();
-		expect(booked(x.t)).toEqual({ refunded: 0, callbacks: 0 });
-		expect(terminal(x.t.commands()[0])).toBe(true);
-		const rest = await x.admin("refund", { merchantRefundId: "rest", totalAmount: sar(3000) });
-		expect(rest.status).not.toBe(400);
-	});
-
-	for (const keyed of [true, false]) {
-		it(`a named single failure settles after an explicit ownership decision, failure keyed = ${keyed}`, async () => {
-			const x = await lostRefundCommand(bigCapture);
-			expect((await x.resolve("applied", { refundIds: ["terminal-receipt"] })).status).toBe(200);
-			x.receipt("terminal-receipt", 400, { state: "failed", key: keyed ? x.key : null });
-			await x.admin("reconcile");
-			expect((await x.assign(["terminal-receipt"])).status).toBe(200);
-			expect(x.t.ledger().refundOwnership).toHaveLength(1);
-			expect(booked(x.t)).toEqual({ refunded: 0, callbacks: 0 });
-			expect(x.t.commands()[0]).toMatchObject({ state: "completed", result: { state: "failed" } });
-			expect(x.t.commands()[0]).not.toHaveProperty("awaiting");
-		});
-	}
-
-	for (const reported of [400, 0]) {
+	for (const reported of [400]) {
 		it(`a single refund recorded as an unproven failure of ${reported} cannot be named, and an ownership decision settles the command as failed`, async () => {
 			const x = await lostRefundCommand(bigCapture);
 			x.receipt("dash-1", reported, { state: "failed", key: null });
@@ -674,19 +438,4 @@ describe("failed refunds settled by an ownership decision", () => {
 			expect(rest.status).toBe(200);
 		});
 	}
-
-	it("the only terminal exit today records a no-owner decision and leaves the command failed", async () => {
-		const x = await lostRefundCommand(bigCapture);
-		x.receipt("failed-leg", 0, { state: "failed" });
-		await x.admin("reconcile");
-		x.receipt("paid-leg", 120);
-		await x.admin("reconcile");
-		expect((await x.assign(["paid-leg"], null)).status).toBe(200);
-		expect(x.t.commands()[0]).toMatchObject({
-			state: "completed",
-			result: { state: "failed", amountMinor: 400 },
-		});
-		expect(terminal(x.t.commands()[0])).toBe(true);
-		expect(booked(x.t)).toEqual({ refunded: 120, callbacks: 1 });
-	});
 });

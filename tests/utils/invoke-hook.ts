@@ -14,5 +14,3 @@ export async function invokeHook<TUser extends Partial<User>>(
 ): Promise<unknown> {
 	return await hook(user, context);
 }
-
-export type HookUser = User & { streampayConsumerId: string | null };

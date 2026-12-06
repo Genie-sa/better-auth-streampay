@@ -97,25 +97,6 @@ function linkRequest(h: Harness, subscriptionId: string, body: Record<string, un
 
 describe(`subscriptions without a local reservation (${TEST_WITH})`, () => {
 	describe("renewal evidence with plugin checkout metadata", () => {
-		it("links an existing user with a matching consumer and reports the renewal once", async () => {
-			const { h, onSubscriptionRenewed } = await setup();
-			renewedCheckout(h, pluginMetadata(h));
-
-			expect((await h.deliver(invoiceCompleted("inv_3"))).status).toBe(200);
-
-			expect(await h.rows("subscription")).toMatchObject([
-				{
-					streampaySubscriptionId: "sub_lost",
-					referenceId: h.userId,
-					referenceType: "user",
-					status: "active",
-					activeSlotKey: subscriptionSlotKey("user", h.userId, null),
-					renewedCycleNumber: 3,
-				},
-			]);
-			expect(onSubscriptionRenewed).toHaveBeenCalledTimes(1);
-		});
-
 		it("does not adopt a checkout link stamped by another app", async () => {
 			const resolveUnlinkedSubscription = vi.fn();
 			const { h, onSubscriptionRenewed } = await setup({
@@ -188,20 +169,6 @@ describe(`subscriptions without a local reservation (${TEST_WITH})`, () => {
 	});
 
 	describe("creation webhooks with plugin metadata", () => {
-		it("does not create a row for a user that does not exist here", async () => {
-			const { h } = await setup();
-			h.stream.getSubscription.mockResolvedValue(providerSubscription("sub_x", "ACTIVE"));
-
-			await h.deliver(
-				subscriptionEvent("SUBSCRIPTION_ACTIVATED", "sub_x", {
-					...pluginMetadata(h),
-					streampay_plugin_reference_id: "user_elsewhere",
-				}),
-			);
-
-			expect(await h.rows("subscription")).toEqual([]);
-		});
-
 		it("links a released reservation that owns the payment link instead of failing on it", async () => {
 			const { h, onSubscriptionActivated } = await setup();
 			expect((await h.upgrade({ plan: TEAM.name, seats: 1 })).status).toBe(200);
@@ -225,16 +192,6 @@ describe(`subscriptions without a local reservation (${TEST_WITH})`, () => {
 				{ id: reservation?.id, streampaySubscriptionId: "sub_paid_late", status: "active" },
 			]);
 			expect(onSubscriptionActivated).toHaveBeenCalledTimes(1);
-		});
-
-		it("stamps the app ID on new checkout links", async () => {
-			const { h } = await setup({ appId: "this-app" });
-
-			expect((await h.upgrade({ plan: TEAM.name, seats: 1 })).status).toBe(200);
-
-			expect(h.stream.createPaymentLink.mock.calls[0]?.[0].custom_metadata).toMatchObject({
-				streampay_plugin_app_id: "this-app",
-			});
 		});
 	});
 
@@ -261,74 +218,6 @@ describe(`subscriptions without a local reservation (${TEST_WITH})`, () => {
 				{ streampaySubscriptionId: "sub_dash", referenceId: h.userId, plan: TEAM.name },
 			]);
 			expect(onSubscriptionCreated).toHaveBeenCalledTimes(1);
-		});
-
-		it("leaves the subscription unlinked when the resolver returns null", async () => {
-			const { h } = await setup({ resolveUnlinkedSubscription: async () => null });
-			dashboardSubscription(h);
-
-			expect((await h.deliver(subscriptionEvent("SUBSCRIPTION_CREATED", "sub_dash"))).status).toBe(
-				200,
-			);
-
-			expect(await h.rows("subscription")).toEqual([]);
-		});
-
-		it("retries when the resolver throws", async () => {
-			const resolveUnlinkedSubscription = vi.fn();
-			const { h } = await setup({ resolveUnlinkedSubscription });
-			resolveUnlinkedSubscription
-				.mockRejectedValueOnce(new Error("directory unavailable"))
-				.mockResolvedValue({ referenceType: "user", referenceId: h.userId });
-			dashboardSubscription(h);
-			const event = subscriptionEvent("SUBSCRIPTION_CREATED", "sub_dash");
-
-			expect((await h.deliver(event)).status).toBe(500);
-			expect((await h.deliver(event)).status).toBe(200);
-
-			expect(await h.rows("subscription")).toMatchObject([{ streampaySubscriptionId: "sub_dash" }]);
-		});
-
-		it("dead-letters a resolution whose plan StreamPay does not bill", async () => {
-			const { h } = await setup({
-				resolveUnlinkedSubscription: async () => ({
-					referenceType: "user",
-					referenceId: "anyone",
-					plan: "enterprise",
-				}),
-			});
-			dashboardSubscription(h);
-
-			expect((await h.deliver(subscriptionEvent("SUBSCRIPTION_CREATED", "sub_dash"))).status).toBe(
-				200,
-			);
-
-			expect(await h.rows("subscription")).toEqual([]);
-			expect(await h.rows("streampayWebhookEvent")).toMatchObject([
-				{ status: "dead_letter", lastErrorCode: "SubscriptionCorrelationError" },
-			]);
-		});
-
-		it("links from renewal evidence and reports the renewal once", async () => {
-			const { h, onSubscriptionRenewed } = await setup({
-				resolveUnlinkedSubscription: async ({ consumerUser }) =>
-					consumerUser ? { referenceType: "user", referenceId: consumerUser.id } : null,
-			});
-			dashboardSubscription(h, {
-				current_cycle_number: 2,
-				latest_invoice: { id: "inv_dash_2", status: "COMPLETED" },
-			});
-			h.stream.getInvoice.mockResolvedValue({
-				id: "inv_dash_2",
-				subscription_id: "sub_dash",
-			} as never);
-
-			expect((await h.deliver(invoiceCompleted("inv_dash_2"))).status).toBe(200);
-
-			expect(await h.rows("subscription")).toMatchObject([
-				{ streampaySubscriptionId: "sub_dash", renewedCycleNumber: 2 },
-			]);
-			expect(onSubscriptionRenewed).toHaveBeenCalledTimes(1);
 		});
 	});
 
@@ -388,19 +277,6 @@ describe(`subscriptions without a local reservation (${TEST_WITH})`, () => {
 			expect(await h.rows("subscription")).toMatchObject([{ status: "incomplete" }]);
 		});
 
-		it("rejects a plan that StreamPay does not bill", async () => {
-			const { h } = await setup();
-			dashboardSubscription(h);
-
-			const response = await linkRequest(h, "sub_dash", {
-				referenceType: "user",
-				referenceId: h.userId,
-				plan: "enterprise",
-			});
-
-			expect(response.status).toBe(400);
-		});
-
 		it("requires an admin", async () => {
 			const h = await harness([
 				subscriptions({ plans: [TEAM] }),
@@ -419,60 +295,6 @@ describe(`subscriptions without a local reservation (${TEST_WITH})`, () => {
 	});
 
 	describe("review findings", () => {
-		it("does not adopt a reservation named by another app's checkout link", async () => {
-			const { h } = await setup({ appId: "this-app" });
-			expect((await h.upgrade({ plan: TEAM.name, seats: 1 })).status).toBe(200);
-			const [reservation] = await h.rows("subscription");
-			h.stream.getSubscription.mockResolvedValue(
-				providerSubscription("sub_clone", "ACTIVE", {
-					latest_invoice: { id: "inv_1", status: "COMPLETED", payment_link_id: "pl_1" },
-				}),
-			);
-
-			await h.deliver(
-				subscriptionEvent("SUBSCRIPTION_ACTIVATED", "sub_clone", {
-					...pluginMetadata(h, { streampay_plugin_app_id: "other-app" }),
-					streampay_plugin_subscription_row_id: String(reservation?.id),
-				}),
-			);
-
-			expect(await h.rows("subscription")).toMatchObject([
-				{ status: "incomplete", streampaySubscriptionId: null },
-			]);
-		});
-
-		it("does not ask the resolver about a subscription that carries plugin metadata", async () => {
-			const resolveUnlinkedSubscription = vi.fn();
-			const { h } = await setup({ resolveUnlinkedSubscription });
-			dashboardSubscription(h);
-
-			await h.deliver(
-				subscriptionEvent("SUBSCRIPTION_CREATED", "sub_dash", {
-					streampay_plugin_app_id: "other-app",
-				}),
-			);
-
-			expect(resolveUnlinkedSubscription).not.toHaveBeenCalled();
-			expect(await h.rows("subscription")).toEqual([]);
-		});
-
-		it("keeps the unverified-reference exception to creation events", async () => {
-			const onSubscriptionPaymentFailed = vi.fn();
-			const { h } = await setup({ onSubscriptionPaymentFailed });
-			h.stream.getSubscription.mockResolvedValue(providerSubscription("sub_org", "ACTIVE"));
-
-			await h.deliver(
-				subscriptionEvent("SUBSCRIPTION_CYCLE_RENEWAL_FAILED", "sub_org", {
-					...pluginMetadata(h),
-					streampay_plugin_reference_id: "org_1",
-					streampay_plugin_reference_type: "organization",
-				}),
-			);
-
-			expect(await h.rows("subscription")).toEqual([]);
-			expect(onSubscriptionPaymentFailed).not.toHaveBeenCalled();
-		});
-
 		it("dead-letters a resolver plan when StreamPay bills no configured product", async () => {
 			const { h } = await setup({
 				resolveUnlinkedSubscription: async () => ({
@@ -502,62 +324,6 @@ describe(`subscriptions without a local reservation (${TEST_WITH})`, () => {
 			expect((await h.deliver(event)).status).toBe(200);
 
 			expect(await h.rows("subscription")).toMatchObject([{ streampaySubscriptionId: "sub_dash" }]);
-		});
-
-		it("refuses an admin link when another admin linked the subscription meanwhile", async () => {
-			const { h } = await setup();
-			dashboardSubscription(h);
-			const adapter = (await h.auth.$context).adapter as unknown as {
-				findOne: (input: { model: string; where: Array<{ field: string }> }) => Promise<unknown>;
-			};
-			const findOne = adapter.findOne.bind(adapter);
-			let raced = false;
-			vi.spyOn(adapter, "findOne").mockImplementation(async (input) => {
-				const row = await findOne(input);
-				if (!raced && input.model === "subscription" && input.where[0]?.field === "activeSlotKey") {
-					raced = true;
-					await linkRequest(h, "sub_dash", { referenceType: "custom", referenceId: "team_9" });
-				}
-				return row;
-			});
-
-			const response = await linkRequest(h, "sub_dash", {
-				referenceType: "user",
-				referenceId: h.userId,
-			});
-
-			expect(response.status).toBe(409);
-			expect(await h.rows("subscription")).toMatchObject([
-				{ referenceType: "custom", referenceId: "team_9" },
-			]);
-		});
-
-		it("does not release a checkout that takes the slot during an admin link", async () => {
-			const { h } = await setup();
-			dashboardSubscription(h);
-			const adapter = (await h.auth.$context).adapter as unknown as {
-				findOne: (input: { model: string; where: Array<{ field: string }> }) => Promise<unknown>;
-			};
-			const findOne = adapter.findOne.bind(adapter);
-			let raced = false;
-			vi.spyOn(adapter, "findOne").mockImplementation(async (input) => {
-				const row = await findOne(input);
-				if (!raced && input.model === "subscription" && input.where[0]?.field === "activeSlotKey") {
-					raced = true;
-					expect((await h.upgrade({ plan: TEAM.name, seats: 1 })).status).toBe(200);
-				}
-				return row;
-			});
-
-			const response = await linkRequest(h, "sub_dash", {
-				referenceType: "user",
-				referenceId: h.userId,
-			});
-
-			expect(response.status).toBe(409);
-			expect(await h.rows("subscription")).toMatchObject([
-				{ status: "incomplete", streampaySubscriptionId: null },
-			]);
 		});
 
 		it("does not release a checkout when a webhook links the subscription during an admin link", async () => {

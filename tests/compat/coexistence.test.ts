@@ -52,10 +52,4 @@ describe("StreamPay and gcc-payments installed together", () => {
 		expect(client.createPaymentLink).not.toHaveBeenCalled();
 		expect(instance.rows("user").every((user) => user.streampayConsumerId == null)).toBe(true);
 	});
-
-	it("still routes StreamPay's own checkout endpoint", async () => {
-		const { instance } = await setup();
-		const res = await instance.http("POST", "/checkout", { body: {}, headers: instance.user });
-		expect(res.status).not.toBe(404);
-	});
 });

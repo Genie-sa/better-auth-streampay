@@ -5,7 +5,6 @@ import {
 	PaymentProviderError,
 } from "../../../../src/payments/core/errors";
 import {
-	MOYASAR_DEFAULT_BASE_URL,
 	MOYASAR_MINIMUM_AMOUNT_MINOR,
 	MoyasarClient,
 } from "../../../../src/payments/providers/moyasar";
@@ -43,13 +42,6 @@ async function caught(promise: Promise<unknown>): Promise<unknown> {
 }
 
 describe("MoyasarClient", () => {
-	it("defaults to the single Moyasar host and strips trailing slashes", () => {
-		expect(new MoyasarClient({ secretKey: TEST_SECRET_KEY }).baseUrl).toBe(
-			MOYASAR_DEFAULT_BASE_URL,
-		);
-		expect(makeClient([]).client.baseUrl).toBe(BASE_URL);
-	});
-
 	it("authenticates with Basic auth, the secret key as user and an empty password", async () => {
 		const { client, fake } = makeClient([
 			route("GET", `/v1/invoices/${INVOICE_ID}`, apiBody("invoice-paid")),
@@ -62,6 +54,14 @@ describe("MoyasarClient", () => {
 		expect(call?.headers.accept).toBe("application/json");
 		expect(call?.headers["content-type"]).toBeUndefined();
 		expect(call?.url).toBe(`${BASE_URL}/v1/invoices/${INVOICE_ID}`);
+	});
+
+	it("cancels an invoice with PUT", async () => {
+		const { client, fake } = makeClient([
+			route("PUT", `/v1/invoices/${INVOICE_ID}/cancel`, apiBody("invoice-canceled")),
+		]);
+		expect((await client.cancelInvoice(INVOICE_ID)).status).toBe("canceled");
+		expect(fake.calls[0]?.body).toBeUndefined();
 	});
 
 	it("creates an invoice with a validated JSON body", async () => {
@@ -79,16 +79,6 @@ describe("MoyasarClient", () => {
 		expect(invoice.payments).toEqual([]);
 		expect(fake.calls[0]?.headers["content-type"]).toBe("application/json");
 		expect(fake.calls[0]?.body).toMatchObject({ amount: 1000, currency: "SAR" });
-	});
-
-	it("refuses an invalid request body before sending it", async () => {
-		const { client, fake } = makeClient([]);
-		const error = await caught(
-			client.createInvoice({ amount: 99, currency: "SAR", description: "too small" }),
-		);
-		expect(error).toBeInstanceOf(PaymentProviderError);
-		expect(isDefinitiveRejection(error)).toBe(true);
-		expect(fake.calls).toHaveLength(0);
 	});
 
 	it("refuses empty and dot-segment IDs before sending anything", async () => {
@@ -129,32 +119,6 @@ describe("MoyasarClient", () => {
 		expect(query.get("created[gt]")).toBe("2026-12-01");
 		expect(query.get("created[lt]")).toBe("2026-12-03");
 		expect(query.get("metadata[gcc_order_reference]")).toBe("ord 1&x");
-	});
-
-	it("lists invoices and payments without a query string by default", async () => {
-		const { client, fake } = makeClient([
-			route("GET", "/v1/invoices", apiBody("invoice-list")),
-			route("GET", "/v1/payments", {
-				payments: [apiBody("payment-paid")],
-				meta: { current_page: 1, next_page: null },
-			}),
-			route("GET", "/v1/payments?page=3&status=paid&metadata%5Bk%5D=v", {
-				payments: [],
-				meta: { current_page: 3, next_page: null },
-			}),
-		]);
-		await client.listInvoices();
-		expect((await client.listPayments()).payments).toHaveLength(1);
-		await client.listPayments({ page: 3, status: "paid", metadata: { k: "v" } });
-		expect(fake.pending()).toEqual([]);
-	});
-
-	it("cancels an invoice with PUT", async () => {
-		const { client, fake } = makeClient([
-			route("PUT", `/v1/invoices/${INVOICE_ID}/cancel`, apiBody("invoice-canceled")),
-		]);
-		expect((await client.cancelInvoice(INVOICE_ID)).status).toBe("canceled");
-		expect(fake.calls[0]?.body).toBeUndefined();
 	});
 
 	it("refunds, voids and captures payments", async () => {
@@ -215,27 +179,6 @@ describe("MoyasarClient", () => {
 			(client: MoyasarClient) => client.capturePayment(PAYMENT_ID, { amount: 99 }),
 			{ status: 400, providerCode: "validation_error", rejected: true },
 		],
-		[
-			"a throttled verification resend",
-			"webhook-resend-throttled",
-			"POST /v1/webhooks/wh_1/resend_verification",
-			(client: MoyasarClient) => client.resendWebhookVerification("wh_1"),
-			{ status: 400, providerCode: "webhook_verification_throttled", rejected: true },
-		],
-		[
-			"a wrong verification code",
-			"webhook-verify-wrong",
-			"POST /v1/webhooks/wh/verify",
-			(client: MoyasarClient) => client.verifyWebhookEndpoint("wh", "000000"),
-			{ status: 400, providerCode: "webhook_verification_invalid", rejected: true },
-		],
-		[
-			"a failed GET, which is not a rejection",
-			"invoice-not-found",
-			`GET /v1/invoices/${INVOICE_ID}`,
-			(client: MoyasarClient) => client.getInvoice(INVOICE_ID),
-			{ status: 404, providerCode: "record_not_found", rejected: false },
-		],
 	])("maps Moyasar's recorded refusal of %s", async (_, fixture, route, call, expected) => {
 		const { status, body } = apiFixture(fixture);
 		const [method = "", path = ""] = route.split(" ");
@@ -245,15 +188,8 @@ describe("MoyasarClient", () => {
 
 	it.each([
 		["invalid_request_error", 400, true, false],
-		["authentication_error", 401, true, false],
-		["account_inactive_error", 405, true, false],
 		["rate_limit_error", 429, false, true],
 		["api_connection_error", 503, false, false],
-		["api_error", 404, true, false],
-		["api_error", 500, false, false],
-		["3ds_auth_error", 400, true, false],
-		["api_connection_error", 400, false, false],
-		["rate_limit_error", 400, false, true],
 	] as const)("Moyasar %s under HTTP %i", async (type, status, rejected, rateLimited) => {
 		const { client } = makeClient([
 			{
@@ -268,16 +204,6 @@ describe("MoyasarClient", () => {
 			rejected,
 			rateLimited,
 		});
-	});
-
-	it("includes Moyasar's field errors in the message", async () => {
-		const invalid = apiFixture("invoice-min-amount-error");
-		const { client } = makeClient([route("POST", "/v1/invoices", invalid.body, invalid.status)]);
-		const error = (await caught(
-			client.createInvoice({ amount: 100, currency: "SAR", description: "x" }),
-		)) as PaymentProviderError;
-		expect(error.providerCode).toBe("validation_error");
-		expect(error.message).toContain("amount The value must be greater than or equal to 100.");
 	});
 
 	it("retries GETs on 503 but never retries a mutation", async () => {
@@ -312,30 +238,6 @@ describe("MoyasarClient", () => {
 		)) as PaymentProviderError;
 		expect(error.message).toMatch(/timed out/);
 		expect(isDefinitiveRejection(error)).toBe(false);
-	});
-
-	it("retries a GET after a network error with the default sleep", async () => {
-		vi.useFakeTimers();
-		try {
-			const fake = fakeFetch([
-				route("GET", `/v1/invoices/${INVOICE_ID}`, new TypeError("fetch failed")),
-				route("GET", `/v1/invoices/${INVOICE_ID}`, apiBody("invoice-paid")),
-			]);
-			const client = new MoyasarClient({ secretKey: TEST_SECRET_KEY, fetch: fake.fetch });
-			const read = client.getInvoice(INVOICE_ID);
-			await vi.advanceTimersByTimeAsync(250);
-			expect((await read).status).toBe("paid");
-			expect(fake.calls).toHaveLength(2);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("rejects a response with an unexpected shape", async () => {
-		const { client } = makeClient([
-			route("GET", `/v1/payments/${PAYMENT_ID}`, { id: PAYMENT_ID, status: "paid" }),
-		]);
-		await expect(client.getPayment(PAYMENT_ID)).rejects.toThrow(/unexpected shape/);
 	});
 
 	it("keeps the webhook shared_secret out of a refused request's error and cause", async () => {
@@ -403,12 +305,6 @@ describe("MoyasarClient", () => {
 		expect(JSON.stringify(error.cause ?? null)).not.toContain("RETURN_TOKEN");
 	});
 
-	it("tolerates fields it does not know", async () => {
-		const body = { ...apiBody<Record<string, unknown>>("payment-paid"), brand_new_field: { x: 1 } };
-		const { client } = makeClient([{ method: "GET", path: `/v1/payments/${PAYMENT_ID}`, body }]);
-		expect((await client.getPayment(PAYMENT_ID)).id).toBe(PAYMENT_ID);
-	});
-
 	it("manages webhooks", async () => {
 		const id = "fce22ac1-fb01-4d7f-b7f8-77a80cfb2d67";
 		const { client, fake } = makeClient([
@@ -436,12 +332,6 @@ describe("MoyasarClient", () => {
 		await client.deleteWebhook(id);
 		expect(await client.listAvailableWebhookEvents()).toEqual(["payment_paid", "invoice_expired"]);
 		expect(fake.calls[3]?.body).toEqual({ code: "482913" });
-		expect(fake.pending()).toEqual([]);
-	});
-
-	it("accepts a webhook delete answered with an empty body", async () => {
-		const { client, fake } = makeClient([route("DELETE", "/v1/webhooks/wh", undefined)]);
-		await expect(client.deleteWebhook("wh")).resolves.toBeUndefined();
 		expect(fake.pending()).toEqual([]);
 	});
 

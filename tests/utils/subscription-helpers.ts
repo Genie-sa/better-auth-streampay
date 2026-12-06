@@ -1,4 +1,3 @@
-import { vi } from "vitest";
 import type { PluginAdapter, Subscription, SyncContext } from "../../src/plugins/subscriptions";
 import type { StreamPayWebhookPayload } from "../../src/webhooks/events";
 
@@ -255,10 +254,4 @@ export function createMockWebhookPayload<E extends StreamPayWebhookPayload["even
 		timestamp: overrides.timestamp ?? "2026-01-01T00:00:00.000Z",
 		data: overrides.data ?? {},
 	};
-}
-
-export const __nextId = () => nextId;
-
-export function trackedCallback<T extends (...args: unknown[]) => unknown>(impl?: T) {
-	return vi.fn(impl ?? (() => undefined));
 }

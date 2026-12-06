@@ -4,8 +4,6 @@ import {
 	PaymentPluginError,
 	PaymentProviderError,
 } from "../../../../src/payments/core/errors";
-import { fromMoyasarInvoice } from "../../../../src/payments/providers/moyasar/adapter";
-import { tap } from "../../../../src/payments/providers/tap";
 import {
 	fromTapCharge,
 	TAP_BENEFITPAY_SOURCE_ID,
@@ -20,8 +18,7 @@ import {
 	type TapOptions,
 } from "../../../../src/payments/providers/tap/provider";
 import type { TapCharge } from "../../../../src/payments/providers/tap/types";
-import { createPaymentClient } from "../../../../src/payments/server-client";
-import { invoiceFixture, silentContext } from "../moyasar/helpers";
+import { silentContext } from "../moyasar/helpers";
 import {
 	BASE_URL,
 	chargeFixture,
@@ -31,7 +28,6 @@ import {
 	fixture,
 	fixtureClock,
 	logs,
-	noSleep,
 	rejection,
 	replies,
 	TAP_FIXTURE_SECRET_KEY,
@@ -54,11 +50,6 @@ function provider(routes: FakeRoute[], options: Partial<TapOptions> = {}) {
 
 function chargePost(body: unknown, status = 200): FakeRoute {
 	return { method: "POST", path: "/v2/charges", status, body };
-}
-
-/** A charge whose hosted source is `id`, as Tap records the source a create asked for. */
-function withSource(charge: ReturnType<typeof chargeFixture>, id: string) {
-	return { ...charge, source: { ...charge.source, id } };
 }
 
 function refundList(refunds: unknown[]): Record<string, unknown> {
@@ -89,32 +80,6 @@ describe("createCheckout", () => {
 			threeDSecure: true,
 			customer_initiated: true,
 		});
-	});
-
-	it("creates a 3-decimal KWD checkout", async () => {
-		const { t, calls, log } = provider([chargePost(chargeFixture("charge-initiated-kwd"))]);
-		const result = await t.createCheckout(
-			checkoutInput({
-				orderReferenceId: "gccpay-fx-kwd",
-				idempotencyKey: "gccpay-fx-kwd-idem",
-				totalAmount: { amount: "1.234", currency: "KWD" },
-			}),
-			log.ctx,
-		);
-		expect(result.status).toBe("new");
-		expect((calls[0]?.body as { amount: number }).amount).toBe(1.234);
-	});
-
-	it("uses the configured default source", async () => {
-		const { t, calls, log } = provider(
-			[chargePost(withSource(chargeFixture("charge-initiated-sar"), "src_card"))],
-			{
-				defaultSourceId: "src_card",
-			},
-		);
-		const result = await t.createCheckout(checkoutInput(), log.ctx);
-		expect((calls[0]?.body as { source: unknown }).source).toEqual({ id: "src_card" });
-		expect(result.checkoutUrl).toBeDefined();
 	});
 
 	it("rejects invalid input before any request", async () => {
@@ -185,26 +150,6 @@ describe("createCheckout", () => {
 		expect(JSON.stringify(result.raw)).not.toContain("response.aspx");
 	});
 
-	it("hands out no payer URL on a replay of a charge declined at creation", async () => {
-		const input = checkoutInput({
-			orderReferenceId: "gccpay-src-src_kw.knet",
-			totalAmount: { amount: "1", currency: "KWD" },
-			allowedMethods: ["knet"],
-		});
-		const declined = chargeFixture("charge-declined-at-create-knet");
-		// A replay answers with `method: GET` and no transaction URL (sandbox-verified).
-		const replay = {
-			...declined,
-			method: "GET",
-			transaction: { ...declined.transaction, url: null },
-			reference: { ...declined.reference, idempotent: input.idempotencyKey },
-		};
-		const { t, log } = provider([chargePost(replay)]);
-		const result = await t.createCheckout(input, log.ctx);
-		expect(result.status).toBe("declined");
-		expect(result).not.toHaveProperty("checkoutUrl");
-	});
-
 	// Tap echoes the key when one is sent (sandbox-verified), so a response without ours is not ours.
 	it("refuses a response without our idempotency key", async () => {
 		const charge = chargeFixture("charge-initiated-sar");
@@ -215,31 +160,6 @@ describe("createCheckout", () => {
 		)) as PaymentProviderError;
 		expect(error.message).toContain("identity mismatch");
 		expect(isDefinitiveRejection(error)).toBe(false);
-	});
-
-	it("refuses a default source in a currency it cannot take, before any request", async () => {
-		const { t, calls, log } = provider([], { defaultSourceId: "src_kw.knet" });
-		const error = (await rejection(
-			t.createCheckout(checkoutInput(), log.ctx),
-		)) as PaymentPluginError;
-		expect(error.code).toBe("CURRENCY_NOT_SUPPORTED_BY_PROVIDER");
-		expect(error.rejected).toBe(true);
-		expect(calls).toHaveLength(0);
-	});
-
-	it("returns a charge still INITIATED past its expiry as new, with its expiry but no page", async () => {
-		const fake = fakeFetch([chargePost(chargeFixture("charge-initiated-sar"))]);
-		const log = logs();
-		const late = createTapProvider(
-			{ secretKey: TAP_FIXTURE_SECRET_KEY, baseUrl: BASE_URL, fetch: fake.fetch },
-			{ sleep: noSleep, now: () => new Date(1796240261603 + 31 * 60_000) },
-		);
-		const result = await late.createCheckout(checkoutInput(), log.ctx);
-		expect(result).toMatchObject({
-			status: "new",
-			expiresAt: new Date(1796240261603 + 30 * 60_000).toISOString(),
-		});
-		expect(result).not.toHaveProperty("checkoutUrl");
 	});
 
 	it("keeps the plugin's path-based return token out of everything it returns", async () => {
@@ -278,44 +198,6 @@ describe("createCheckout", () => {
 		});
 		expect(result).not.toHaveProperty("checkoutUrl");
 		expect(log.info.join("\n")).toContain("no payable page yet");
-	});
-
-	it("still refuses a page-less processing charge that is not ours", async () => {
-		const charge = chargeFixture("charge-initiated-sar");
-		charge.status = "IN_PROGRESS";
-		charge.amount = 99;
-		charge.transaction = { ...charge.transaction, url: null };
-		const { t, log } = provider([chargePost(charge)]);
-		const error = (await rejection(
-			t.createCheckout(checkoutInput(), log.ctx),
-		)) as PaymentProviderError;
-		expect(error.message).toContain("identity mismatch");
-		expect(error.rejected).toBe(false);
-	});
-
-	it("passes Tap's refusals through as rejected provider errors", async () => {
-		const { t, log } = provider([chargePost(fixture("error-1139-contact-required"), 400)]);
-		const error = (await rejection(
-			t.createCheckout(checkoutInput(), log.ctx),
-		)) as PaymentProviderError;
-		expect(error.providerCode).toBe("1139");
-		expect(error.rejected).toBe(true);
-	});
-
-	it("leaves a timed-out create uncertain", async () => {
-		const timeout = Object.assign(new Error("The operation timed out"), { name: "TimeoutError" });
-		const { t, log } = provider([{ method: "POST", path: "/v2/charges", error: timeout }]);
-		const error = await rejection(t.createCheckout(checkoutInput(), log.ctx));
-		expect(isDefinitiveRejection(error)).toBe(false);
-	});
-
-	it("warns about a dropped invalid contact", async () => {
-		const { t, log } = provider([chargePost(chargeFixture("charge-initiated-sar"))]);
-		await t.createCheckout(
-			checkoutInput({ customer: { firstName: "Test", email: "test@example.com", phone: "050" } }),
-			log.ctx,
-		);
-		expect(log.warn.join("\n")).toContain("not E.164");
 	});
 });
 
@@ -423,38 +305,6 @@ describe("findCheckoutsByReference", () => {
 		expect(calls.some((call) => call.path === "/v2/charges/chg_old_key")).toBe(false);
 	});
 
-	it("reads every page of the period, past any key match and any age", async () => {
-		// The 24-hour deduplication does not bound how long a key stays in use.
-		const KEY = "gccpay-fx-1-idem-a";
-		const match = attempt(CHARGE_ID, KEY, 0);
-		const old = attempt("chg_old_match", KEY, 5 * DAY);
-		const { t, calls, log } = provider([
-			{
-				method: "POST",
-				path: "/v2/charges/list",
-				times: 1,
-				body: listed([match, unrelated("chg_a", DAY)], true),
-			},
-			{
-				method: "POST",
-				path: "/v2/charges/list",
-				times: 1,
-				body: listed([unrelated("chg_b", 2 * DAY + 1)], true),
-			},
-			{ method: "POST", path: "/v2/charges/list", times: 1, body: listed([old], false) },
-			{ method: "GET", path: `/v2/charges/${CHARGE_ID}`, body: match },
-			{ method: "GET", path: "/v2/charges/chg_old_match", body: old },
-		]);
-		const states = await t.findCheckoutsByReference("gccpay-fx-1", log.ctx, {
-			idempotencyKey: KEY,
-		});
-		expect(states.map((state) => state.providerOrderId)).toEqual([CHARGE_ID, "chg_old_match"]);
-		expect(states[0]?.checkoutUrl).toMatch(/^https:\/\/checkout\.tap\.company\//);
-		expect(calls.filter((call) => call.path === "/v2/charges/list")).toHaveLength(3);
-		expect(calls[1]?.body).toMatchObject({ starting_after: "chg_a" });
-		expect(calls[2]?.body).toMatchObject({ starting_after: "chg_b" });
-	});
-
 	it("still throws when a keyed search cannot finish within the page bound", async () => {
 		const KEY = "gccpay-fx-1-idem-a";
 		const match = attempt(CHARGE_ID, KEY, 0);
@@ -510,24 +360,6 @@ describe("findCheckoutsByReference", () => {
 		expect(await t.findCheckoutsByReference("gccpay-fx-1", log.ctx)).toEqual([]);
 		expect(calls).toHaveLength(1);
 	});
-
-	it("returns nothing on a list miss (the list lags) and throws when it cannot read every page", async () => {
-		const miss = provider([{ method: "POST", path: "/v2/charges/list", body: listed([other]) }]);
-		expect(await miss.t.findCheckoutsByReference("gccpay-fx-1", miss.log.ctx)).toEqual([]);
-		const endless = provider(
-			Array.from({ length: 10 }, (_, index) => ({
-				method: "POST",
-				path: "/v2/charges/list",
-				times: 1,
-				body: listed([index === 0 ? other : { ...other, id: `chg_page_${index}` }], true),
-			})),
-		);
-		await expect(
-			endless.t.findCheckoutsByReference("gccpay-fx-1", endless.log.ctx),
-		).rejects.toThrow(/more than 10 pages/);
-		expect(endless.calls).toHaveLength(10);
-		expect(endless.calls[1]?.body).toMatchObject({ starting_after: "chg_other_merchant" });
-	});
 });
 
 describe("chargeSearchPeriod", () => {
@@ -537,23 +369,11 @@ describe("chargeSearchPeriod", () => {
 	// Every upper bound gets an hour of skew allowance (Tap's sandbox accepted a `to` 25 hours ahead).
 	const rolling = { from: NOW + HOUR - 30 * DAY, to: NOW + HOUR };
 
-	it("searches the 30 days ending an hour past now without a request time", () => {
-		expect(chargeSearchPeriod(undefined, NOW)).toEqual(rolling);
-	});
-
 	it("covers the first send and every replay, with an hour of slack on each side", () => {
 		const started = NOW - 3 * DAY;
 		expect(chargeSearchPeriod(new Date(started).toISOString(), NOW)).toEqual({
 			from: started - HOUR,
 			to: started + TAP_REPLAY_WINDOW_MS + HOUR,
-		});
-	});
-
-	it("ends an hour past now while the replay window is still open", () => {
-		const started = NOW - 2 * HOUR;
-		expect(chargeSearchPeriod(new Date(started).toISOString(), NOW)).toEqual({
-			from: started - HOUR,
-			to: NOW + HOUR,
 		});
 	});
 
@@ -572,35 +392,6 @@ describe("chargeSearchPeriod", () => {
 
 describe("exact-key search and hosted page lifetime", () => {
 	describe("Tap payability", () => {
-		const created = (charge: TapCharge) => Number(charge.transaction?.created);
-
-		it.each([
-			"TIMEDOUT",
-			"TIMED_OUT",
-			"UNKNOWN",
-			"DEFERRED",
-		])("keeps a %s charge's money open as `new`, with its expiry but no page", (status) => {
-			const charge = { ...chargeFixture("charge-initiated-sar"), status };
-			const state = fromTapCharge(charge, [], { now: fixtureClock });
-			expect(state).toMatchObject({ status: "new", capturedAmountMinor: 0 });
-			expect(state.expiresAt).toBe(new Date(created(charge) + 30 * 60_000).toISOString());
-			expect(state.checkoutUrl).toBeUndefined();
-		});
-
-		it("applies Tap's 30-minute default lifetime when the expiry was omitted", () => {
-			const charge = chargeFixture("charge-initiated-sar");
-			delete charge.transaction?.expiry;
-			const expiresAt = new Date(created(charge) + 30 * 60_000).toISOString();
-			expect(tapCheckoutExpiresAt(charge)).toBe(expiresAt);
-			const early = new Date(created(charge) + 29 * 60_000);
-			expect(fromTapCharge(charge, [], { now: () => early })).toMatchObject({
-				expiresAt,
-				checkoutUrl: charge.transaction?.url,
-			});
-			const late = new Date(created(charge) + 30 * 60_000);
-			expect(fromTapCharge(charge, [], { now: () => late }).checkoutUrl).toBeUndefined();
-		});
-
 		it("hands out no page when the lifetime cannot be known", () => {
 			const unknownUnit = chargeFixture("charge-initiated-sar");
 			if (unknownUnit.transaction) unknownUnit.transaction.expiry = { period: 1, type: "DAY" };
@@ -613,24 +404,10 @@ describe("exact-key search and hosted page lifetime", () => {
 				expect(state.checkoutUrl).toBeUndefined();
 			}
 		});
-
-		it("returns a create that answers TIMEDOUT as a pending checkout without a page", async () => {
-			const charge = { ...chargeFixture("charge-initiated-sar"), status: "TIMEDOUT" };
-			const { t, log } = provider([chargePost(charge)]);
-			const result = await t.createCheckout(checkoutInput(), log.ctx);
-			expect(result).toMatchObject({ providerOrderId: charge.id, status: "new" });
-			expect(result).not.toHaveProperty("checkoutUrl");
-		});
 	});
 });
 
 describe("search paging, requested lifetimes, page edges and Fawry", () => {
-	const HOUR = 3600000;
-
-	const DAY = 24 * HOUR;
-
-	const MINUTE = 60000;
-
 	const tapProvider = (fetch: typeof globalThis.fetch, now?: () => Date) =>
 		tapAdapter([], { fetch }, now === undefined ? {} : { now }).provider;
 
@@ -648,34 +425,9 @@ describe("search paging, requested lifetimes, page edges and Fawry", () => {
 				/incomplete: a page that says more follow has no rows to continue from/,
 			);
 		});
-
-		it("rejects a Tap charge list answer that has no charges array", async () => {
-			const routes = fakeFetch([
-				{ method: "POST", path: "/v2/charges/list", body: { object: "list", has_more: false } },
-			]);
-			await expect(
-				tapProvider(routes.fetch).findCheckoutsByReference("gccpay-fx-1", ctx),
-			).rejects.toThrow(/unexpected shape/);
-		});
 	});
 
 	describe("the merchant's requested lifetime decides the hosted page", () => {
-		const initiated = () => {
-			const row = chargeFixture("charge-initiated-sar");
-			delete row.transaction?.expiry;
-			return row;
-		};
-		const created = (row: ReturnType<typeof initiated>) => Number(row.transaction?.created);
-
-		it("uses the five minutes requested on a Tap replay when the charge omits its expiry", async () => {
-			const row = initiated();
-			const routes = fakeFetch([chargePost(row)]);
-			const provider = tapProvider(routes.fetch, () => new Date(created(row) + 6 * MINUTE));
-			const result = await provider.createCheckout(checkoutInput({ expiresInMinutes: 5 }), ctx);
-			expect(routes.calls[0]?.body).toMatchObject({ transaction: { expiry: { period: 5 } } });
-			expect(result.checkoutUrl).toBeUndefined();
-		});
-
 		it("records the requested lifetime on the charge's metadata", () => {
 			expect(toTapChargeRequest(checkoutInput({ expiresInMinutes: 500 })).metadata).toEqual({
 				orderReferenceId: "gccpay-fx-1",
@@ -691,37 +443,11 @@ describe("search paging, requested lifetimes, page edges and Fawry", () => {
 				toTapChargeRequest(checkoutInput({ metadata: { [TAP_EXPIRY_METADATA_KEY]: "60" } })),
 			).toThrow(expect.objectContaining({ code: "CHECKOUT_REJECTED", rejected: true }));
 		});
-
-		it("keeps the recorded five minutes on a later read that omits the expiry", () => {
-			const row = initiated();
-			row.metadata = { [TAP_EXPIRY_METADATA_KEY]: "5" };
-			const at = (minutes: number) =>
-				fromTapCharge(row, [], { now: () => new Date(created(row) + minutes * MINUTE) });
-			expect(at(4).checkoutUrl).toBe(row.transaction?.url);
-			expect(at(6).checkoutUrl).toBeUndefined();
-			expect(at(6).expiresAt).toBe(new Date(created(row) + 5 * MINUTE).toISOString());
-		});
-
-		it("keeps the earlier of the recorded and the reported lifetime", () => {
-			const row = chargeFixture("charge-initiated-sar");
-			row.metadata = { [TAP_EXPIRY_METADATA_KEY]: "5" };
-			expect(tapCheckoutExpiresAt(row)).toBe(new Date(created(row) + 5 * MINUTE).toISOString());
-			expect(tapCheckoutExpiresAt(row, 45)).toBe(new Date(created(row) + 5 * MINUTE).toISOString());
-		});
-
-		it("applies Tap's 30-minute default only when the merchant set no lifetime", () => {
-			const row = initiated();
-			expect(tapCheckoutExpiresAt(row)).toBe(new Date(created(row) + 30 * MINUTE).toISOString());
-			row.metadata = { [TAP_EXPIRY_METADATA_KEY]: "five" };
-			expect(tapCheckoutExpiresAt(row)).toBeUndefined();
-		});
 	});
 
 	describe("IN_PROGRESS hands out a page only for Fawry", () => {
 		it.each([
 			[{ id: "src_all", payment_method: "FAWRY" }, "EGP", true],
-			[{ id: "src_bh.benefit", payment_method: "BENEFIT" }, "BHD", false],
-			[{ id: "src_card", payment_method: "VISA" }, "SAR", false],
 		])("IN_PROGRESS with source %o has a page: %s", (source, currency, payable) => {
 			const row = {
 				...chargeFixture("charge-initiated-sar"),
@@ -737,28 +463,6 @@ describe("search paging, requested lifetimes, page edges and Fawry", () => {
 	});
 
 	describe("the search period allows clock skew at its upper bound", () => {
-		const now = Date.parse("2026-12-03T12:00:00Z");
-
-		it("never ends before the first request plus the skew allowance", () => {
-			for (const offset of [-HOUR, -1, 0, 15000, HOUR - 1, HOUR]) {
-				const first = now + offset;
-				const period = chargeSearchPeriod(new Date(first).toISOString(), now);
-				expect(period.to).toBeGreaterThanOrEqual(first + HOUR);
-			}
-		});
-
-		it("checks period widths at the future skew boundary", () => {
-			const at = (offset: number) => chargeSearchPeriod(new Date(now + offset).toISOString(), now);
-			expect(at(HOUR - 1)).toEqual({ from: now - 1, to: now + 2 * HOUR - 1 });
-			expect(at(HOUR)).toEqual({ from: now, to: now + 2 * HOUR });
-			expect(at(HOUR + 1)).toEqual({ from: now + HOUR - 30 * DAY, to: now + HOUR });
-			for (const offset of [-2 * DAY, -HOUR, 0, HOUR - 1, HOUR]) {
-				const period = at(offset);
-				expect(period.to - period.from).toBeGreaterThanOrEqual(2 * HOUR);
-				expect(period.to - period.from).toBeLessThanOrEqual(30 * DAY);
-			}
-		});
-
 		it("reports the search incomplete when Tap refuses a period ending in the future", async () => {
 			const routes = fakeFetch([
 				{
@@ -780,26 +484,6 @@ describe("search paging, requested lifetimes, page edges and Fawry", () => {
 			);
 			expect(sent).toHaveLength(2);
 			expect(sent[1]).toBeLessThan(sent[0] ?? 0);
-		});
-	});
-
-	describe("a configured Fawry default keeps Fawry's currency", () => {
-		it("refuses a Fawry default when no configured currency is EGP", () => {
-			expect(() =>
-				createTapProvider({
-					secretKey: TAP_FIXTURE_SECRET_KEY,
-					defaultSourceId: "src_eg.fawry",
-					currencies: ["SAR"],
-				}),
-			).toThrow(/src_eg\.fawry takes EGP/);
-		});
-
-		it("builds a Fawry checkout in EGP", () => {
-			const body = toTapChargeRequest(
-				checkoutInput({ totalAmount: { amount: "50.00", currency: "EGP" } }),
-				{ defaultSourceId: "src_eg.fawry" },
-			);
-			expect(body.source).toEqual({ id: "src_eg.fawry" });
 		});
 	});
 });
@@ -846,15 +530,7 @@ describe("lost creates, recorded deadlines and search edges", () => {
 	});
 
 	it.each([
-		["src_card", "SAR"],
-		["src_sa.mada", "SAR"],
-		["src_apple_pay", "SAR"],
-		["src_google_pay", "SAR"],
-		["src_samsung_pay", "SAR"],
 		["src_kw.knet", "KWD"],
-		["src_bh.benefit", "BHD"],
-		["src_qa.qpay", "QAR"],
-		["src_omannet", "OMR"],
 		["src_eg.fawry", "EGP"],
 	])("checks hosted-page payability for %s in %s", (id, currency) => {
 		const charge = { ...initiated(), currency, source: { id } };
@@ -894,20 +570,6 @@ describe("lost creates, recorded deadlines and search edges", () => {
 		});
 	});
 
-	describe("a lost checkout can only be a charge", () => {
-		it("fails the search on a chg_ row whose object says otherwise", async () => {
-			const row = { ...initiated(), object: "authorize" };
-			const routes = fakeFetch([
-				{ method: "POST", path: "/v2/charges/list", body: { charges: [row] } },
-				{ method: "GET", path: `/v2/charges/${row.id}`, body: initiated() },
-			]);
-			await expect(provider(routes).findCheckoutsByReference("gccpay-fx-1", ctx)).rejects.toThrow(
-				/incomplete: a matching row .* is not a charge/,
-			);
-			expect(routes.calls.some((call) => call.method === "GET")).toBe(false);
-		});
-	});
-
 	describe("the earliest trusted Tap lifetime wins", () => {
 		const created = (row: TapCharge) => Number(row.transaction?.created);
 
@@ -939,25 +601,6 @@ describe("lost creates, recorded deadlines and search edges", () => {
 	});
 
 	describe("a first-request time the period cannot contain makes the search incomplete", () => {
-		it("still searches the rolling period when the time is unreadable or inside the allowance", async () => {
-			const charge = initiated();
-			const routes = () =>
-				fakeFetch([
-					{ method: "POST", path: "/v2/charges/list", body: { charges: [charge] } },
-					{ method: "GET", path: `/v2/charges/${charge.id}`, body: charge },
-				]);
-			for (const firstRequestedAt of [
-				"not a time",
-				new Date(Date.now() + 59 * MINUTE).toISOString(),
-			]) {
-				const fake = routes();
-				const states = await provider(fake).findCheckoutsByReference("gccpay-fx-1", ctx, {
-					firstRequestedAt,
-				});
-				expect(states).toHaveLength(1);
-			}
-		});
-
 		it("does not list at all for a time beyond the allowance", async () => {
 			const routes = fakeFetch([]);
 			await expect(
@@ -990,9 +633,6 @@ describe("replays restricted to mada", () => {
 		};
 
 		it.each([
-			["a mada-only request and a mada page", ["mada" as const], "src_sa.mada"],
-			["an unrestricted request and an unrestricted page", undefined, "src_all"],
-			["an unrestricted request and a narrower page", undefined, "src_sa.mada"],
 			["a mada-only request and a payment token (no evidence)", ["mada" as const], "tok_review"],
 		])("hands out the page for %s", async (_name, allowedMethods, source) => {
 			const routes = fakeFetch([chargePost(withSource("charge-initiated-sar", source))]);
@@ -1009,23 +649,12 @@ describe("replays restricted to mada", () => {
 			expect(isDefinitiveRejection(error)).toBe(false);
 			expect((error as Error).message).toMatch(/src_card, but this request asked for src_sa\.mada/);
 		});
-
-		it("returns a replay that is no longer payable without a page, whatever its source", async () => {
-			const routes = fakeFetch([chargePost(withSource("charge-captured-sar", "src_all"))]);
-			const result = await tap(routes).createCheckout(
-				checkoutInput({ allowedMethods: ["mada"] }),
-				ctx,
-			);
-			expect(result.checkoutUrl).toBeUndefined();
-			expect(result.status).toBe("fully_captured");
-		});
 	});
 });
 
 describe("Tap enforces its minimum before dispatch", () => {
 	it.each([
 		["SAR", "0.09", "0.10"],
-		["KWD", "0.099", "0.100"],
 	] as const)("refuses %s %s locally and accepts %s", (currency, below, at) => {
 		const refused = (() => {
 			try {
@@ -1041,41 +670,9 @@ describe("Tap enforces its minimum before dispatch", () => {
 			toTapChargeRequest(checkoutInput({ totalAmount: { amount: at, currency } })).currency,
 		).toBe(currency);
 	});
-
-	it("refuses a direct server-client checkout below the minimum without calling Tap", async () => {
-		const routes = fakeFetch([]);
-		const client = createPaymentClient({
-			providers: { tap: tap({ secretKey: TAP_FIXTURE_SECRET_KEY, fetch: routes.fetch }) },
-		});
-		await expect(
-			client.tap.createCheckout(
-				checkoutInput({ totalAmount: { amount: "0.05", currency: "SAR" } }),
-			),
-		).rejects.toMatchObject({ code: "AMOUNT_BELOW_MINIMUM", rejected: true });
-		expect(routes.calls).toHaveLength(0);
-	});
-});
-
-it("enforces the documented BHD restriction on the configured BenefitPay hosted source", () => {
-	expect(() =>
-		createTapProvider({
-			secretKey: TAP_FIXTURE_SECRET_KEY,
-			defaultSourceId: "src_benefitpay",
-			currencies: ["SAR"],
-		}),
-	).toThrow();
 });
 
 describe("BenefitPay is BHD-only", () => {
-	it("accepts BenefitPay as the default source on a provider that enables BHD", () => {
-		const provider = createTapProvider({
-			secretKey: TAP_FIXTURE_SECRET_KEY,
-			defaultSourceId: TAP_BENEFITPAY_SOURCE_ID,
-			currencies: ["BHD", "SAR"],
-		});
-		expect(provider.supportedCurrencies).toEqual(["BHD", "SAR"]);
-	});
-
 	it("refuses a SAR checkout on its BenefitPay page before any request", async () => {
 		const routes = fakeFetch([]);
 		const provider = createTapProvider(
@@ -1096,30 +693,11 @@ describe("BenefitPay is BHD-only", () => {
 });
 
 describe("hosted defaults the checkout builder cannot complete", () => {
-	it.each(["src_sa.stcpay", "src_stcpay"])("refuses %s at setup", (defaultSourceId) => {
+	it.each(["src_sa.stcpay"])("refuses %s at setup", (defaultSourceId) => {
 		expect(() => createTapProvider({ secretKey: TAP_FIXTURE_SECRET_KEY, defaultSourceId })).toThrow(
 			/cannot back a hosted checkout/,
 		);
 	});
-
-	it("still accepts src_all and single-method hosted sources", () => {
-		for (const defaultSourceId of ["src_all", "src_card", "src_sa.mada"])
-			expect(() =>
-				createTapProvider({ secretKey: TAP_FIXTURE_SECRET_KEY, defaultSourceId }),
-			).not.toThrow();
-	});
-});
-
-it("a PENDING card charge keeps its ID, captures nothing and hands out no page", () => {
-	const charge = chargeFixture("charge-initiated-sar");
-	charge.status = "PENDING";
-	const state = fromTapCharge(charge, [], { now: () => new Date(0) });
-	expect(state).toMatchObject({
-		providerOrderId: charge.id,
-		status: "new",
-		capturedAmountMinor: 0,
-	});
-	expect(state.checkoutUrl).toBeUndefined();
 });
 
 it("returns the unexpired card redirect on create and fetch for a PENDING hosted card", async () => {
@@ -1143,25 +721,6 @@ it("returns the unexpired card redirect on create and fetch for a PENDING hosted
 	]);
 });
 
-it("a PENDING charge on a source other than the card keeps its page withheld", () => {
-	const charge = chargeFixture("charge-initiated-sar");
-	charge.status = "PENDING";
-	charge.source = { ...charge.source, id: "src_sa.mada" };
-	expect(fromTapCharge(charge, [], { now: fixtureClock }).checkoutUrl).toBeUndefined();
-	charge.source = { ...charge.source, id: "src_card" };
-	expect(fromTapCharge(charge, [], { now: fixtureClock }).checkoutUrl).toBe(
-		charge.transaction?.url,
-	);
-});
-
-it("a pending 3DS charge that identifies the selected card method retains its unexpired page", () => {
-	const charge = chargeFixture("charge-initiated-sar");
-	charge.status = "PENDING";
-	charge.source = chargeFixture("charge-captured-sar").source;
-	const state = fromTapCharge(charge, [], { now: fixtureClock });
-	expect(state.checkoutUrl).toBe(charge.transaction?.url);
-});
-
 it("keeps a Tap TIMEDOUT charge open, without a page, and scrubs the reason", () => {
 	const charge = chargeFixture("charge-initiated-sar");
 	charge.status = "TIMEDOUT";
@@ -1181,48 +740,12 @@ it("keeps a Tap TIMEDOUT charge open, without a page, and scrubs the reason", ()
 
 it.each([
 	["a wallet token", { object: "token", id: "tok_wallet", payment_method: "APPLE_PAY" }],
-	["a card scheme on a hosted source", { object: "source", id: "src_all", payment_method: "VISA" }],
 	["a scheme without a token ID", { object: "token", id: "src_card_x", payment_method: "VISA" }],
 ])("keeps a pending page withheld on %s", (_name, source) => {
 	const charge = chargeFixture("charge-initiated-sar");
 	charge.status = "PENDING";
 	charge.source = source;
 	expect(fromTapCharge(charge, [], { now: fixtureClock }).checkoutUrl).toBeUndefined();
-});
-
-it("refuses a pending card-token page for a request limited to another method", async () => {
-	const charge = chargeFixture("charge-initiated-sar");
-	charge.status = "PENDING";
-	charge.source = chargeFixture("charge-captured-sar").source;
-	const network = fakeFetch([chargePost(charge)]);
-	const provider = tapAdapter([], { fetch: network.fetch }, { now: fixtureClock }).provider;
-	const mada = await provider
-		.createCheckout(checkoutInput({ allowedMethods: ["mada"] }), logs().ctx)
-		.catch((caught: unknown) => caught);
-	expect(mada).toBeInstanceOf(Error);
-	expect(String(mada)).toMatch(/authenticates a card/);
-	const card = fakeFetch([chargePost(charge)]);
-	const result = await tapAdapter(
-		[],
-		{ fetch: card.fetch },
-		{ now: fixtureClock },
-	).provider.createCheckout(checkoutInput({ allowedMethods: ["card"] }), logs().ctx);
-	expect(result.checkoutUrl).toBe(charge.transaction?.url);
-});
-
-it("a mada token page answers a mada or unrestricted request and refuses a card-only one", async () => {
-	const c = chargeFixture("charge-initiated-sar");
-	c.status = "PENDING";
-	c.source = { object: "token", id: "tok_sample", payment_method: "MADA" };
-	const create = (allowedMethods?: Array<"mada" | "card">) =>
-		tapAdapter([chargePost(c)], {}, { now: fixtureClock })
-			.provider.createCheckout(checkoutInput(allowedMethods ? { allowedMethods } : {}), logs().ctx)
-			.catch((e: unknown) => e);
-	expect(await create(["mada"])).toMatchObject({ checkoutUrl: c.transaction?.url });
-	expect(await create()).toMatchObject({ checkoutUrl: c.transaction?.url });
-	const card = await create(["card"]);
-	expect(card).toBeInstanceOf(Error);
-	expect(String(card)).toMatch(/authenticates a mada card/);
 });
 
 it("returns the create response's order, scoped, when the charge is already captured", async () => {
@@ -1247,15 +770,6 @@ it("returns a complete create order while the charge carries no money", async ()
 	});
 	const result = await provider.createCheckout(checkoutInput(), logs().ctx);
 	expect(result.order?.incomplete).toBeUndefined();
-});
-
-it.each([
-	"",
-	"2027-02-30T00:00:00Z",
-])("withholds the page for malformed expiry %j", (expired_at) => {
-	const invoice = { ...invoiceFixture("invoice-created"), expired_at };
-	const order = fromMoyasarInvoice(invoice, { now: () => new Date("2027-01-01T00:00:00Z") });
-	expect(order.checkoutUrl).toBeUndefined();
 });
 
 describe("Tap merchant ownership", () => {

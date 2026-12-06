@@ -1,11 +1,5 @@
 import type { MockCtx } from "./mocks";
 
-export interface MockedEndpoint<TResult = unknown> {
-	path: string;
-	config: unknown;
-	handler: (ctx: MockCtx) => Promise<TResult>;
-}
-
 export class MockAPIError extends Error {
 	public readonly code: string;
 	public readonly data: { message?: string } | undefined;

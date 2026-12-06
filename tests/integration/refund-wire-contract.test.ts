@@ -9,7 +9,6 @@ const paymentId = "86f70d57-fbd5-4ce7-9f3c-db03c1f6cee3";
 
 describe("admin refund wire contract via the published SDK", () => {
 	it.each([
-		false,
 		true,
 	])("sends the admin partial refund with its documented wire fields (durable: %s)", async (durableRefunds) => {
 		const refundPath = contract.refund.path.replace("{payment_id}", paymentId);

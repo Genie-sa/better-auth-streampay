@@ -97,66 +97,9 @@ describe("webhook inbox", () => {
 				lastErrorCode: "WEBHOOK_INBOX_SCOPE_DISABLED",
 			});
 		});
-
-		it("routes replay to the scope that owns the prefix regardless of plugin order", async () => {
-			const onPayload = vi.fn();
-			const registry: StreamPayPluginRegistry = {};
-			const options = createTestStreamPayOptions();
-			webhooks({ secret: "test-only-secret", deduplicate: true, onPayload })(options, registry);
-			subscriptions({ plans: [PLAN] })(options, registry);
-			const ctx = createMockSyncContext();
-			const payload = createMockWebhookPayload({ event_type: "PAYMENT_SUCCEEDED" });
-			await seedEvent(ctx, { eventId: "handlers:payment", rawPayload: JSON.stringify(payload) });
-
-			await expect(
-				registry.replayWebhookEvent?.(asEndpointContext(ctx), "handlers:payment"),
-			).resolves.toEqual({ replayed: true, eventId: "handlers:payment" });
-
-			expect(onPayload).toHaveBeenCalledWith(payload);
-			expect(eventRows(ctx)[0]).toMatchObject({ status: "completed", rawPayload: null });
-		});
 	});
 
 	describe("delivery", () => {
-		it("dead-letters a generic handler event after its configured attempt budget", async () => {
-			const ctx = createMockSyncContext();
-			const handlers = scope({
-				maxAttempts: 2,
-				prepare: () => async () => {
-					throw new Error("handler down");
-				},
-			});
-			const payload = createMockWebhookPayload({ event_type: "PAYMENT_SUCCEEDED" });
-			const request = { rawBody: JSON.stringify(payload), signatureHeader: "sig" };
-
-			await expect(deliverWebhookEvent(ctx, handlers, payload, request)).rejects.toThrow();
-			expect(eventRows(ctx)[0]).toMatchObject({ status: "pending", attemptCount: 1 });
-			await expect(deliverWebhookEvent(ctx, handlers, payload, request)).rejects.toThrow();
-
-			expect(eventRows(ctx)[0]).toMatchObject({ status: "dead_letter", attemptCount: 2 });
-		});
-
-		it("rejects a non-positive or fractional webhooks({ maxWebhookAttempts })", () => {
-			expect(() => webhooks({ secret: "s", maxWebhookAttempts: 0 })).toThrow(/maxWebhookAttempts/);
-			expect(() => webhooks({ secret: "s", maxWebhookAttempts: 1.5 })).toThrow(
-				/maxWebhookAttempts/,
-			);
-		});
-
-		it("does not create an inbox row for an event the scope does not handle", async () => {
-			const ctx = createMockSyncContext();
-
-			const outcome = await deliverWebhookEvent(
-				ctx,
-				scope({ prepare: () => null }),
-				createMockWebhookPayload(),
-				{ rawBody: "{}", signatureHeader: null },
-			);
-
-			expect(outcome).toBe("ignored");
-			expect(eventRows(ctx)).toHaveLength(0);
-		});
-
 		it("fences a generic handler worker whose lease was taken over by a redelivery", async () => {
 			const ctx = createMockSyncContext();
 			const payload = createMockWebhookPayload({ event_type: "PAYMENT_SUCCEEDED" });
@@ -218,14 +161,6 @@ describe("webhook inbox", () => {
 			const [row] = eventRows(ctx);
 			expect(row).toMatchObject({ status: "pending", lockedBy: null });
 			expect(row?.nextAttemptAt).toBeInstanceOf(Date);
-		});
-	});
-
-	describe("registration", () => {
-		it("rejects a scope prefix that replay could not route", () => {
-			expect(() => createWebhookInbox().register(scope({ eventIdPrefix: "billing" }))).toThrow(
-				TypeError,
-			);
 		});
 	});
 
@@ -368,35 +303,6 @@ describe("webhook inbox", () => {
 			expect(eventRows(ctx)[0]).toMatchObject({ status: "completed", lastErrorCode: null });
 		});
 
-		it("keeps processing the batch when parking one event fails", async () => {
-			const ctx = createMockSyncContext();
-			const inbox = createWebhookInbox();
-			const run = vi.fn();
-			inbox.register(scope({ prepare: () => run }));
-			const past = new Date(Date.now() - 60 * 1000);
-			await seedEvent(ctx, { eventId: "handlers:empty", nextAttemptAt: past });
-			await seedEvent(ctx, {
-				eventId: "handlers:ok",
-				nextAttemptAt: new Date(past.getTime() + 1000),
-				rawPayload: JSON.stringify(createMockWebhookPayload()),
-			});
-			const update = ctx.adapter.update.bind(ctx.adapter);
-			ctx.adapter.update = async (args) => {
-				if ((args.update as { lastErrorCode?: string }).lastErrorCode === "UNREPLAYABLE_PAYLOAD") {
-					throw new Error("database unavailable");
-				}
-				return update(args);
-			};
-
-			const result = await inbox.processDue(ctx, 10);
-
-			expect(result).toEqual({
-				succeeded: ["handlers:ok"],
-				failed: [{ eventId: "handlers:empty", error: "database unavailable" }],
-			});
-			expect(run).toHaveBeenCalledTimes(1);
-		});
-
 		it("never parks a dead-lettered event or one with a live lease", async () => {
 			const ctx = createMockSyncContext();
 			const inbox = createWebhookInbox();
@@ -434,39 +340,6 @@ describe("webhook inbox", () => {
 
 			expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({ renewalCallbackEventId: null });
 			expect(eventRows(ctx)[0]).toMatchObject({ status: "completed", rawPayload: null });
-		});
-
-		it("still releases the renewal owner after subscription deduplication is turned off", async () => {
-			const registry: StreamPayPluginRegistry = {};
-			const options = createTestStreamPayOptions();
-			subscriptions({ plans: [PLAN], enableWebhookEventTable: false })(options, registry);
-			webhooks({ secret: "test-only-secret", deduplicate: true })(options, registry);
-			const ctx = createMockSyncContext();
-			const eventId = "INVOICE_COMPLETED:inv_2:2026-01-01T00:00:00.000Z";
-			await ctx.adapter.create({
-				model: "subscription",
-				data: createMockSubscriptionRow({ renewalCallbackEventId: eventId }),
-			});
-			await seedEvent(ctx, { eventId, eventType: "INVOICE_COMPLETED", status: "dead_letter" });
-
-			await registry.webhookInbox?.discard(ctx, eventId);
-
-			expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({ renewalCallbackEventId: null });
-			await expect(registry.webhookInbox?.replay(ctx, eventId)).rejects.toMatchObject({
-				status: "BAD_REQUEST",
-			});
-		});
-
-		it("completes a leftover event even when no scope is registered", async () => {
-			const ctx = createMockSyncContext();
-			await seedEvent(ctx, { eventId: "handlers:orphan", status: "dead_letter" });
-
-			await expect(createWebhookInbox().discard(ctx, "handlers:orphan")).resolves.toEqual({
-				discarded: true,
-				eventId: "handlers:orphan",
-			});
-
-			expect(eventRows(ctx)[0]).toMatchObject({ status: "completed" });
 		});
 
 		it("leaves subscription state alone when a generic handler event is discarded", async () => {

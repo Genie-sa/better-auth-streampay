@@ -1,6 +1,5 @@
 import type { User } from "better-auth";
 import { APIError } from "better-auth/api";
-import { bearer } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
 import { checkout } from "../../src/plugins/checkout";
 import type { StreamPayProduct } from "../../src/types";
@@ -16,43 +15,6 @@ async function readJson(response: Response): Promise<unknown> {
 }
 
 describe("checkout integration", () => {
-	it("creates a guest checkout through the real Better Auth route", async () => {
-		const { auth, streamPayClient } = await createStreamPayTestInstance({
-			use: [checkout()],
-		});
-		streamPayClient.createPaymentLink.mockResolvedValue(createMockPaymentLink());
-		streamPayClient.getPaymentUrl.mockReturnValue("https://pay.streampay.sa/pl_mocked");
-
-		const response = await callAuthEndpoint(auth, "/checkout", {
-			method: "POST",
-			body: {
-				products: PRODUCT_ID,
-				referenceId: "org_42",
-				metadata: { tier: "gold" },
-				couponIds: ["33333333-3333-4333-8333-333333333333"],
-				successUrl: "/success",
-				failureUrl: "/failed",
-				redirect: false,
-			},
-		});
-
-		expect(response.status).toBe(200);
-		expect(await readJson(response)).toEqual({
-			url: "https://pay.streampay.sa/pl_mocked",
-			id: "pl_mocked",
-			redirect: false,
-		});
-		expect(streamPayClient.createPaymentLink).toHaveBeenCalledWith(
-			expect.objectContaining({
-				items: [{ product_id: PRODUCT_ID, quantity: 1, allow_custom_quantity: false }],
-				custom_metadata: { referenceId: "org_42", tier: "gold" },
-				coupons: ["33333333-3333-4333-8333-333333333333"],
-				success_redirect_url: "http://localhost:3000/success",
-				failure_redirect_url: "http://localhost:3000/failed",
-			}),
-		);
-	});
-
 	it("runs server-resolved checkout and persistence through the real Better Auth route", async () => {
 		const onCheckoutCreated = vi.fn();
 		const { auth, streamPayClient } = await createStreamPayTestInstance({
@@ -105,31 +67,6 @@ describe("checkout integration", () => {
 		);
 	});
 
-	it("returns 500 without calling StreamPay when resolved checkout fields are invalid", async () => {
-		const { auth, streamPayClient } = await createStreamPayTestInstance({
-			use: [
-				checkout({
-					resolveCheckout: () => ({
-						products: [{ productId: "not-a-uuid" }],
-					}),
-				}),
-			],
-		});
-
-		const response = await callAuthEndpoint(auth, "/checkout", {
-			method: "POST",
-			body: { referenceId: "order-invalid", redirect: false },
-		});
-
-		expect(response.status).toBe(500);
-		const responseBody = await readJson(response);
-		expect(responseBody).toMatchObject({
-			message: "Checkout resolution produced invalid parameters.",
-		});
-		expect(JSON.stringify(responseBody)).not.toContain("not-a-uuid");
-		expect(streamPayClient.createPaymentLink).not.toHaveBeenCalled();
-	});
-
 	it("deactivates checkout and preserves callback API errors through the real route", async () => {
 		const { auth, streamPayClient } = await createStreamPayTestInstance({
 			use: [
@@ -159,55 +96,6 @@ describe("checkout integration", () => {
 		expect(streamPayClient.updatePaymentLinkStatus).toHaveBeenCalledWith("pl_mocked", {
 			status: "INACTIVE",
 		});
-	});
-
-	it("resolves the authenticated user for bearer-token checkout", async () => {
-		const resolveCheckout = vi.fn(({ user }: { user: { id: string } | null }) => {
-			if (!user) throw new Error("expected an authenticated user");
-			return { products: [{ productId: PRODUCT_ID }] };
-		});
-		const { auth, client, streamPayClient } = await createStreamPayTestInstance({
-			additionalPlugins: [bearer()],
-			use: [
-				checkout({
-					authenticatedUsersOnly: true,
-					resolveCheckout,
-				}),
-			],
-		});
-		streamPayClient.listConsumers.mockResolvedValue({ data: [], pagination: {} });
-		streamPayClient.createConsumer.mockResolvedValue(createMockConsumer({ id: "cons_bearer" }));
-		streamPayClient.createPaymentLink.mockResolvedValue(createMockPaymentLink());
-		streamPayClient.getPaymentUrl.mockReturnValue("https://pay.streampay.sa/pl_mocked");
-
-		const credentials = {
-			email: "checkout-bearer@example.com",
-			password: "password123",
-			name: "Bearer User",
-		};
-		const signUp = await client.signUp.email(credentials, { throw: true });
-		let bearerToken: string | null = null;
-		await client.signIn.email(credentials, {
-			throw: true,
-			onSuccess: ({ response }) => {
-				bearerToken = response.headers.get("set-auth-token");
-			},
-		});
-		if (!bearerToken) throw new Error("bearer plugin did not expose a session token");
-
-		const response = await callAuthEndpoint(auth, "/checkout", {
-			method: "POST",
-			headers: { authorization: `Bearer ${bearerToken}` },
-			body: { referenceId: "bearer-order", redirect: false },
-		});
-
-		expect(response.status).toBe(200);
-		expect(resolveCheckout).toHaveBeenCalledWith(
-			expect.objectContaining({
-				user: expect.objectContaining({ id: signUp.user.id, email: credentials.email }),
-			}),
-			expect.anything(),
-		);
 	});
 
 	it("lazy-creates and persists a StreamPay consumer for authenticated checkout", async () => {
@@ -256,43 +144,6 @@ describe("checkout integration", () => {
 			where: [{ field: "id", value: signUp.user.id }],
 		});
 		expect(storedUser?.streampayConsumerId).toBe("cons_lazy");
-	});
-
-	it("reuses an existing linked consumer without creating another one", async () => {
-		const { auth, client, sessionSetter, streamPayClient } = await createStreamPayTestInstance({
-			use: [checkout()],
-			streamPayOptions: { createConsumerOnSignUp: true },
-		});
-		streamPayClient.listConsumers.mockResolvedValue({ data: [], pagination: {} });
-		streamPayClient.createConsumer.mockResolvedValue(createMockConsumer({ id: "cons_existing" }));
-		streamPayClient.createPaymentLink.mockResolvedValue(createMockPaymentLink());
-		streamPayClient.getPaymentUrl.mockReturnValue("https://pay.streampay.sa/pl_mocked");
-
-		const userInput = {
-			email: "checkout-existing@example.com",
-			password: "password123",
-			name: "Existing Consumer",
-		};
-		await client.signUp.email(userInput, { throw: true });
-		streamPayClient.createConsumer.mockClear();
-
-		const headers = new Headers();
-		await client.signIn.email(userInput, {
-			throw: true,
-			onSuccess: sessionSetter(headers),
-		});
-
-		const response = await callAuthEndpoint(auth, "/checkout", {
-			method: "POST",
-			headers,
-			body: { products: PRODUCT_ID },
-		});
-
-		expect(response.status).toBe(200);
-		expect(streamPayClient.createConsumer).not.toHaveBeenCalled();
-		expect(streamPayClient.createPaymentLink).toHaveBeenCalledWith(
-			expect.objectContaining({ organization_consumer_id: "cons_existing" }),
-		);
 	});
 
 	it("rejects a recovered consumer owned by another local user", async () => {

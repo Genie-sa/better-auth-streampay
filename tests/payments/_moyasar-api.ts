@@ -273,8 +273,6 @@ export function moyasarApi(options: MoyasarApiOptions = {}) {
 	});
 }
 
-export type MoyasarApi = ReturnType<typeof moyasarApi>;
-
 export interface MoyasarOrderOptions extends MoyasarApiOptions {
 	/** Default 1000. */
 	amountMinor?: number;

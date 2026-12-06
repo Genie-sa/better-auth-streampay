@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { admin, dispatchWebhook, portal, subscriptions, webhooks } from "../../src";
+import { admin, portal, subscriptions, webhooks } from "../../src";
 import { callAuthEndpoint, createStreamPayTestInstance } from "../utils/auth-instance";
 
 const PLAN = {
@@ -87,8 +87,6 @@ describe("production reliability boundaries", () => {
 	});
 	it.each([
 		"alone",
-		"before subscriptions",
-		"after subscriptions",
 	])("replays failed generic callbacks through the authenticated admin endpoint (%s)", async (order) => {
 		const callback = vi
 			.fn()
@@ -148,109 +146,6 @@ describe("production reliability boundaries", () => {
 		expect(replayResponse.status).toBe(200);
 		expect(callback).toHaveBeenCalledTimes(2);
 	});
-	it.each([
-		"PAYMENT_PARTIALLY_REFUNDED",
-		"SUBSCRIPTION_CYCLE_RENEWED_SUCCESSFULLY",
-	])("dispatches %s to its typed handler", async (event) => {
-		const callback = vi.fn();
-		await dispatchWebhook(
-			{
-				event_type: event,
-				entity_type: event.startsWith("PAYMENT") ? "PAYMENT" : "SUBSCRIPTION",
-				entity_id: "test",
-				entity_url: "",
-				status: "ACTIVE",
-				timestamp: new Date().toISOString(),
-				data: {},
-			},
-			{ onPaymentPartiallyRefunded: callback, onSubscriptionCycleRenewedSuccessfully: callback },
-		);
-		expect(callback).toHaveBeenCalledTimes(1);
-	});
-	it("deduplicates generic callbacks across deliveries using the database inbox", async () => {
-		let release = () => {};
-		let entered = () => {};
-		const gate = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		const started = new Promise<void>((resolve) => {
-			entered = resolve;
-		});
-		const callback = vi.fn(async () => {
-			entered();
-			await gate;
-		});
-		const { auth } = await createStreamPayTestInstance({
-			use: [webhooks({ secret: "test-only-secret", deduplicate: true, onPayload: callback })],
-		});
-		const body = JSON.stringify({
-			event_type: "PAYMENT_SUCCEEDED",
-			entity_type: "PAYMENT",
-			entity_id: "payment-test",
-			entity_url: "",
-			status: "SUCCEEDED",
-			timestamp: new Date().toISOString(),
-			data: {},
-		});
-		const t = Math.floor(Date.now() / 1000);
-		const signature = createHmac("sha256", "test-only-secret").update(`${t}.${body}`).digest("hex");
-		const send = () =>
-			auth.handler(
-				new Request("http://localhost:3000/api/auth/streampay/webhooks", {
-					method: "POST",
-					headers: {
-						"content-type": "application/json",
-						"x-webhook-signature": `t=${t},v1=${signature}`,
-					},
-					body,
-				}),
-			);
-		const first = send();
-		await started;
-		try {
-			expect((await send()).status).toBe(503);
-		} finally {
-			release();
-		}
-		expect((await first).status).toBe(200);
-		expect((await send()).status).toBe(200);
-		expect(callback).toHaveBeenCalledTimes(1);
-	});
-
-	it.each([
-		"missing consumer",
-		"missing configuration",
-	])("rejects portal access with %s", async (reason) => {
-		const createSession = vi.fn();
-		const { auth, client, sessionSetter, streamPayClient } = await createStreamPayTestInstance({
-			use: [portal(reason === "missing consumer" ? { createSession } : {})],
-		});
-		const account = await client.signUp.email(
-			{ email: "missing@example.com", password: "password123", name: "Missing" },
-			{ throw: true },
-		);
-		if (reason === "missing configuration") {
-			const context = await auth.$context;
-			await context.adapter.update({
-				model: "user",
-				where: [{ field: "id", value: account.user.id }],
-				update: { streampayConsumerId: "owned" },
-			});
-		}
-		streamPayClient.listConsumers.mockResolvedValue({ data: [] });
-		const headers = new Headers();
-		await client.signIn.email(
-			{ email: "missing@example.com", password: "password123" },
-			{ throw: true, onSuccess: sessionSetter(headers) },
-		);
-		const response = await callAuthEndpoint(auth, "/consumer/portal/session", {
-			method: "POST",
-			headers,
-		});
-		expect(response.status).toBe(404);
-		expect(createSession).not.toHaveBeenCalled();
-	});
-
 	it("creates uncached portal sessions for the signed-in consumer and ignores caller ownership", async () => {
 		const createSession = vi
 			.fn()

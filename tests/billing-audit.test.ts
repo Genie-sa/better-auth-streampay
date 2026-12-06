@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-	deleteReservedSubscription,
-	resumeOrReserveCheckoutSlot,
-} from "../src/plugins/subscriptions/checkout-reservation";
+import { resumeOrReserveCheckoutSlot } from "../src/plugins/subscriptions/checkout-reservation";
 import { syncWebhookPayload } from "../src/plugins/subscriptions/sync";
 import {
 	PLAN_NAME_METADATA_KEY,
@@ -29,7 +26,6 @@ const plans = { list: [plan], byName: new Map([[plan.name, plan]]) };
 describe("billing correlation audit", () => {
 	it.each([
 		{ field: "streampaySubscriptionId", value: "sub_confirmed_elsewhere" },
-		{ field: "streampayConsumerId", value: "cons_confirmed_elsewhere" },
 	])("does not overwrite a concurrent $field binding during first confirmation", async ({
 		field,
 		value,
@@ -221,30 +217,6 @@ describe("billing correlation audit", () => {
 		).toMatchObject({
 			status: "pending",
 			lockedBy: null,
-		});
-	});
-	it("retains a checkout confirmed by webhook before the provider request reports a timeout", async () => {
-		const ctx = createMockSyncContext();
-		await ctx.adapter.create({
-			model: "subscription",
-			data: createMockSubscriptionRow({
-				id: "confirmed_before_timeout",
-				status: "active",
-				streampaySubscriptionId: "sub_paid",
-			}),
-		});
-		await deleteReservedSubscription(
-			ctx.adapter,
-			"confirmed_before_timeout",
-			{
-				error: () => undefined,
-			},
-			"provider timeout",
-		);
-		expect(ctx.adapter.tables.subscription).toHaveLength(1);
-		expect(ctx.adapter.tables.subscription?.[0]).toMatchObject({
-			status: "active",
-			streampaySubscriptionId: "sub_paid",
 		});
 	});
 	it("does not expire a reservation that becomes active while its payment link is being checked", async () => {

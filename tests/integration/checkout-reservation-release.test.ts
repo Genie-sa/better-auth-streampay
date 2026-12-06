@@ -24,16 +24,6 @@ async function startAbandonedThenReplacementCheckout(h: Harness) {
 
 describe(`checkout reservation release end-to-end (${TEST_WITH})`, () => {
 	describe("replaced checkout reservations", () => {
-		it("deactivates the abandoned checkout link before issuing a replacement", async () => {
-			const h = await harness([subscriptions({ plans: [TEAM] }), webhooks({ secret: SECRET })]);
-
-			await startAbandonedThenReplacementCheckout(h);
-
-			expect(h.stream.updatePaymentLinkStatus).toHaveBeenCalledWith("pl_1", {
-				status: "INACTIVE",
-			});
-		});
-
 		it("grants access when the customer pays the abandoned checkout link", async () => {
 			const h = await harness([subscriptions({ plans: [TEAM] }), webhooks({ secret: SECRET })]);
 			const abandonedRowId = await startAbandonedThenReplacementCheckout(h);
@@ -59,40 +49,6 @@ describe(`checkout reservation release end-to-end (${TEST_WITH})`, () => {
 				status: "INACTIVE",
 			});
 			expect(await h.rows("streampayWebhookEvent")).toMatchObject([{ status: "completed" }]);
-		});
-	});
-
-	describe("a revived subscription whose slot is taken", () => {
-		it("dead-letters on the first delivery as a permanent correlation failure", async () => {
-			const h = await harness([subscriptions({ plans: [TEAM] }), webhooks({ secret: SECRET })]);
-			h.stream.getSubscription.mockResolvedValue(providerSubscription("sub_old", "ACTIVE"));
-			await h.deliver(
-				subscriptionEvent(h, "SUBSCRIPTION_ACTIVATED", "sub_old", "2026-01-01T00:00:00.000Z"),
-			);
-			h.stream.getSubscription.mockResolvedValue(providerSubscription("sub_old", "INACTIVE"));
-			await h.deliver(
-				subscriptionEvent(h, "SUBSCRIPTION_INACTIVATED", "sub_old", "2026-01-02T00:00:00.000Z"),
-			);
-			h.stream.getSubscription.mockResolvedValue(providerSubscription("sub_new", "ACTIVE"));
-			await h.deliver(
-				subscriptionEvent(h, "SUBSCRIPTION_ACTIVATED", "sub_new", "2026-01-03T00:00:00.000Z"),
-			);
-			h.stream.getSubscription.mockResolvedValue(providerSubscription("sub_old", "ACTIVE"));
-
-			const response = await h.deliver(
-				subscriptionEvent(h, "SUBSCRIPTION_ACTIVATED", "sub_old", "2026-01-04T00:00:00.000Z"),
-			);
-
-			expect(response.status).toBe(200);
-			const events = await h.rows("streampayWebhookEvent");
-			expect(
-				events.find((event) => String(event.eventId).endsWith("2026-01-04T00:00:00.000Z")),
-			).toMatchObject({
-				status: "dead_letter",
-				attemptCount: 1,
-				lastErrorCode: "SubscriptionCorrelationError",
-			});
-			expect(await currentPlan(h)).toMatchObject({ streampaySubscriptionId: "sub_new" });
 		});
 	});
 

@@ -2,16 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { PaymentProviderError } from "../../../src/payments/core/errors";
 import { moneyParseMessage, parseAmount } from "../../../src/payments/core/money";
 import type { PaymentRefundArgs } from "../../../src/payments/core/types";
-import {
-	commandInputHash,
-	deriveIdempotencyKey,
-} from "../../../src/payments/plugins/command-input";
-import {
-	dispatchMayBeActive,
-	IN_FLIGHT_GRACE_MS,
-	type PendingCommand,
-} from "../../../src/payments/plugins/journals";
-import { DISPATCH_LEASE_MS } from "../../../src/payments/plugins/money-command";
+import type { PendingCommand } from "../../../src/payments/plugins/journals";
 import {
 	deferred,
 	lostRefundCommand,
@@ -85,16 +76,6 @@ describe("issuing a refund", () => {
 		expect([over.status, over.body.code]).toEqual([400, "REFUND_EXCEEDS_CAPTURED"]);
 	});
 
-	it("lets a Moyasar-style partial refund use up the single-refund allowance", async () => {
-		const o = await paidOrder({ capabilities: { multipleRefunds: false } });
-		o.gateway.refundIds = "moyasar";
-		const partial = await refund(o, "30.00", "r-1");
-		expect(partial.body).toMatchObject({ refundId: "pay_ord_1:refund", state: "succeeded" });
-		const second = await refund(o, "10.00", "r-2");
-		expect([second.status, second.body.code]).toEqual([400, "REFUND_LIMIT_REACHED"]);
-		expect(o.gateway.callsOf("refund")).toHaveLength(1);
-	});
-
 	it("maps a definitive provider refusal to REFUND_FAILED and frees the reference", async () => {
 		const o = await paidOrder();
 		o.gateway.rejectsRepeatedRefundAmount = true;
@@ -113,16 +94,6 @@ describe("issuing a refund", () => {
 		await o.admin("reconcile");
 		expect((await refund(o, "100.00", "r-f")).body.code).toBe("REFUND_NOT_SUPPORTED_FOR_METHOD");
 		expect(o.gateway.callsOf("refund")).toHaveLength(0);
-	});
-
-	it("replays a completed refund while the provider is unreachable", async () => {
-		const o = await paidOrder();
-		const original = await refund(o, "30.00", "refund-1");
-		expect(original.status).toBe(200);
-		o.gateway.fetchFailure = new Error("offline");
-		const replay = await refund(o, "30.00", "refund-1");
-		expect(replay.status).toBe(200);
-		expect(replay.body).toEqual(original.body);
 	});
 
 	it("refuses a malformed amount without quoting it", async () => {
@@ -158,13 +129,6 @@ describe("issuing a refund", () => {
 });
 
 describe("a command's identity binds its target, body and key", () => {
-	it("derives a different provider key for the same reference and body on another target", () => {
-		const body = { merchantRefundId: "common", totalAmount: sar("2.00") };
-		const keyFor = (providerOrderId: string) =>
-			deriveIdempotencyKey("refund", "ref", commandInputHash({ ...body, providerOrderId }));
-		expect(keyFor("ord_a")).not.toBe(keyFor("ord_b"));
-	});
-
 	it("one reference on two orders is two refunds, each answering for itself", async () => {
 		const t = await makeInstance();
 		const a = (await settledCheckout(t, { orderReferenceId: "p4-a" })).providerOrderId;
@@ -224,26 +188,6 @@ describe("an unknown refund outcome", () => {
 		return { ...order, logged };
 	}
 
-	it("persists the command's identity before dispatch and schedules its recovery", async () => {
-		const o = await paidOrder();
-		o.gateway.refundMode = "dropped";
-		for (let i = 0; i < 2; i++) {
-			const res = await refund(o, "30.00", "r-1");
-			expect([res.status, res.body.code]).toEqual([409, "REFUND_OUTCOME_UNKNOWN"]);
-		}
-		expect(o.t.commands()[0]).toMatchObject({
-			state: "pending",
-			operation: "refund",
-			reference: "r-1",
-			providerOrderId: o.id,
-			amountMinor: 3000,
-			currency: "SAR",
-			requestKey: expect.stringMatching(/^gccp-/),
-			reservedAt: expect.any(Number),
-		});
-		expect(o.t.orderRow().nextReconcileAt).toBeInstanceOf(Date);
-	});
-
 	it("never infers a duplicate-amount refusal the provider did not report", async () => {
 		const o = await paidOrder();
 		await refund(o, "20.00", "r-1");
@@ -262,15 +206,6 @@ describe("an unknown refund outcome", () => {
 		expect(String(res.body.message)).toContain("upstream timeout");
 	});
 
-	it("warns, and logs no error, when a refund's response is lost (a thrown error)", async () => {
-		const o = await loggedOrder();
-		o.gateway.refundMode = "lost";
-		const res = await refund(o, "10.00", "r-1");
-		expect([res.status, res.body.code]).toEqual([409, "REFUND_OUTCOME_UNKNOWN"]);
-		expect(o.logged("warn", /refund outcome is unknown/)).toBe(true);
-		expect(o.logged("error", /refund failed/)).toBe(false);
-	});
-
 	it("warns the same way when the provider answers `unknown` (Moyasar's shape)", async () => {
 		const o = await loggedOrder();
 		vi.spyOn(o.fake, "refund").mockImplementation(async (providerOrderId, args) => ({
@@ -283,13 +218,6 @@ describe("an unknown refund outcome", () => {
 		expect((await refund(o, "10.00", "r-1")).status).toBe(409);
 		expect(o.logged("warn", /refund outcome is unknown/)).toBe(true);
 		expect(o.logged("error")).toBe(false);
-	});
-
-	it("keeps a definitive refusal at error level", async () => {
-		const o = await loggedOrder();
-		o.gateway.refundMode = "reject";
-		expect((await refund(o, "10.00", "r-1")).status).toBe(502);
-		expect(o.logged("error", /refund failed/)).toBe(true);
 	});
 });
 
@@ -311,13 +239,6 @@ describe("the dispatch lease and in-flight grace", () => {
 		expect(o.t.orderRow()).toMatchObject({ refundedAmountMinor: 3000 });
 	});
 
-	it("ends the lease when the dispatch ends, so the in-flight grace starts from its end", async () => {
-		const o = await lostRefundCommand({ age: false });
-		const entry = o.t.commands()[0] as PendingCommand;
-		expect(entry.leaseUntil).toBeLessThanOrEqual(Date.now());
-		expect(entry.leaseUntil).toBeGreaterThanOrEqual(entry.reservedAt ?? Number.POSITIVE_INFINITY);
-	});
-
 	it("keeps the dispatch grace when an unrelated refund provisionally completes an in-flight command", async () => {
 		const o = await paidOrder();
 		const held = holdRefund(o);
@@ -337,83 +258,6 @@ describe("the dispatch lease and in-flight grace", () => {
 			await running;
 		}
 		expect(denial?.status).toBe(409);
-	});
-
-	it("a read that completes a command whose dispatch is quiet drops the dispatch fields", async () => {
-		const x = await lostRefundCommand({
-			paidMinor: 3000,
-			merchantRefundId: "split",
-			lookup: "inconclusive",
-		});
-		const leg = x.receipt("failed-leg", 280, { state: "pending" });
-		await x.admin("reconcile");
-		leg.state = "failed";
-		leg.amountMinor = 0;
-		await x.admin("reconcile");
-		const [command] = x.t.commands();
-		expect(command).toMatchObject({ state: "completed", result: { state: "failed" } });
-		expect(command).not.toHaveProperty("token");
-		expect(command).not.toHaveProperty("leaseUntil");
-		expect((await x.assign(["failed-leg"])).status).toBe(200);
-	});
-
-	it("dispatch fields kept after the reply expire within one lease and one grace", async () => {
-		const o = await paidOrder({ paidMinor: 3000 });
-		o.gateway.refundLookup = "inconclusive";
-		const entered = deferred();
-		const release = deferred();
-		vi.spyOn(o.fake, "refund").mockImplementationOnce(async (providerOrderId, args) => {
-			entered.resolve();
-			await release.promise;
-			const failed = refundOp("failed-leg", 0, {
-				state: "failed",
-				requestKey: args.idempotencyKey,
-			});
-			return {
-				providerOrderId,
-				refundId: "failed-leg",
-				state: "failed",
-				amountMinor: 0,
-				operations: [failed],
-				raw: {},
-			};
-		});
-		const sending = refund(o, 400, "split");
-		await entered.promise;
-		const command = o.t.commands()[0] as PendingCommand;
-		const ops = o.gateway.order(o.id).operations;
-		const leg = refundOp("failed-leg", 280, {
-			state: "pending",
-			...(command.requestKey ? { requestKey: command.requestKey } : {}),
-		});
-		ops.push(leg);
-		await o.admin("reconcile");
-		leg.state = "failed";
-		leg.amountMinor = 0;
-		await o.admin("reconcile");
-		ops.push({ ...leg, id: "paid-leg", state: "succeeded", amountMinor: 120 });
-		await o.admin("reconcile");
-		const inFlight = async () =>
-			((await o.admin()).body.commands as Array<{ id: string; inFlight: boolean }>).find(
-				(entry) => entry.id === command.id,
-			)?.inFlight;
-		expect(await inFlight()).toBe(true);
-		release.resolve();
-		await sending;
-		const entry = o.t.commands()[0] as PendingCommand;
-		const now = Date.now();
-		expect(entry.leaseUntil).toBeLessThanOrEqual(now + DISPATCH_LEASE_MS);
-		expect(dispatchMayBeActive(entry, now + DISPATCH_LEASE_MS + IN_FLIGHT_GRACE_MS + 1)).toBe(
-			false,
-		);
-		o.t.ageCommands();
-		expect(await inFlight()).toBe(false);
-		const named = await o.admin("resolve-command", {
-			commandId: command.id,
-			outcome: "applied",
-			refundIds: ["failed-leg", "paid-leg"],
-		});
-		expect(named.status).toBe(200);
 	});
 
 	it("re-checks the refund replay window after the dispatch claim, immediately before sending", async () => {

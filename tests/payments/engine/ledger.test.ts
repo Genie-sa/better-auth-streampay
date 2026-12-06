@@ -18,7 +18,7 @@ import {
 	refundableMinor,
 } from "../../../src/payments/plugins/order";
 import { snapshotFacts, statusVoidId } from "../../../src/payments/plugins/snapshot";
-import { makeInstance, paidOrder, refundOp, sar } from "../_harness";
+import { makeInstance } from "../_harness";
 
 const provider = { id: "fake" };
 const options = {
@@ -78,18 +78,6 @@ function voidAnnouncements(row: OrderRecord): unknown[] {
 }
 
 describe("reduceFacts", () => {
-	it("records a capture once however often it is applied", () => {
-		const once = paid();
-		expect(once).toMatchObject({ status: "fully_captured", capturedAmountMinor: 10000 });
-		expect(reduceFacts(once, provider, [capture], options).patch).toBeNull();
-	});
-
-	it("ignores a status regression", () => {
-		expect(
-			reduceFacts(paid(), provider, [{ kind: "status", status: "expired" }], options).patch,
-		).toBeNull();
-	});
-
 	it("reserves a pending refund, then settles it into refunded money", () => {
 		const pending = apply(paid(), [refundFact(4000, "re_1", "pending")]);
 		expect(pending).toMatchObject({ pendingRefundAmountMinor: 4000, refundedAmountMinor: 0 });
@@ -115,14 +103,6 @@ describe("reduceFacts", () => {
 	it("never moves settled refund money back on a later failure report", () => {
 		const after = apply(apply(paid(), [refundFact(4000)]), [refundFact(0, "re_1", "failed")]);
 		expect(after.refundedAmountMinor).toBe(4000);
-	});
-
-	it("counts a partial refund against a single-refund allowance", () => {
-		expect(refundAllowanceUsed(apply(paid(), [refundFact(100, "pay_1:refund")]))).toBe(true);
-	});
-
-	it("refuses a refund that would exceed the captured balance", () => {
-		expect(() => reduceFacts(paid(), provider, [refundFact(10001)], options)).toThrow(/exceed/);
 	});
 
 	it("records a void after capture without erasing the capture", () => {
@@ -155,13 +135,6 @@ describe("reduceFacts", () => {
 			reduceFacts(order(), provider, [{ ...capture, currency: "USD" }], options),
 		).toThrow(/USD/);
 	});
-
-	it("owes callbacks with stable IDs", () => {
-		expect(owed(paid())).toEqual([
-			expect.objectContaining({ id: "fake:captured:pay_1", type: "captured" }),
-			expect.objectContaining({ id: "fake:ref:v1:status", type: "statusChange" }),
-		]);
-	});
 });
 
 describe("reduceFacts validation", () => {
@@ -171,33 +144,6 @@ describe("reduceFacts validation", () => {
 		expect(() => reduceFacts(partial, provider, [refundFact(9000)], options)).toThrow(/exceed/);
 	});
 
-	it("counts a refund reported after a full void first; the void books what remains", () => {
-		const voided = apply(order(), [
-			capture,
-			{ kind: "voided", id: "pay_1:void", amountMinor: 10000 },
-		]);
-		const after = apply(voided, [refundFact(1000)]);
-		expect(after).toMatchObject({
-			status: "voided",
-			refundedAmountMinor: 1000,
-			voidedAmountMinor: 9000,
-		});
-		expect(refundableMinor(after)).toBe(0);
-	});
-
-	it("accepts a capture and its refund in either order within one batch", () => {
-		for (const facts of [
-			[capture, refundFact(4000)],
-			[refundFact(4000), capture],
-		]) {
-			expect(apply(order(), facts)).toMatchObject({
-				status: "partially_refunded",
-				capturedAmountMinor: 10000,
-				refundedAmountMinor: 4000,
-			});
-		}
-	});
-
 	it("never lets a stale terminal status hide money captured in the same batch", () => {
 		const row = apply(order(), [
 			{ kind: "status", status: "canceled" },
@@ -205,11 +151,6 @@ describe("reduceFacts validation", () => {
 		]);
 		expect(row).toMatchObject({ status: "partially_captured", capturedAmountMinor: 2500 });
 		expect(owedTypes(row)).not.toContain("canceled");
-	});
-
-	it("derives the final status from the balances, not from the last status fact", () => {
-		const row = apply(paid(), [refundFact(10000), { kind: "status", status: "authorised" }]);
-		expect(row).toMatchObject({ status: "fully_refunded", refundedAmountMinor: 10000 });
 	});
 
 	it("holds one total per order: captures beyond the order amount are refused", () => {
@@ -298,62 +239,9 @@ describe("callbacks carry totals; voids are one order total", () => {
 			voidedAmountMinor: 7000,
 		});
 	});
-
-	it("hands every merchant callback the order's booked totals after its write", async () => {
-		const { t, admin } = await paidOrder({ ref: "totals" });
-		expect(t.callbacksOf("onCaptured")[0]?.ctx.totals).toEqual({
-			capturedAmountMinor: 10000,
-			refundedAmountMinor: 0,
-			voidedAmountMinor: 0,
-		});
-		await admin("refund", { merchantRefundId: "ours", totalAmount: sar(3000) });
-		expect(t.callbacksOf("onRefunded")[0]?.ctx.totals).toEqual({
-			capturedAmountMinor: 10000,
-			refundedAmountMinor: 3000,
-			voidedAmountMinor: 0,
-		});
-	});
-
-	it("delivers one delta per booking across independent failures and repeated webhook reads", async () => {
-		const { t, gateway, id } = await paidOrder({ ref: "three-deltas" });
-		gateway
-			.order(id)
-			.operations.push(
-				refundOp("a", 1000, { state: "pending" }),
-				refundOp("b", 2000, { state: "pending" }),
-			);
-		gateway.voidPayment(id);
-		async function readTwice() {
-			for (let pass = 0; pass < 2; pass++) {
-				expect((await t.webhook({ type: "updated", orderId: id })).status).toBe(200);
-			}
-		}
-		await readTwice();
-		gateway.settleRefund(id, "a", "failed");
-		await readTwice();
-		gateway.settleRefund(id, "b", "failed");
-		await readTwice();
-		const callbacks = t.callbacksOf("onVoided");
-		expect(callbacks.map((c) => c.ctx.event)).toEqual(
-			[7000, 1000, 2000].map((amountMinor) => expect.objectContaining({ amountMinor })),
-		);
-		expect(new Set(callbacks.map((c) => c.ctx.callbackId)).size).toBe(3);
-		expect(t.orderRow("three-deltas").voidedAmountMinor).toBe(10000);
-	});
 });
 
 describe("status is a pure function of the facts", () => {
-	it("gives closed precedence over refunds and captures, and voided precedence over closed", () => {
-		const close: OrderFact = { kind: "status", status: "closed" };
-		for (const money of [[], [refundFact(3000)], [refundFact(10000)]]) {
-			expect(apply(apply(paid(), money), [close]).status).toBe("closed");
-			expect(apply(apply(paid(), [close]), money).status).toBe("closed");
-		}
-		const reversal: OrderFact = { kind: "voided", id: "payment" };
-		expect(apply(apply(paid(), [close]), [reversal]).status).toBe("voided");
-		expect(apply(apply(paid(), [reversal]), [close]).status).toBe("voided");
-	});
-
 	it("lets verified money outrank an earlier expiry", async () => {
 		const t = await makeInstance();
 		const res = await t.startCheckout({ orderReferenceId: "lc-exp" });

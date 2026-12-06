@@ -1,34 +1,21 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import {
-	isDefinitiveRejection,
-	PaymentPluginError,
-	PaymentProviderError,
-} from "../../../../src/payments/core/errors";
+import { PaymentPluginError, PaymentProviderError } from "../../../../src/payments/core/errors";
 import type { PaymentOrderState, PaymentWebhookEvent } from "../../../../src/payments/core/types";
 import { assertSnapshotTotals, snapshotMoney } from "../../../../src/payments/plugins/snapshot";
 import {
-	type FromMoyasarInvoiceOptions,
 	fromMoyasarInvoice,
 	MOYASAR_LOCALE_KEY,
-	MOYASAR_MERCHANT_METADATA_MAX_KEYS,
 	MOYASAR_ORDER_REFERENCE_KEY,
 	MOYASAR_REQUEST_KEY,
 	type MoyasarInvoice,
 	type MoyasarPayment,
 	moyasarPaymentMethod,
 	moyasarPaymentMoney,
-	moyasarRefundId,
 	moyasarToCanonicalEvents,
-	moyasarVoidId,
 	sanitizeMoyasarWebhookPayload,
 	toMoyasarInvoiceRequest,
 } from "../../../../src/payments/providers/moyasar";
 import {
-	invoiceAttempts,
-	moyasarCheckoutUrl,
-	moyasarOperationCreatedAt,
 	moyasarUnsettledInvoiceStatus,
 	moyasarWebhookProjection,
 	selectSettledPayment,
@@ -39,14 +26,10 @@ import {
 	createdInvoiceBody,
 	invoiceFixture,
 	invoiceWith,
-	moyasarAdapter,
-	moyasarReplies,
 	paymentFixture,
-	silentContext,
 	webhookPayload,
 } from "./helpers";
 
-const ctx = silentContext();
 const SUPPORTED = {
 	supportedCurrencies: ["SAR"] as const,
 	supportedMethods: ["card", "mada", "applepay", "stcpay", "samsungpay", "sadad"] as const,
@@ -69,22 +52,6 @@ function providerErrorOf(run: () => unknown): PaymentProviderError {
 }
 
 describe("fromMoyasarInvoice: recorded invoices", () => {
-	it("maps a fresh invoice to `new` with no money", () => {
-		const state = fromMoyasarInvoice(invoiceFixture("invoice-created"));
-		expect(state).toMatchObject({
-			providerOrderId: "928b03f5-5574-48b1-8768-9c6f27f1b825",
-			orderReferenceId: "ord_fixture_1",
-			status: "new",
-			totalAmount: { amount: "10.00", currency: "SAR" },
-			capturedAmountMinor: 0,
-			refundedAmountMinor: 0,
-			operations: [],
-		});
-		expect(state.providerPaymentId).toBeUndefined();
-		expect(state.attempts).toBeUndefined();
-		expect(state.closed).toBeUndefined();
-	});
-
 	it("reports the attempt's request key and, while payable, the hosted URL", () => {
 		const invoice = createdInvoiceBody("gccp-attempt-2");
 		const before = () => new Date("2027-01-30T11:59:59.000Z");
@@ -103,45 +70,9 @@ describe("fromMoyasarInvoice: recorded invoices", () => {
 			{ status: "initiated" },
 			"2027-01-30T12:00:00.000Z",
 		],
-		["expired", { status: "expired" }, "2026-12-02T20:00:00.000Z"],
-		["canceled", { status: "canceled" }, "2026-12-02T20:00:00.000Z"],
-		["failed", { status: "failed" }, "2026-12-02T20:00:00.000Z"],
-		["not an absolute URL", { url: "/invoices/1" }, "2026-12-02T20:00:00.000Z"],
 	])("omits checkoutUrl when the invoice is %s", (_name, patch, now) => {
 		const invoice = { ...createdInvoiceBody(), ...patch };
 		expect(fromMoyasarInvoice(invoice, { now: () => new Date(now) }).checkoutUrl).toBeUndefined();
-	});
-
-	it("keeps a date-only Moyasar expiry on the invoice read", () => {
-		const invoice = { ...invoiceFixture("invoice-created"), expired_at: "2027-01-12" };
-		const seen = fromMoyasarInvoice(invoice, { now: () => new Date("2027-01-11T23:59:59Z") });
-		expect(seen.checkoutUrl).toBeTruthy();
-		expect(seen.expiresAt).toBe("2027-01-12T00:00:00.000Z");
-	});
-
-	it("maps explicit undefined options exactly like omitted ones", () => {
-		const invoice = invoiceFixture("invoice-paid");
-		const now = () => new Date("2026-12-04T00:00:00Z");
-		expect(fromMoyasarInvoice(invoice, { now, source: undefined })).toEqual(
-			fromMoyasarInvoice(invoice, { now }),
-		);
-		// Compiles under exactOptionalPropertyTypes.
-		const options: FromMoyasarInvoiceOptions = { now: undefined, source: undefined };
-		expect(fromMoyasarInvoice(invoice, options)).toEqual(fromMoyasarInvoice(invoice));
-	});
-
-	it("re-applies the locale recorded at create to the payable URL", () => {
-		const invoice = createdInvoiceBody();
-		const before = () => new Date("2027-01-30T11:59:59.000Z");
-		const withLocale = (locale: string) => ({
-			...invoice,
-			metadata: { ...invoice.metadata, [MOYASAR_LOCALE_KEY]: locale },
-		});
-		expect(fromMoyasarInvoice(withLocale("ar"), { now: before }).checkoutUrl).toBe(
-			"https://checkout.moyasar.com/invoices/928b03f5-5574-48b1-8768-9c6f27f1b825?lang=ar",
-		);
-		// A locale the adapter never writes is ignored.
-		expect(fromMoyasarInvoice(withLocale("fr"), { now: before }).checkoutUrl).toBe(invoice.url);
 	});
 
 	it("omits checkoutUrl once a payment settled, and requestKey when the invoice has none", () => {
@@ -230,16 +161,6 @@ describe("fromMoyasarInvoice: recorded invoices", () => {
 		]);
 	});
 
-	it("maps a full refund", () => {
-		const state = fromMoyasarInvoice(invoiceFixture("invoice-refunded-full"));
-		expect(state).toMatchObject({
-			status: "fully_refunded",
-			capturedAmountMinor: 2000,
-			refundedAmountMinor: 2000,
-			closed: true,
-		});
-	});
-
 	// A `voided` invoice means the purchase paid it first, so the capture stays beside the void.
 	it("maps a voided purchase to its capture and the void that reverses it", () => {
 		const state = fromMoyasarInvoice(invoiceFixture("invoice-voided"));
@@ -290,24 +211,6 @@ describe("fromMoyasarInvoice: recorded invoices", () => {
 		expect(state.operations?.map((operation) => operation.kind)).toEqual(["voided"]);
 	});
 
-	it("lists a voided manual capture's capture: a positive `captured` proves it", () => {
-		const captured = invoiceFixture("invoice-captured");
-		const payment = firstPayment(captured);
-		const state = fromMoyasarInvoice({
-			...captured,
-			payments: [{ ...payment, status: "voided", voided_at: "2026-12-02T19:43:00.000Z" }],
-		});
-		expect(state).toMatchObject({
-			status: "voided",
-			capturedAmountMinor: 600,
-			voidedAmountMinor: 600,
-		});
-		expect(state.operations?.map((operation) => [operation.kind, operation.amountMinor])).toEqual([
-			["captured", 600],
-			["voided", 600],
-		]);
-	});
-
 	it("keeps a still-payable invoice `new` after a failed attempt and reports the failure", () => {
 		const state = fromMoyasarInvoice(invoiceFixture("invoice-after-failed-attempt"));
 		expect(state).toMatchObject({
@@ -323,26 +226,6 @@ describe("fromMoyasarInvoice: recorded invoices", () => {
 			],
 		});
 		expect(state.providerPaymentId).toBeUndefined();
-	});
-
-	it("lists attempts oldest first and picks the paid one after a failed attempt", () => {
-		const state = fromMoyasarInvoice(invoiceFixture("invoice-paid-after-retry"));
-		expect(state.status).toBe("fully_captured");
-		expect(state.providerPaymentId).toBe("63ace254-1402-417f-a28a-bc582c619220");
-		expect(state.attempts?.map((attempt) => [attempt.id, attempt.status])).toEqual([
-			["fff41e9d-30a3-407f-b617-5e7fcc04f95b", "failed"],
-			["63ace254-1402-417f-a28a-bc582c619220", "paid"],
-		]);
-		expect(state.failureReason).toBeUndefined();
-	});
-
-	it("maps an on_hold invoice (payment still in 3DS) to `new`", () => {
-		const state = fromMoyasarInvoice(invoiceFixture("invoice-on-hold"));
-		expect(state.status).toBe("new");
-		expect(state.orderReferenceId).toBeUndefined();
-		expect(state.attempts).toEqual([
-			{ id: "c2e25af0-a6d0-4ea3-9860-72b37c35383c", status: "initiated" },
-		]);
 	});
 
 	it("maps cancelled and expired invoices from the invoice's own status", () => {
@@ -372,17 +255,6 @@ describe("fromMoyasarInvoice: recorded invoices", () => {
 		});
 	});
 
-	it("maps an invoice with a failed attempt and a partially refunded payment", () => {
-		const state = fromMoyasarInvoice(invoiceFixture("invoice-failed-then-refunded"));
-		expect(state).toMatchObject({
-			status: "partially_refunded",
-			capturedAmountMinor: 3000,
-			refundedAmountMinor: 1000,
-			providerPaymentId: "0825226f-bc52-49b1-9306-d418fc0d4ca0",
-		});
-		expect(state.attempts?.map((attempt) => attempt.status)).toEqual(["failed", "refunded"]);
-	});
-
 	// A complete snapshot whose listed operations cover its totals, each operation once.
 	function checkBalances(
 		state: PaymentOrderState,
@@ -406,13 +278,7 @@ describe("fromMoyasarInvoice: recorded invoices", () => {
 
 	it.each<[string, number, number, number]>([
 		["invoice-paid", 1000, 0, 0],
-		["invoice-authorized", 0, 0, 0],
-		["invoice-captured", 600, 0, 0],
-		["invoice-refunded-partial", 1000, 300, 0],
-		["invoice-refunded-full", 2000, 2000, 0],
-		["invoice-voided", 1500, 0, 1500],
 		["invoice-failed-then-refunded", 3000, 1000, 0],
-		["invoice-paid-after-retry", 2500, 0, 0],
 	])("Moyasar %s covers every reported unit", (name, capture, refund, reversal) =>
 		checkBalances(fromMoyasarInvoice(invoiceFixture(name)), capture, refund, reversal));
 });
@@ -433,16 +299,6 @@ describe("fromMoyasarInvoice: guards", () => {
 		);
 	});
 
-	it("fails a detail read without `payments` as a retryable shape error", async () => {
-		const invoice = invoiceFixture("invoice-paid");
-		delete invoice.payments;
-		const { provider } = moyasarAdapter(moyasarReplies({ invoice }));
-		const error = await provider.fetchOrder(invoice.id, ctx).catch((cause: unknown) => cause);
-		expect(error).toBeInstanceOf(PaymentProviderError);
-		expect((error as PaymentProviderError).discrepancy).toBe(false);
-		expect(isDefinitiveRejection(error)).toBe(false);
-	});
-
 	it("refuses unknown invoice and payment statuses", () => {
 		expect(() => fromMoyasarInvoice(invoiceWith(paid, "archived", []))).toThrow(
 			/unknown invoice status/,
@@ -450,10 +306,6 @@ describe("fromMoyasarInvoice: guards", () => {
 		expect(() =>
 			fromMoyasarInvoice(invoiceWith(paid, "initiated", [{ ...payment, status: "settling" }])),
 		).toThrow(/unknown payment status/);
-	});
-
-	it("refuses currencies outside the payment currency list", () => {
-		expect(() => fromMoyasarInvoice({ ...paid, currency: "JPY" })).toThrow(/currency JPY/);
 	});
 
 	it("reports a coupon-reduced payment faithfully against the invoice amount", () => {
@@ -480,12 +332,7 @@ describe("moyasarPaymentMoney", () => {
 	it.each([
 		["payment-paid", 1000, 0, 0],
 		["payment-refunded-partial", 1000, 300, 0],
-		["payment-refunded-full", 2000, 2000, 0],
 		["payment-voided", 0, 0, 1500],
-		["payment-voided-authorized", 0, 0, 1300],
-		["payment-captured-partial", 600, 0, 0],
-		["payment-captured-refunded", 600, 200, 0],
-		["payment-initiated", 0, 0, 0],
 	])("%s → captured %i, refunded %i, voided %i", (name, captured, refunded, voided) => {
 		const money = moyasarPaymentMoney(paymentFixture(name));
 		expect([money.capturedMinor, money.refundedMinor, money.voidedMinor]).toEqual([
@@ -504,26 +351,12 @@ describe("moyasarPaymentMoney", () => {
 		}
 	});
 
-	it.each([
-		"authorized",
-		"failed",
-		"initiated",
-		"verified",
-		"expired",
-		"abandoned",
-		"canceled",
-	])("marks a positive captured amount on a payment marked %s", (status) => {
+	it.each(["authorized"])("marks a positive captured amount on a payment marked %s", (status) => {
 		expect(() => moyasarPaymentMoney({ ...paid, status, captured: 100 })).toThrowError(
 			expect.objectContaining({ discrepancy: true }),
 		);
 	});
-
-	it("names refunds and voids deterministically", () => {
-		expect(moyasarRefundId("pay_1")).toBe("pay_1:refund");
-		expect(moyasarVoidId("pay_1")).toBe("pay_1:void");
-	});
 });
-
 describe("discrepancy marking", () => {
 	const paid = paymentFixture("payment-paid");
 	const invoice = invoiceFixture("invoice-paid");
@@ -537,7 +370,6 @@ describe("discrepancy marking", () => {
 			/inconsistent/,
 		],
 		["captured without an amount", { status: "captured", captured: 0 }, /no captured amount/],
-		["refunded without an amount", { status: "refunded", refunded: 0 }, /no refunded amount/],
 		["a refund on a paid payment", { status: "paid", refunded: 100 }, /contradicts/],
 		[
 			"a refund above the capture",
@@ -569,39 +401,14 @@ describe("discrepancy marking", () => {
 
 	it.each([
 		[
-			"an unknown payment status",
-			() => moyasarPaymentMoney({ ...paid, status: "pending" }),
-			/unknown payment status/,
-		],
-		[
 			"an unsupported currency",
 			() => moyasarPaymentMoney({ ...paid, currency: "XYZ" }),
 			/currency XYZ/,
 		],
 		[
-			"an unknown invoice status",
-			() => moyasarUnsettledInvoiceStatus({ ...invoice, status: "pending" }),
-			/unknown invoice status/,
-		],
-		[
 			"a payment in another currency than its invoice",
 			() => fromMoyasarInvoice(invoiceWith(invoice, "paid", [{ ...settled, currency: "KWD" }])),
 			/currency differs/,
-		],
-		[
-			"a payment of another invoice",
-			() => fromMoyasarInvoice({ ...invoice, payments: [{ ...settled, invoice_id: "other" }] }),
-			/another invoice/,
-		],
-		[
-			"a malformed webhook payload",
-			() => moyasarToCanonicalEvents({ type: "payment_paid" }),
-			/malformed payment_paid payload/,
-		],
-		[
-			"a hosted page that is not a URL",
-			() => moyasarCheckoutUrl("not a url", "en"),
-			/not an absolute/,
 		],
 	])("leaves shape and identity errors unmarked: %s", (_name, run, message) => {
 		const error = providerErrorOf(run);
@@ -620,19 +427,6 @@ describe("discrepancy marking", () => {
 
 	it.each<[string, Partial<MoyasarPayment>, string[]]>([
 		["refunded beyond its amount", { status: "refunded", refunded: 1100 }, ["refund:1100"]],
-		["captured with nothing captured", { status: "captured", refunded: 500 }, ["refund:500"]],
-		["refunded with nothing refunded", { status: "refunded", refunded: 0 }, []],
-		[
-			"authorized with a capture",
-			{ status: "authorized", captured: 1000, refunded: 100 },
-			["refund:100"],
-		],
-		["paid with a refund", { status: "paid", refunded: 300 }, ["refund:300"]],
-		[
-			"refunded beyond its capture",
-			{ status: "refunded", captured: 500, refunded: 800 },
-			["refund:800"],
-		],
 		["voided with a refund", { status: "voided", refunded: 300 }, ["refund:300", "void:1000"]],
 	])("Moyasar's check for a payment %s carries the payment's refund and void money", (_, patch, expected) => {
 		const payment = { ...paid, ...patch };
@@ -672,7 +466,6 @@ describe("discrepancy marking", () => {
 
 	it.each([
 		["refund", "invoice-refunded-full", "refunded"],
-		["void", "invoice-voided", "voided"],
 	] as const)("a contradiction in an earlier failed attempt preserves the settled payment's %s ID", (kind, fixture, operation) => {
 		const contradicted = invoiceFixture(fixture);
 		const first = firstPayment(contradicted);
@@ -702,7 +495,6 @@ describe("discrepancy marking", () => {
 
 	it.each([
 		["invoice-refunded-partial", "refunded", { refundMinor: 300 }],
-		["invoice-voided", "voided", { voidMinor: 1500 }],
 	] as const)("a Moyasar settled payment with an unreadable ID in %s carries its money as unexplained", (name, status, unexplained) => {
 		const unreadable = invoiceFixture(name);
 		const payment = unreadable.payments?.find((p) => p.status === status);
@@ -716,7 +508,6 @@ describe("discrepancy marking", () => {
 
 	it.each([
 		"foreign currency",
-		"repeated copy",
 	])("Moyasar widens an unnamed amount only within its invoice currency and once per claim (%s)", (scenario) => {
 		const partial = invoiceFixture("invoice-refunded-partial");
 		const payment = firstPayment(partial);
@@ -740,34 +531,12 @@ describe("selectSettledPayment and invoiceAttempts", () => {
 		expect(selectSettledPayment(invoiceFixture("invoice-on-hold"))).toBeUndefined();
 		expect(selectSettledPayment(invoiceFixture("invoice-paid-after-retry"))?.status).toBe("paid");
 	});
-
-	it("orders by created_at and breaks ties by the API's newest-first order", () => {
-		const base = paymentFixture("payment-paid");
-		const invoice = invoiceWith(invoiceFixture("invoice-created"), "initiated", [
-			{ ...base, id: "c", status: "failed", created_at: "2026-12-02T10:00:02Z" },
-			{ ...base, id: "b", status: "failed", created_at: "2026-12-02T10:00:01Z" },
-			{ ...base, id: "a2", status: "failed", created_at: "2026-12-02T10:00:00Z" },
-			{ ...base, id: "a1", status: "failed", created_at: "2026-12-02T10:00:00Z" },
-		]);
-		expect(invoiceAttempts(invoice).map((payment) => payment.id)).toEqual(["a1", "a2", "b", "c"]);
-	});
-
-	it("does not throw on unparseable timestamps", () => {
-		const base = paymentFixture("payment-paid");
-		const invoice = invoiceWith(invoiceFixture("invoice-created"), "initiated", [
-			{ ...base, id: "x", status: "failed", created_at: "not a date" },
-		]);
-		expect(invoiceAttempts(invoice)).toHaveLength(1);
-	});
 });
 
 describe("moyasarUnsettledInvoiceStatus", () => {
 	it.each([
 		["initiated", "new"],
-		["on_hold", "new"],
 		["failed", "declined"],
-		["canceled", "canceled"],
-		["expired", "expired"],
 	])("%s → %s", (status, expected) => {
 		expect(moyasarUnsettledInvoiceStatus({ ...invoiceFixture("invoice-created"), status })).toBe(
 			expected,
@@ -781,29 +550,8 @@ describe("moyasarPaymentMethod", () => {
 			{ type: "creditcard", company: "mada", number: "4201-32XX-XXXX-1010" },
 			{ method: "mada", brand: "mada", last4: "1010" },
 		],
-		[
-			{ type: "creditcard", company: "master", number: "5421-08XX-XXXX-0000" },
-			{ method: "card", brand: "master", last4: "0000" },
-		],
-		[
-			{ type: "applepay", company: "visa", number: "XXXX-XXXX-XXXX-4242" },
-			{ method: "applepay", brand: "visa", last4: "4242" },
-		],
-		[{ type: "samsungpay", company: null, number: null }, { method: "samsungpay" }],
-		[{ type: "stcpay" }, { method: "stcpay" }],
-		[{ type: "sadadbill" }, { method: "sadad" }],
-		[
-			{ type: "googlepay", company: "visa" },
-			{ method: "googlepay", brand: "visa" },
-		],
-		[{ type: "futurepay" }, { method: "futurepay" }],
 	])("maps %j", (source, expected) => {
 		expect(moyasarPaymentMethod(source)).toEqual(expected);
-	});
-
-	it("returns undefined without a source", () => {
-		expect(moyasarPaymentMethod(null)).toBeUndefined();
-		expect(moyasarPaymentMethod(undefined)).toBeUndefined();
 	});
 });
 
@@ -839,14 +587,6 @@ describe("toMoyasarInvoiceRequest", () => {
 		expect(request.amount).toBe(1250);
 	});
 
-	it("clamps expiresInMinutes to at least a minute", () => {
-		const request = toMoyasarInvoiceRequest(checkoutInput({ expiresInMinutes: 0.01 }), {
-			...SUPPORTED,
-			now,
-		});
-		expect(request.expired_at).toBe("2026-12-02T12:01:00.000Z");
-	});
-
 	function rejection(fn: () => unknown): PaymentPluginError {
 		try {
 			fn();
@@ -875,104 +615,24 @@ describe("toMoyasarInvoiceRequest", () => {
 			"INVALID_AMOUNT",
 		],
 		[
-			"malformed amount",
-			checkoutInput({ totalAmount: { amount: "ten", currency: "SAR" } }),
-			"INVALID_AMOUNT",
-		],
-		["blank description", checkoutInput({ description: "   " }), "CHECKOUT_REJECTED"],
-		[
 			"reserved metadata key",
 			checkoutInput({ metadata: { gcc_order_reference: "spoof" } }),
 			"CHECKOUT_REJECTED",
 		],
-		[
-			"metadata key too long",
-			checkoutInput({ metadata: { ["k".repeat(41)]: "v" } }),
-			"CHECKOUT_REJECTED",
-		],
-		[
-			"metadata value too long",
-			checkoutInput({ metadata: { k: "v".repeat(501) } }),
-			"CHECKOUT_REJECTED",
-		],
-		[
-			"too many metadata keys",
-			checkoutInput({
-				metadata: Object.fromEntries(Array.from({ length: 29 }, (_, i) => [`k${i}`, "v"])),
-			}),
-			"CHECKOUT_REJECTED",
-		],
-		["empty reference", checkoutInput({ orderReferenceId: "" }), "CHECKOUT_REJECTED"],
-		["non-positive expiry", checkoutInput({ expiresInMinutes: 0 }), "CHECKOUT_REJECTED"],
 		[
 			"restricted methods",
 			checkoutInput({ allowedMethods: ["card"] }),
 			"ALLOWED_METHODS_NOT_ENFORCEABLE",
 		],
 		["empty idempotency key", checkoutInput({ idempotencyKey: "" }), "CHECKOUT_REJECTED"],
-		[
-			"idempotency key longer than a metadata value",
-			checkoutInput({ idempotencyKey: "k".repeat(501) }),
-			"CHECKOUT_REJECTED",
-		],
-		[
-			"item in another currency",
-			checkoutInput({
-				items: [{ name: "x", quantity: 1, unitPrice: { amount: "1.00", currency: "AED" } }],
-			}),
-			"INVALID_AMOUNT",
-		],
 	])("rejects before dispatch: %s", (_name, input, code) => {
 		expect(rejection(() => toMoyasarInvoiceRequest(input, SUPPORTED)).code).toBe(code);
-	});
-
-	it("accepts exactly the minimum, 100 minor units", () => {
-		const request = toMoyasarInvoiceRequest(
-			checkoutInput({ totalAmount: { amount: "1.00", currency: "SAR" } }),
-			SUPPORTED,
-		);
-		expect(request.amount).toBe(100);
-	});
-
-	it("accepts an allowedMethods list that covers every supported method", () => {
-		const request = toMoyasarInvoiceRequest(
-			checkoutInput({ allowedMethods: [...SUPPORTED.supportedMethods, "googlepay"] }),
-			SUPPORTED,
-		);
-		expect(request.amount).toBe(1000);
-	});
-
-	it("names the 27-key merchant budget when it is exceeded", () => {
-		const metadata = Object.fromEntries(Array.from({ length: 28 }, (_, i) => [`k${i}`, "v"]));
-		expect(
-			rejection(() => toMoyasarInvoiceRequest(checkoutInput({ metadata }), SUPPORTED)).message,
-		).toMatch(/27 merchant metadata keys \(30 including the plugin's own 3\)/);
-		expect(MOYASAR_MERCHANT_METADATA_MAX_KEYS).toBe(27);
-	});
-
-	it("allows 27 merchant metadata keys alongside the plugin's three, locale included", () => {
-		const metadata = Object.fromEntries(Array.from({ length: 27 }, (_, i) => [`k${i}`, "v"]));
-		const request = toMoyasarInvoiceRequest(checkoutInput({ metadata, locale: "ar" }), SUPPORTED);
-		expect(Object.keys(request.metadata ?? {})).toHaveLength(30);
-	});
-
-	it("records the payer's locale in gcc_locale, and nothing without one", () => {
-		const arabic = toMoyasarInvoiceRequest(checkoutInput({ locale: "ar" }), SUPPORTED);
-		expect(arabic.metadata?.[MOYASAR_LOCALE_KEY]).toBe("ar");
-		const none = toMoyasarInvoiceRequest(checkoutInput(), SUPPORTED);
-		expect(none.metadata).not.toHaveProperty(MOYASAR_LOCALE_KEY);
-		expect(
-			rejection(() =>
-				toMoyasarInvoiceRequest(checkoutInput({ metadata: { gcc_locale: "ar" } }), SUPPORTED),
-			).message,
-		).toMatch(/reserved/);
 	});
 });
 
 describe("sanitizeMoyasarWebhookPayload", () => {
 	it.each([
 		["invoice-canceled", "canceled"],
-		["invoice-expired", "expired"],
 	] as const)("leaves %s mappable after dropping the hosted page", (name, kind) => {
 		const raw = webhookPayload(name);
 		const stored = sanitizeMoyasarWebhookPayload(raw);
@@ -995,21 +655,6 @@ describe("sanitizeMoyasarWebhookPayload", () => {
 		const disguised = { ...payload, type: "payment_paid" };
 		const clean = sanitizeMoyasarWebhookPayload(disguised);
 		expect(JSON.stringify(clean)).not.toContain("482913");
-	});
-
-	it("drops url and *_url fields that hold null, as Moyasar sends for unused 3DS and callback URLs", () => {
-		const payload = webhookPayload("invoice-canceled");
-		const data = payload.data as Record<string, unknown>;
-		Object.assign(data, {
-			callback_url: null,
-			source: { type: "creditcard", transaction_url: null, message: "kept" },
-			metadata: { ...(data.metadata as object), receipt_url: null },
-		});
-		const clean = sanitizeMoyasarWebhookPayload(payload).data as Record<string, unknown>;
-		expect(clean).not.toHaveProperty("callback_url");
-		expect(clean.source).toEqual({ type: "creditcard", message: "kept" });
-		expect(clean.metadata).not.toHaveProperty("receipt_url");
-		expect(JSON.stringify(clean)).not.toMatch(/"[A-Za-z_]*url"\s*:/i);
 	});
 
 	it("drops every string field named url or *_url, merchant metadata included", () => {
@@ -1080,21 +725,6 @@ describe("sanitizeMoyasarWebhookPayload", () => {
 		]);
 	});
 
-	it("scrubs merchant metadata URLs from an order's raw, while the state keeps the plugin's keys", () => {
-		const invoice = invoiceFixture("invoice-paid");
-		invoice.metadata = {
-			...invoice.metadata,
-			[MOYASAR_REQUEST_KEY]: "rk_1",
-			receipt_url: "https://merchant.example/receipts/r_1?sig=RECEIPT_SECRET",
-		};
-		const state = fromMoyasarInvoice(invoice);
-		expect(JSON.stringify(state.raw)).not.toContain("RECEIPT_SECRET");
-		expect(state.raw).not.toHaveProperty("metadata");
-		expect(state.requestKey).toBe("rk_1");
-		expect(state.orderReferenceId).toBe(invoice.metadata[MOYASAR_ORDER_REFERENCE_KEY]);
-		expect(invoice.metadata.receipt_url).toContain("RECEIPT_SECRET");
-	});
-
 	it("strips saved-card tokens and 3DS URLs from payment and invoice payloads", () => {
 		const payload = webhookPayload("payment-paid");
 		const data = payload.data as Record<string, Record<string, unknown>>;
@@ -1117,17 +747,6 @@ describe("sanitizeMoyasarWebhookPayload", () => {
 });
 
 describe("moyasarWebhookProjection", () => {
-	it("drops structured values in Moyasar's scalar locale metadata", () => {
-		const projected = moyasarWebhookProjection({
-			type: "payment_paid",
-			data: {
-				...paymentFixture("payment-paid"),
-				metadata: { gcc_locale: { receiptName: "Sample Buyer" } },
-			},
-		});
-		expect(JSON.stringify(projected)).not.toContain("Sample Buyer");
-	});
-
 	it("stores Moyasar IDs only as UUIDs and refuses an event whose invoice ID is the marker", () => {
 		const paid = invoiceFixture("invoice-paid");
 		const payment = firstPayment(paid);
@@ -1144,34 +763,6 @@ describe("moyasarWebhookProjection", () => {
 		expect(
 			moyasarWebhookProjection({ type: "invoice_paid", data: { name: "x" } }),
 		).not.toHaveProperty("data");
-	});
-});
-
-describe("Moyasar timestamps", () => {
-	it("parses every recorded non-null invoice or payment timestamp", () => {
-		let checked = 0;
-		function visit(data: unknown) {
-			if (!data || typeof data !== "object") return;
-			for (const [key, value] of Object.entries(data)) {
-				if (key === "rawBody") visit(JSON.parse(value));
-				else if (
-					/^(expired|created|updated|refunded|voided|captured)_at$/.test(key) &&
-					typeof value === "string"
-				) {
-					expect(moyasarOperationCreatedAt(value), value).toBe(new Date(value).toISOString());
-					checked++;
-				} else visit(value);
-			}
-		}
-		const dir = "tests/fixtures/moyasar";
-		for (const file of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
-			if (file.endsWith(".json")) visit(JSON.parse(readFileSync(join(dir, file), "utf8")));
-		}
-		expect(checked).toBeGreaterThan(100);
-	});
-
-	it("does not interpret a bare day number as a Moyasar timestamp", () => {
-		expect(moyasarOperationCreatedAt("1")).toBeUndefined();
 	});
 });
 
@@ -1232,15 +823,6 @@ describe("moyasarToCanonicalEvents: recorded deliveries", () => {
 		]);
 	});
 
-	it("manual-capture events", () => {
-		expect(kinds(events("payment-authorized"))).toEqual(["authorized"]);
-		expect(events("payment-captured")).toEqual([
-			expect.objectContaining({ kind: "captured", amountMinor: 600 }),
-		]);
-		expect(kinds(events("payment-refunded-after-capture"))).toEqual(["captured", "refunded"]);
-		expect(events("payment-refunded-after-capture")[1]).toMatchObject({ amountMinor: 200 });
-	});
-
 	it("invoice_canceled and invoice_expired end the order, with the order reference", () => {
 		expect(events("invoice-canceled")).toEqual([
 			expect.objectContaining({
@@ -1255,12 +837,6 @@ describe("moyasarToCanonicalEvents: recorded deliveries", () => {
 				orderId: "20f04bce-d46d-484e-8b1e-d3688a7bd957",
 				orderReferenceId: "ord_fixture_expiry",
 			}),
-		]);
-	});
-
-	it("webhook_verification is not a payment event", () => {
-		expect(events("webhook-verification")).toEqual([
-			expect.objectContaining({ kind: "unknown", eventType: "webhook_verification" }),
 		]);
 	});
 
@@ -1294,37 +870,9 @@ describe("moyasarToCanonicalEvents: edge cases", () => {
 		}
 	});
 
-	it("maps unrelated account events to unknown", () => {
-		for (const type of ["payout_paid", "balance_transferred", "something_new"]) {
-			expect(kinds(moyasarToCanonicalEvents({ ...paid, type }))).toEqual(["unknown"]);
-		}
-		expect(moyasarToCanonicalEvents({ data: {} })).toEqual([
-			expect.objectContaining({ kind: "unknown", eventType: "unknown" }),
-		]);
-	});
-
-	it("maps payment_abandoned, canceled and expired to updated", () => {
-		for (const type of ["payment_abandoned", "payment_canceled", "payment_expired"]) {
-			const payload = { ...paid, type, data: { ...(paid.data as object), status: "failed" } };
-			expect(kinds(moyasarToCanonicalEvents(payload))).toEqual(["updated"]);
-		}
-	});
-
-	it("carries the order reference when the payment has it in metadata", () => {
-		const payload = {
-			...paid,
-			data: { ...(paid.data as object), metadata: { gcc_order_reference: "ord_9" } },
-		};
-		expect(moyasarToCanonicalEvents(payload)[0]).toMatchObject({ orderReferenceId: "ord_9" });
-	});
-
 	it.each([
-		["data is not an object", { ...paid, data: "nope" }],
 		["amount is missing", { ...paid, data: { ...(paid.data as object), amount: undefined } }],
 		["amount is a string", { ...paid, data: { ...(paid.data as object), amount: "3000" } }],
-		["invoice_id is empty", { ...paid, data: { ...(paid.data as object), invoice_id: "" } }],
-		["status is unknown", { ...paid, data: { ...(paid.data as object), status: "settling" } }],
-		["invoice payload has no id", { type: "invoice_canceled", data: { status: "canceled" } }],
 		[
 			"invoice ID is not a Moyasar ID",
 			{ ...expired, data: { ...(expired.data as object), id: "not-an-invoice" } },

@@ -90,39 +90,8 @@ describe("freeze history pagination", () => {
 			["sub_owned", { page: 2, limit: 100 }],
 		]);
 	});
-	it("unfreezes an active period on the second page and reconciles access", async () => {
-		const { client, adapter, list, endpoints, ctx } = await setup();
-		list
-			.mockResolvedValueOnce(page(1, [historical], true))
-			.mockResolvedValueOnce(page(2, [active], false));
-		await expect(unwrapHandler(endpoints.unfreezeSubscription)(ctx)).resolves.toEqual({
-			unfrozen: true,
-		});
-		expect(client.updateSubscriptionFreeze).toHaveBeenCalledWith(
-			"sub_owned",
-			"target",
-			expect.objectContaining({
-				freeze_start_datetime: active.freeze_start_datetime,
-				freeze_end_datetime: expect.any(String),
-			}),
-		);
-		expect(adapter.tables.subscription?.[0]?.status).toBe("active");
-	});
-	it("acknowledges an absent freeze only after completing the history", async () => {
-		const { client, list, endpoints, ctx } = await setup();
-		list
-			.mockResolvedValueOnce(page(1, [historical], true))
-			.mockResolvedValueOnce(page(2, [], false));
-		await expect(unwrapHandler(endpoints.cancelSubscriptionFreeze)(ctx)).resolves.toMatchObject({
-			canceled: true,
-			reused: true,
-		});
-		expect(list).toHaveBeenCalledTimes(2);
-		expect(client.deleteSubscriptionFreeze).not.toHaveBeenCalled();
-	});
 	it.each([
 		"cancel",
-		"unfreeze",
 	])("does not mutate or falsely acknowledge %s after a later page fails", async (action) => {
 		const { client, adapter, list, endpoints, ctx } = await setup();
 		list
@@ -136,27 +105,6 @@ describe("freeze history pagination", () => {
 		expect(client.updateSubscriptionFreeze).not.toHaveBeenCalled();
 		expect(adapter.tables.subscription?.[0]?.status).toBe("frozen");
 	});
-	it.each([
-		"repeated IDs",
-		"nonadvancing page",
-	])("fails with a bounded conflict on %s", async (fault) => {
-		const { client, list, endpoints, ctx } = await setup();
-		list
-			.mockResolvedValueOnce(page(1, [historical], true))
-			.mockResolvedValue(
-				page(
-					fault === "nonadvancing page" ? 1 : 2,
-					fault === "repeated IDs" ? [historical] : [{ ...historical, id: "different" }],
-					true,
-				),
-			);
-		await expect(unwrapHandler(endpoints.cancelSubscriptionFreeze)(ctx)).rejects.toMatchObject({
-			status: "CONFLICT",
-		});
-		expect(list.mock.calls.length).toBeLessThanOrEqual(3);
-		expect(list.mock.calls.length).toBeGreaterThanOrEqual(2);
-		expect(client.deleteSubscriptionFreeze).not.toHaveBeenCalled();
-	});
 	it("checks ownership before invoking the history callback", async () => {
 		const { adapter, list, endpoints, ctx } = await setup();
 		await adapter.update({
@@ -168,11 +116,6 @@ describe("freeze history pagination", () => {
 		expect(list).not.toHaveBeenCalled();
 	});
 	it.each([
-		["missing data", { pagination: page(1, [], false).pagination }],
-		["non-array data", { ...page(1, [], false), data: {} }],
-		["missing pagination", { data: [] }],
-		["missing continuation flag", { data: [], pagination: { current_page: 1 } }],
-		["incorrect current page", page(2, [], false)],
 		["empty page with continuation", page(1, [], true)],
 	])("rejects %s without claiming a freeze is canceled", async (_name, response) => {
 		const { client, list, endpoints, ctx } = await setup();

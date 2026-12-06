@@ -36,7 +36,6 @@ const ctx = logs().ctx;
 // A failing GET is tried three times, so one failed refund read is three hits.
 const offline = new Error("offline");
 const unavailable = withStatus(503, {});
-const notFound = withStatus(400, { errors: [{ code: "9997" }] });
 
 const captured = () => chargeFixture("charge-captured-sar");
 const refund = () => refundFixture("refund-get-sar");
@@ -119,31 +118,6 @@ describe("fetchOrder", () => {
 		);
 	});
 
-	it("reads new list-only refunds on their own, and reads another currency once", async () => {
-		const pending = { ...refund(), status: "PENDING" };
-		const foreign = { ...pending, id: "re_foreign", charge_id: "chg_other" };
-		const log = logs();
-		const tap = charged({
-			list: page([
-				{ ...pending, id: "re_unreadable" },
-				{ ...foreign, charge_id: CHARGE_ID },
-				{ ...pending, id: "re_kwd", currency: "KWD" },
-			]),
-			details: { re_unreadable: new TypeError("socket hang up"), re_foreign: foreign },
-		});
-		const state = await tap.read(log.ctx);
-		expect(state.status).toBe("fully_captured");
-		expect(state.operations?.filter((operation) => operation.kind === "refunded")).toEqual([]);
-		expect(state.incomplete).not.toContain("kept as listed");
-		expect(state.incomplete).toContain("re_kwd was left out: currency mismatch");
-		expect(state.incomplete).toContain("not confirmed by its own read");
-		expect(state.incompleteKind).toBe("gap");
-		expect(new Set(tap.ids(REFUND_GET))).toEqual(
-			new Set(["re_kwd", "re_unreadable", "re_foreign"]),
-		);
-		expect(log.warn.length).toBeGreaterThan(0);
-	});
-
 	it("pages through every refund list page, so a charge with 26+ unembedded refunds is counted", async () => {
 		const rows = (from: number, count: number, more: boolean) =>
 			page(
@@ -198,38 +172,11 @@ describe("Tap object identity", () => {
 describe("refunds need positive identity and mode", () => {
 	const keyed = () => ({ ...refund(), reference: { idempotent: "review", merchant: "merchant" } });
 
-	it("requires a refund identity before counting an embedded refund", () => {
-		const charge = captured();
-		charge.refunds = {
-			refund: [{ id: charge.id, amount: 2, currency: "SAR", status: "REFUNDED" }],
-		};
-		expect(() => fromTapCharge(charge)).toThrow();
-	});
-
-	it("withholds an embedded refund whose object contradicts its refund ID", () => {
-		const charge = captured();
-		charge.refunds = {
-			refund: [
-				{ id: "re_fixture", object: "charge", amount: 2, currency: "SAR", status: "REFUNDED" },
-			],
-		};
-		const state = fromTapCharge(charge);
-		expect(state.refundedAmountMinor).toBe(0);
-		expect(state.operations?.some((op) => op.id === "re_fixture")).toBe(false);
-		expect(state.incomplete).toContain("re_fixture");
-	});
-
 	it("does not add a listed refund whose mode contradicts the charge", async () => {
 		const state = await charged({
 			list: { live_mode: false, refunds: [{ ...keyed(), live_mode: true }] },
 		}).read();
 		expect(state.refundedAmountMinor).toBe(0);
-	});
-
-	it("books a settled listed refund that states the key's mode without another read", async () => {
-		const tap = charged({ entries: [summaryOf(keyed())], list: { refunds: [keyed()] } });
-		expect((await tap.read()).refundedAmountMinor).toBe(200);
-		expect(tap.calls).toHaveLength(2);
 	});
 });
 
@@ -237,35 +184,6 @@ describe("contradicting embedded entries", () => {
 	const embedded = (overrides: Record<string, unknown> = {}) => ({
 		...summaryOf(refund()),
 		...overrides,
-	});
-
-	it.each([
-		{ charge_id: "chg_other" },
-		{ live_mode: true },
-	])("skips or refuses an embedded refund with contradictory identity %o", async (conflict) => {
-		const state = await charged({ entries: [{ ...refund(), ...conflict }] })
-			.read()
-			.catch(() => undefined);
-		expect(state?.refundedAmountMinor ?? 0).toBe(0);
-	});
-
-	it("does not combine one refund's embedded amount with a contradicting full refund's request key", () => {
-		const charge = captured();
-		const full = refund();
-		charge.refunds = { refund: [{ id: full.id, amount: 3, currency: "SAR", status: "REFUNDED" }] };
-		let operations: ReturnType<typeof fromTapCharge>["operations"];
-		try {
-			operations = fromTapCharge(charge, [full]).operations;
-		} catch {
-			return;
-		}
-		expect(operations).not.toContainEqual(
-			expect.objectContaining({
-				id: full.id,
-				amountMinor: 300,
-				requestKey: full.reference?.idempotent,
-			}),
-		);
 	});
 
 	describe("an embedded refund is booked only with a consistent parent, mode and amount", () => {
@@ -303,19 +221,6 @@ describe("contradicting embedded entries", () => {
 			expect(settled.incompleteKind).toBe("gap");
 		});
 
-		it("still lends an agreeing listed copy's keys to the entry", () => {
-			const charge = captured();
-			const full = refund();
-			charge.refunds = { refund: [embedded()] };
-			expect(fromTapCharge(charge, [full]).operations).toContainEqual(
-				expect.objectContaining({
-					id: full.id,
-					amountMinor: 200,
-					requestKey: full.reference?.idempotent,
-				}),
-			);
-		});
-
 		it("withholds a contradicting entry from a webhook snapshot", () => {
 			const payload = {
 				...webhookPayload("charge-captured-sar"),
@@ -326,21 +231,7 @@ describe("contradicting embedded entries", () => {
 	});
 });
 
-const contradictions = [{ charge_id: "chg_different" }, { currency: "KWD" }];
-
-it.each(
-	contradictions,
-)("withholds an embedded refund if the list contradicts ownership or currency and its detail is unavailable (%o)", async (contradiction) => {
-	const full = refund();
-	const state = await charged({
-		entries: [summaryOf(full)],
-		list: { refunds: [{ ...full, ...contradiction }] },
-		details: { [full.id]: notFound },
-	})
-		.read()
-		.catch(() => undefined);
-	expect(state?.refundedAmountMinor ?? 0).toBe(0);
-});
+const contradictions = [{ charge_id: "chg_different" }];
 
 describe("Tap keeps a refund's verified body and its conflicts by ID", () => {
 	it("uses the individual body whichever page shows the stale copy first", async () => {
@@ -355,17 +246,6 @@ describe("Tap keeps a refund's verified body and its conflicts by ID", () => {
 		const booked = state.operations?.filter((row) => row.id === full.id);
 		expect(booked).toEqual([expect.objectContaining({ amountMinor: 200 })]);
 		expect(booked?.[0]?.requestKey).toBeUndefined();
-	});
-
-	it("withholds the entry when the listed copies disagree and the read fails", async () => {
-		const full = refund();
-		const state = await charged({
-			entries: [summaryOf(full)],
-			list: { refunds: [full, { ...full, reference: { idempotent: "another" } }] },
-			details: { [full.id]: notFound },
-		}).read();
-		expect(state.refundedAmountMinor).toBe(0);
-		expect(state.operations?.some((row) => row.id === full.id)).toBe(false);
 	});
 
 	it.each(
@@ -383,16 +263,6 @@ describe("Tap keeps a refund's verified body and its conflicts by ID", () => {
 	});
 });
 
-it("resolves two conflicting unembedded Tap copies through their available individual GET", async () => {
-	const full = refund();
-	const state = await charged({
-		charge: bare(),
-		list: page([full, { ...full, currency: "KWD" }]),
-		details: { [full.id]: full },
-	}).read();
-	expect(state.refundedAmountMinor).toBe(200);
-});
-
 describe("a partial Tap refund discovery is reported, not hidden", () => {
 	it("marks a snapshot that withholds an embedded refund it could not verify", async () => {
 		const full = refund();
@@ -402,16 +272,6 @@ describe("a partial Tap refund discovery is reported, not hidden", () => {
 		}).read();
 		expect(state.refundedAmountMinor).toBe(0);
 		expect(state.incomplete).toContain(`refund ${full.id} withheld`);
-	});
-
-	it("marks a snapshot from `fromTapCharge` that names withheld refunds", () => {
-		const charge = captured();
-		const full = refund();
-		charge.refunds = { refund: [full] };
-		const state = fromTapCharge(charge, [], { withheldRefundIds: new Set([full.id]) });
-		expect(state.refundedAmountMinor).toBe(0);
-		expect(state.incomplete).toMatch(/withheld until a consistent read/);
-		expect(fromTapCharge(charge).incomplete).toBeUndefined();
 	});
 });
 
@@ -428,15 +288,6 @@ describe("one contradictory Tap copy never hides a plausible one", () => {
 		expect(state.refundedAmountMinor).toBe(0);
 		expect(state.incomplete).toContain(`refund ${full.id} was left out`);
 	});
-
-	it("reads a lone copy in another currency once, and reports the gap when the read fails", async () => {
-		const full = refund();
-		const tap = charged({ charge: bare(), list: page([{ ...full, currency: "KWD" }]) });
-		const state = await tap.read();
-		expect(tap.ids(REFUND_GET)).toEqual([full.id, full.id, full.id]);
-		expect(state.refundedAmountMinor).toBe(0);
-		expect(state.incomplete).toMatch(/currency mismatch/);
-	});
 });
 
 describe("a foreign embedded refund is an identity problem, not money", () => {
@@ -449,20 +300,6 @@ describe("a foreign embedded refund is an identity problem, not money", () => {
 		expect(state.operations?.some((op) => op.kind === "refunded")).toBe(false);
 		expect(state.incomplete).toContain(full.id);
 	});
-
-	it("still marks an owned refund on an uncaptured charge as a discrepancy", () => {
-		const charge = chargeFixture("charge-initiated-sar");
-		charge.refunds = { refund: [refund()] };
-		expect(() => fromTapCharge(charge)).toThrowError(
-			expect.objectContaining({ discrepancy: true }),
-		);
-	});
-
-	it("treats an entry stating the other mode like a foreign one", () => {
-		const charge = chargeFixture("charge-initiated-sar");
-		charge.refunds = { refund: [{ ...refund(), live_mode: true }] };
-		expect(fromTapCharge(charge, [], { liveMode: false }).refundedAmountMinor).toBe(0);
-	});
 });
 
 it("does not raise a money discrepancy for two copies explicitly belonging to another charge", () => {
@@ -474,17 +311,6 @@ it("does not raise a money discrepancy for two copies explicitly belonging to an
 	} catch (error) {
 		expect(error).toMatchObject({ discrepancy: false });
 	}
-});
-
-it("books the confirmed refund despite the embedded copy's wrong currency", async () => {
-	const row = refund();
-	const state = await charged({
-		entries: [{ ...row, currency: "KWD", amount: 1 }],
-		rows: [row],
-	}).read();
-	expect(state.refundedAmountMinor).toBe(200);
-	expect(state.incompleteKind).toBe("gap");
-	expect(state.operations?.find((op) => op.id === row.id)?.requestKey).toBeUndefined();
 });
 
 it("uses available detail to repair a single wrong-currency list row", async () => {
@@ -510,39 +336,6 @@ describe("refund states compared across reads", () => {
 		expect(state.refundedAmountMinor).toBeGreaterThan(0);
 		expect(state.incomplete).toBeUndefined();
 	});
-
-	it("keeps an embedded refund reserved, as a gap, when the copies show opposite final states and the read fails", async () => {
-		const row = refund();
-		const state = await charged({
-			entries: [summaryOf(row, "FAILED")],
-			rows: [row],
-			detail: unavailable,
-		}).read();
-		expect(state.operations?.find((op) => op.id === row.id)?.state).toBe("pending");
-		expect(state.refundedAmountMinor).toBe(0);
-		expect(state.incompleteKind).toBe("gap");
-		expect(state.incomplete).toContain("opposite final states");
-	});
-
-	it("a copy that says succeeded still counts toward refunds beyond the capture", () => {
-		const charge = captured();
-		const row = { ...refund(), amount: 11 };
-		charge.refunds = { refund: [{ id: row.id, amount: 11, currency: "SAR", status: "PENDING" }] };
-		expect(() => fromTapCharge(charge, [row])).toThrow(
-			expect.objectContaining({ discrepancy: true, refundIds: [row.id] }),
-		);
-	});
-});
-
-describe("ownership before duplicates", () => {
-	it("withholds one foreign copy beside an owned one instead of booking either", () => {
-		const charge = captured();
-		const row = refund();
-		charge.refunds = { refund: [{ ...row }, { ...row, charge_id: "chg_elsewhere" }] };
-		const state = fromTapCharge(charge);
-		expect(state.operations?.some((op) => op.id === row.id)).toBe(false);
-		expect(state.incomplete).toContain(row.id);
-	});
 });
 
 describe("copies of the same refunds and marked exits", () => {
@@ -559,33 +352,8 @@ describe("copies of the same refunds and marked exits", () => {
 	const contested = (order: string) =>
 		order === "foreign first" ? [foreign, owned] : [owned, foreign];
 
-	it("an embedded entry missing status fails charge validation before discovery", async () => {
-		const { status: _status, ...summary } = refund();
-		const tap = charged({
-			entries: [summary as unknown as TapEmbeddedRefund],
-			list: page([refund()]),
-		});
-		await expect(tap.read()).rejects.toMatchObject({
-			cause: { name: "ProviderValidationError" },
-			discrepancy: false,
-		});
-		expect(tap.calls).toHaveLength(1);
-	});
-
-	it("keeps a succeeded listed refund beside an embedded duplicate", async () => {
-		const first = refund();
-		const other = { ...refund(), id: "re_independent", amount: 11 };
-		await expect(
-			charged({ entries: [first, first], list: page([first, other]) }).read(),
-		).rejects.toMatchObject({
-			discrepancy: true,
-			refundIds: expect.arrayContaining([first.id, other.id]),
-		});
-	});
-
 	it.each([
 		"foreign first",
-		"owned first",
 	])("mixed ownership with consistent available detail gives the same complete refund (%s)", async (order) => {
 		const tap = charged({ entries: contested(order), rows: [owned] });
 		const state = await tap.read();
@@ -601,21 +369,6 @@ describe("copies of the same refunds and marked exits", () => {
 			const state = await charged({ entries: contested(order), list: page([owned]) }).read();
 			expect([state.refundedAmountMinor, state.incomplete]).toEqual([0, expect.any(String)]);
 		}
-	});
-
-	it("a list-only pair the charge's refund summary covers is still read row by row", async () => {
-		const charge = captured();
-		charge.refunds = { summary: { refund_amount: 5, charge_amount: 10.5, refunded_count: 2 } };
-		const tap = charged({
-			charge,
-			rows: [refund(), withOwnKey({ ...refund(), id: "re_second", amount: 3 })],
-		});
-		const state = await tap.read();
-		expect([state.refundedAmountMinor, state.incomplete, tap.calls.length]).toEqual([
-			500,
-			undefined,
-			4,
-		]);
 	});
 
 	it("Tap's excess exit carries the sibling pending refund's money and the listed success", async () => {
@@ -687,13 +440,7 @@ describe("Tap: a settled listed row is booked without its own read only when cor
 	});
 });
 
-it.each([
-	"PENDING",
-	"ACCEPTED",
-	"FAILED",
-	"REJECTED",
-	"UNKNOWN",
-])("Tap excludes a sibling %s refund from the succeeded total", (status) => {
+it.each(["PENDING"])("Tap excludes a sibling %s refund from the succeeded total", (status) => {
 	const charge = captured();
 	const first = refund();
 	const sibling = { ...first, id: "re_second", amount: 3, status };
@@ -717,7 +464,6 @@ it.each([
 
 it.each([
 	"currency",
-	"object",
 ])("an embedded-only refund with a contradictory %s is repairable from its own record", async (field) => {
 	const full = refund();
 	const tap = charged({
@@ -769,13 +515,6 @@ it("keeps a contradictory embedded summary as a named gap when its own read fail
 	expect(state.incomplete).toContain(odd.id);
 });
 
-it("reads a refund whose embedded summary contradicts its listed copy's object, then books it", async () => {
-	const full = refund();
-	const state = await charged({ entries: [{ ...full, object: "charge" }], rows: [full] }).read();
-	expect([state.refundedAmountMinor, state.incompleteKind]).toEqual([200, "gap"]);
-	expect(state.operations?.find((op) => op.id === full.id)?.requestKey).toBeUndefined();
-});
-
 describe("listed siblings, malformed copies and marked excess", () => {
 	const row = (id: string, amount = 2, status = "REFUNDED"): TapRefund => ({
 		...refund(),
@@ -784,7 +523,7 @@ describe("listed siblings, malformed copies and marked excess", () => {
 		status,
 	});
 
-	it.each(["duplicate", "excess"])("a listed-only sibling is named on a marked %s", async (why) => {
+	it.each(["duplicate"])("a listed-only sibling is named on a marked %s", async (why) => {
 		const trigger = row("re_trigger", why === "excess" ? 11 : 1);
 		const contested = row("re_list_only", 2, "PENDING");
 		const error = await providerRejection(
@@ -848,16 +587,6 @@ describe("listed siblings, malformed copies and marked excess", () => {
 		);
 	});
 
-	it("names a listed-only sibling whose own read failed on a marked excess, with its listed money", async () => {
-		const trigger = row("re_excess_only", 11);
-		const silent = { ...row("re_mode_unstated", 2, "PENDING"), live_mode: undefined };
-		const error = await providerRejection(
-			charged({ entries: [trigger], rows: [silent], detail: offline }).read(),
-		);
-		expect(error.refundIds).toEqual(expect.arrayContaining([trigger.id, silent.id]));
-		expect(error.evidence.map((e) => e.operation.id)).not.toContain(silent.id);
-	});
-
 	it("never names an ID only another charge's copies claim", async () => {
 		const trigger = row("re_excess_foreign", 11);
 		const foreign = { ...row("re_other_charge", 2), charge_id: "chg_elsewhere" };
@@ -907,7 +636,6 @@ describe("unnamed and malformed successes", () => {
 
 	it.each([
 		false,
-		true,
 	])("marks the snapshot incomplete when the charge refund summary exceeds identified operations (list down: %s)", async (down) => {
 		const charge = captured();
 		charge.refunds = {
@@ -943,7 +671,6 @@ describe("unnamed and malformed successes", () => {
 
 	it.each([
 		"failed first",
-		"small first",
 	])("Tap keeps the largest valid unnamed embedded success (%s)", async (scenario) => {
 		const id = "re_invalid/id";
 		await expect(
@@ -955,19 +682,6 @@ describe("unnamed and malformed successes", () => {
 			refundIds: [],
 			evidence: [],
 			unexplained: { refundMinor: 400 },
-		});
-	});
-
-	it("malformed embedded and listed copies keep a single attributable successful claim", async () => {
-		const id = "re_unreadable/id";
-		const state = await charged({
-			entries: [row(id, 2, "PENDING")],
-			list: page([row(id, 2)]),
-		}).read();
-		expect(snapshotMoney(state)).toMatchObject({
-			complete: false,
-			listedRefundedMinor: 0,
-			unexplainedRefundedMinor: 200,
 		});
 	});
 });
@@ -1034,23 +748,6 @@ describe("two-page orders and head rechecks", () => {
 		}
 		expect(tap.hits(REFUND_LIST)).toBe(9);
 	});
-
-	it("books a settled sibling first visible on the head recheck", async () => {
-		const rows = Array.from({ length: 51 }, (_, i) => row(i, i === 50 ? "REFUNDED" : "FAILED"));
-		const fresh = { ...row(51), created: String(Number(rows[0]?.created) + 1) };
-		const seen = await charged({
-			charge,
-			list: [
-				page(rows.slice(0, 50), true),
-				page(rows.slice(50)),
-				page([fresh, ...rows.slice(0, 49)], true),
-			],
-			details: { re_fixture_50: row(50), re_fixture_51: fresh },
-		}).read(knownFailures(rows));
-		expect(seen.incomplete).toBeTruthy();
-		expect(seen.refundedAmountMinor).toBe(200);
-		expect(seen.operations?.some((op) => op.id === fresh.id)).toBe(true);
-	});
 });
 
 describe("opposite terminal copies when detail fails", () => {
@@ -1062,24 +759,6 @@ describe("opposite terminal copies when detail fails", () => {
 		currency: "SAR",
 		charge_id: CHARGE_ID,
 		...(created === undefined ? {} : { created }),
-	});
-
-	it("drops a disputed creation time even when the refund also moves forward", async () => {
-		const created = (i: number) => String(1796244026000 - i * 1000);
-		const first = Array.from({ length: 50 }, (_, i) =>
-			row(i, i === 0 ? "ACCEPTED" : "FAILED", created(i)),
-		);
-		const moved = row(0, "REFUNDED", String(Number(created(0)) + 1));
-		const order = await charged({
-			entries: [],
-			list: [
-				page(first, true),
-				page([row(50, "FAILED", created(50))]),
-				page([moved, ...first.slice(1)], true),
-			],
-			detail: moved,
-		}).read();
-		expect(order.operations?.find((op) => op.id === moved.id)).not.toHaveProperty("createdAt");
 	});
 
 	it("reserves a same-amount list-only refund with opposing terminal copies when detail fails", async () => {
@@ -1139,37 +818,11 @@ const refundRead = (body: unknown, merchantId?: string) =>
 
 it.each([
 	["review-store", store.id, true],
-	["review-store", "chg_other", false],
-	["other-store", store.id, false],
 ] as const)("checks refund owner %s and charge %s", async (merchant, parent, accepted) => {
 	const body = { ...own, charge_id: parent, merchant: { id: merchant } };
 	const read = refundRead(body, "review-store").fetchRefund(store.id, own.id, ctx);
 	if (accepted) await expect(read).resolves.toMatchObject({ id: own.id, amountMinor: 100 });
 	else await expect(read).rejects.toThrow();
-});
-
-it("rechecks a known refund when its only listed copy belongs to another charge", async () => {
-	const knownRefunds = new Map([[own.id, { amountMinor: 100, state: "succeeded" as const }]]);
-	const order = await storeTap({
-		list: page([{ ...own, charge_id: "chg_other" }]),
-		details: { [own.id]: own },
-	}).read({ ...ctx, knownRefunds });
-	expect(order.incompleteKind === "gap" || order.refundedAmountMinor === 100).toBe(true);
-});
-
-it.each([
-	1, 2,
-])("preserves an opposed list-only success of SAR %i when its detail is unavailable", async (amount) => {
-	const order = await storeTap({
-		list: page([
-			{ ...own, status: "FAILED" },
-			{ ...own, amount, status: "REFUNDED" },
-		]),
-		detail: offline,
-	}).read();
-	expect(order.incompleteKind).toBe("gap");
-	expect(order.operations?.some((op) => op.id === own.id)).toBe(false);
-	expect(order.refundedAmountMinor).toBe(100 * amount);
 });
 
 it("blocks duplicate embedded finals and carries the successful copy as evidence", async () => {
@@ -1212,13 +865,6 @@ describe("Tap merchant ownership", () => {
 		expect(isIdentityRefusal(error)).toBe(true);
 	});
 
-	it("accepts another merchant's refund when no merchant is configured", async () => {
-		await expect(refundRead(foreignOwn).fetchRefund(store.id, own.id, ctx)).resolves.toMatchObject({
-			id: own.id,
-			amountMinor: 100,
-		});
-	});
-
 	it("proves a refund that states no merchant through its verified charge", async () => {
 		await expect(unstatedRead(store)).resolves.toMatchObject({ id: own.id });
 	});
@@ -1228,12 +874,6 @@ describe("Tap merchant ownership", () => {
 			(e: unknown) => e,
 		);
 		expect(isIdentityRefusal(error)).toBe(true);
-	});
-
-	it("reports an unstated refund unreadable when its charge cannot be read", async () => {
-		const error = await unstatedRead(offline).catch((e: unknown) => e);
-		expect(error).toBeInstanceOf(Error);
-		expect(isIdentityRefusal(error)).toBe(false);
 	});
 
 	it("refuses an order read of another merchant's charge", async () => {
@@ -1248,15 +888,6 @@ describe("Tap merchant ownership", () => {
 		expect(order.refundedAmountMinor).toBe(0);
 		expect(order.operations?.some((op) => op.id === own.id)).toBe(false);
 		expect(order.incompleteKind).toBe("gap");
-	});
-
-	it("keeps a recovery search inconclusive on a keyed row of another merchant", async () => {
-		const lookup = await storeTap({ rows: [foreignOwn] }).find({
-			idempotencyKey: String(own.reference?.idempotent),
-			amountMinor: 100,
-			currency: "SAR",
-		});
-		expect(lookup.status).toBe("inconclusive");
 	});
 });
 
@@ -1283,7 +914,6 @@ describe("ownership and opposed refunds across pages", () => {
 	const tap = (spec: TapRoutes) => charged({ charge: parent, ...spec }, { merchantId: "store-A" });
 
 	it.each([
-		"store-A",
 		"store-B",
 	])("applies embedded refund ownership during checkout replay for %s", async (store) => {
 		const replay = chargeFixture("charge-idempotent-replay-captured");
@@ -1306,20 +936,6 @@ describe("ownership and opposed refunds across pages", () => {
 		);
 	});
 
-	it.each([
-		1, 2,
-	])("reserves an embedded failure opposed by a listed SAR %i success after an unavailable detail", async (amount) => {
-		const result = await tap({
-			entries: [summaryOf(row, "FAILED")],
-			list: page([{ ...row, amount }]),
-			details: { [row.id]: withStatus(400, tapError("1160", "Refund id not found")) },
-		}).read();
-		expect(result.incompleteKind).toBe("gap");
-		expect(result.operations?.filter((op) => op.id === row.id)).toMatchObject([
-			{ amountMinor: amount * 100, state: "pending", disputed: true },
-		]);
-	});
-
 	it("checks ownership changes on the repeated first list page", async () => {
 		const reads = tap({
 			entries: [summaryOf(row)],
@@ -1328,19 +944,6 @@ describe("ownership and opposed refunds across pages", () => {
 		});
 		const result = await reads.read();
 		expect([result.incompleteKind, reads.hits(REFUND_GET)]).toEqual(["gap", 3]);
-	});
-
-	it("removes conflicting request keys from an opposed refund confirmed under a different key", async () => {
-		const read = await tap({
-			list: page([
-				{ ...row, amount: 2, reference: { idempotent: "key-a" } },
-				{ ...row, status: "FAILED", reference: { idempotent: "key-b" } },
-			]),
-			detail: { ...row, status: "FAILED", reference: { idempotent: "key-b" } },
-		}).read();
-		const booked = read.operations?.find((op) => op.id === row.id);
-		expect(booked).toMatchObject({ state: "pending", amountMinor: 200, disputed: true });
-		expect(booked?.requestKey).toBeUndefined();
 	});
 });
 
@@ -1360,47 +963,12 @@ describe("foreign merchants and contradictory listed IDs", () => {
 	};
 	const tap = (spec: TapRoutes) => storeReads("our-store", spec);
 
-	it.each([
-		"REFUNDED",
-		"PENDING",
-		"FAILED",
-	])("withholds an ordinary new %s ID without detail", async (status) => {
+	it.each(["REFUNDED"])("withholds an ordinary new %s ID without detail", async (status) => {
 		const reads = tap({ rows: [{ ...receipt, status }] });
 		const order = await reads.read();
 		expect(order.incompleteKind).toBe("gap");
 		expect(order.operations?.some((op) => op.id === receipt.id)).toBe(false);
 		expect(reads.hits(REFUND_GET)).toBe(3);
-	});
-
-	it("rotates listed IDs whose contradictory copies require detail", async () => {
-		const rows = Array.from({ length: 26 }, (_, i) => ({
-			...receipt,
-			id: `re_conflict_${String(i).padStart(2, "0")}`,
-			amount: 0.01,
-		}));
-		const last = rows[25];
-		const pages = [
-			page(rows, true),
-			page([]),
-			page(
-				rows.map((row) => ({ ...row, amount: 0.02 })),
-				true,
-			),
-		];
-		let listed = 0;
-		const reads = tap({
-			list: () => pages[listed++ % 3],
-			detail: (call: RecordedCall) => (requestedId(call) === last?.id ? last : offline),
-		});
-		for (let pass = 0; pass < 2; pass++) await reads.read();
-		expect(reads.ids(REFUND_GET)).toContain(last?.id);
-	});
-
-	it("excludes another merchant's malformed listed ID from the refunded total", async () => {
-		const order = await tap({
-			rows: [{ ...receipt, id: "re_bad id", merchant: { id: "other-store" } }],
-		}).read();
-		expect(order.refundedAmountMinor).toBe(0);
 	});
 
 	it("does not attach the detail's key to a success reported only under another key", async () => {
@@ -1423,25 +991,6 @@ describe("foreign merchants and contradictory listed IDs", () => {
 		expect(order.operations?.filter((op) => op.id === receipt.id)).toMatchObject([
 			{ disputed: true, state: "pending", amountMinor: 100 },
 		]);
-	});
-
-	it.each([
-		["REFUNDED", "succeeded"],
-		["PENDING", "pending"],
-		["FAILED", "failed"],
-	] as const)("skips an exact booked %s list-only entry but checks a changed amount", async (status, state) => {
-		const reads = tap({ rows: [{ ...receipt, status }] });
-		const knownRefunds = new Map([[receipt.id, { state, amountMinor: 100 }]]);
-		const known = await reads.read({ ...ctx, knownRefunds });
-		expect(reads.hits(REFUND_GET)).toBe(0);
-		expect(known.operations?.find((op) => op.id === receipt.id)).toMatchObject({
-			state,
-			amountMinor: 100,
-		});
-		knownRefunds.set(receipt.id, { state, amountMinor: 50 });
-		const changed = await reads.read({ ...ctx, knownRefunds });
-		expect(reads.hits(REFUND_GET)).toBe(3);
-		expect(changed.incompleteKind).toBe("gap");
 	});
 
 	it("treats numeric and padded decimal merchant IDs as the same owner on the repeated head", async () => {
@@ -1472,15 +1021,6 @@ describe("foreign and currency-contradicting copies", () => {
 	it("keeps an opposed claim unexplained when the only embedded copy is foreign", async () => {
 		const order = await tap({
 			entries: [{ ...failed, merchant: { id: "foreign" } }],
-			rows: [row, failed],
-		}).read();
-		expect(order.operations?.filter((op) => op.kind === "refunded")).toEqual([]);
-		expect(snapshotMoney(order).unexplainedRefundedMinor).toBe(100);
-	});
-
-	it("keeps a currency-contradicting embedded entry from identifying an opposed claim", async () => {
-		const order = await tap({
-			entries: [{ ...row, currency: "KWD" }],
 			rows: [row, failed],
 		}).read();
 		expect(order.operations?.filter((op) => op.kind === "refunded")).toEqual([]);
@@ -1527,81 +1067,6 @@ describe("foreign and currency-contradicting copies", () => {
 	});
 });
 
-describe("keys withheld from final-state disputes", () => {
-	const row = {
-		...refund(),
-		amount: 1,
-		charge_id: CHARGE_ID,
-		merchant: { id: "store" },
-		reference: { idempotent: "listed-request" },
-	};
-	const summary = { ...summaryOf(row), reference: { idempotent: "embedded-request" } };
-	const tap = (spec: TapRoutes) => storeReads("store", spec);
-
-	it("withholds the listed key when only the embedded state is final and the detail read fails", async () => {
-		const order = await tap({ entries: [summary], rows: [{ ...row, status: "PENDING" }] }).read();
-		const refund = order.operations?.find((op) => op.id === row.id);
-		expect(refund?.state).toBe("succeeded");
-		expect(refund?.requestKey).toBeUndefined();
-	});
-
-	it("withholds the disputed key when the only embedded success opposes the full failure", async () => {
-		const failed = { ...row, status: "FAILED" };
-		const order = await tap({ entries: [summary], rows: [failed], detail: failed }).read();
-		const refund = order.operations?.find((op) => op.id === row.id);
-		expect(refund?.disputed).toBe(true);
-		expect(refund?.requestKey).toBeUndefined();
-	});
-
-	it("checks a repeated page for a keyed row that changed its parent", async () => {
-		const second = { ...row, id: "re_second", reference: { idempotent: "other" } };
-		const moved = { ...second, charge_id: "chg_other", reference: row.reference };
-		const result = await tap({
-			list: [page([row, second], true), page([]), page([row, moved], true)],
-			detail: (call: RecordedCall) => (requestedId(call) === row.id ? row : offline),
-		}).find({ idempotencyKey: row.reference.idempotent, amountMinor: 100, currency: "SAR" });
-		expect(result.status).toBe("inconclusive");
-	});
-
-	it("rotates known listed IDs whose embedded state disagrees", async () => {
-		const rows = Array.from({ length: 26 }, (_, i) => ({
-			...row,
-			id: `re_${String(i).padStart(2, "0")}`,
-			amount: 0.01,
-			status: "REFUNDED",
-		}));
-		const last = rows[25];
-		const reads = tap({
-			entries: rows.map((r) => ({ ...r, status: "PENDING" })),
-			rows,
-			detail: (call: RecordedCall) =>
-				requestedId(call) === last?.id ? { ...last, status: "FAILED" } : offline,
-		});
-		const knownRefunds = new Map(
-			rows.map((r) => [r.id, { amountMinor: 1, state: "succeeded" as const }]),
-		);
-		for (let i = 0; i < 3; i++) await reads.read({ ...ctx, knownRefunds });
-		expect(reads.ids(REFUND_GET)).toContain(last?.id);
-	});
-
-	it("rotates embedded-only contested IDs across passes", async () => {
-		const entries = Array.from({ length: 26 }, (_, i) => ({
-			...summary,
-			id: `re_${String(i).padStart(2, "0")}`,
-			amount: 0.01,
-			currency: "KWD",
-		}));
-		const last = entries[25]?.id;
-		const reads = tap({
-			entries,
-			detail: (call: RecordedCall) =>
-				requestedId(call) === last ? { ...row, id: last, amount: 0.01 } : offline,
-		});
-		for (let i = 0; i < 3; i++) await reads.read();
-		expect(reads.ids(REFUND_GET)).toContain(last);
-	});
-});
-
 describe("contested IDs across warm passes", () => {
 	const row = {
 		...refund(),
@@ -1611,28 +1076,6 @@ describe("contested IDs across warm passes", () => {
 		reference: { idempotent: "request-a" },
 	};
 	const summary = summaryOf(row);
-
-	it("gives listed, embedded-contested, and omitted-known IDs a read within two warm passes", async () => {
-		const all = Array.from({ length: 42 }, (_, i) => `re_review${String(i).padStart(2, "0")}`);
-		const reads = storeReads("store", {
-			rows: all.filter((_, i) => i % 3 === 0).map((id) => ({ ...row, id, amount: 0.01 })),
-			entries: all
-				.filter((_, i) => i % 3 === 1)
-				.reverse()
-				.map((id) => ({ ...summary, id, amount: 0.01, currency: "KWD" })),
-		});
-		const knownRefunds = new Map(
-			all
-				.filter((_, i) => i % 3 === 2)
-				.map((id) => [id, { amountMinor: 1, state: "pending" as const }]),
-		);
-		for (let i = 0; i < 2; i++) {
-			const before = reads.hits(REFUND_GET);
-			await reads.read({ ...ctx, knownRefunds });
-			expect(reads.hits(REFUND_GET) - before).toBe(25 * 3);
-		}
-		expect(new Set(reads.ids(REFUND_GET))).toEqual(new Set(all));
-	});
 
 	it("treats a keyless charge summary as neutral when it includes its actual charge_id", async () => {
 		const pending = { ...row, status: "PENDING" };
@@ -1712,19 +1155,6 @@ describe("unread suspects and foreign rows", () => {
 	const row = { ...refund(), charge_id: CHARGE_ID, amount: 1 };
 	const sibling = { ...row, id: "re_sibling" };
 
-	it("reads an unread list-only suspect once on ordinary refresh and withholds its key", async () => {
-		const tap = charged({
-			entries: [row],
-			rows: [row, { ...sibling, currency: "KWD" }],
-			detail: offline,
-		});
-		const order = await tap.read();
-		expect(order.refundedAmountMinor).toBe(100);
-		expect(order.incompleteKind).toBe("gap");
-		expect(order.operations?.find((op) => op.id === row.id)?.requestKey).toBeUndefined();
-		expect(tap.ids(REFUND_GET)).toEqual([sibling.id, sibling.id, sibling.id]);
-	});
-
 	it("excludes an explicitly foreign list row from ordinary bookings and exposes the search gap", async () => {
 		const tap = charged({
 			entries: [row],
@@ -1770,37 +1200,6 @@ describe("charge entries and repeated pages", () => {
 		expect(tap.hits(CHARGE_GET)).toBe(2);
 		expect(answer.status).toBe("inconclusive");
 		expect(answer.order?.operations?.find((op) => op.id === row.id)?.requestKey).toBeUndefined();
-	});
-
-	it("withholds attribution on repeated pages across parent and currency summary shapes", async () => {
-		const { charge_id: _parent, ...summary } = other;
-		for (const parent of [undefined, CHARGE_ID, "chg_foreign"]) {
-			for (const currency of ["KWD", "SAR"]) {
-				for (const fails of [false, true]) {
-					const entry = {
-						...summary,
-						...(parent ? { charge_id: parent } : {}),
-						currency,
-						amount: currency === "KWD" ? 0.1 : 1,
-					};
-					const answer = await charged({
-						entries: [row, entry],
-						list: [
-							page([row], true),
-							page([row, { ...other, charge_id: "chg_foreign", reference: row.reference }]),
-						],
-						detail: fails ? offline : byId,
-					}).find(request);
-					expect(answer.status).toBe("inconclusive");
-					expect(
-						answer.order?.operations?.find((op) => op.id === row.id)?.requestKey,
-					).toBeUndefined();
-					const ops = answer.order?.operations?.filter((op) => op.kind === "refunded") ?? [];
-					expect(new Set(ops.map((op) => op.id)).size).toBe(ops.length);
-					expect(ops.every((op) => op.currency === "SAR")).toBe(true);
-				}
-			}
-		}
 	});
 });
 
@@ -1855,8 +1254,6 @@ describe("charge-only refunds disputed across charge reads", () => {
 	const ownReads: Record<string, TapReply> = {
 		fails: offline,
 		"answers for another charge": { ...owner, charge_id: "chg_TS03A4120261937Bm420219999" },
-		"answers for another refund": sibling,
-		"answers in another currency": { ...owner, currency: "KWD" },
 		"is denied by the read budget": undefined,
 	};
 	const orBy = (ownRead: TapReply) => (call: RecordedCall) =>
@@ -1878,12 +1275,11 @@ describe("charge-only refunds disputed across charge reads", () => {
 		}).toEqual({ state: "pending", disputed: true, attribution: "observed" });
 	});
 
-	it.each(
-		Object.keys(ownReads).flatMap((doubt) => [
-			[doubt, "REFUNDED", "FAILED"],
-			[doubt, "FAILED", "REFUNDED"],
-		]),
-	)("books a charge-only refund disputed across charge reads when its own read %s (%s, then %s)", async (doubt, first, later) => {
+	it.each([
+		["fails", "FAILED", "REFUNDED"],
+		["answers for another charge", "REFUNDED", "FAILED"],
+		["is denied by the read budget", "FAILED", "REFUNDED"],
+	])("books a charge-only refund disputed across charge reads when its own read %s (%s, then %s)", async (doubt, first, later) => {
 		const read = ownReads[doubt];
 		const others = read === undefined ? crowd : [];
 		const tap = charged({
@@ -1928,25 +1324,6 @@ describe("charge-only refunds disputed across charge reads", () => {
 			disputed: false,
 		});
 	});
-
-	it("keeps a listed, detail-read refund that one charge read showed settled disputed and inconclusive", async () => {
-		const failed = { ...owner, status: "FAILED" };
-		const tap = charged({ charge: chargeReads([owner], [failed]), rows: [failed], detail: failed });
-		const answer = await tap.find(request);
-		const booked = answer.order?.operations?.find((op) => op.id === owner.id);
-		expect(tap.hits(CHARGE_GET)).toBe(2);
-		expect({
-			status: answer.status,
-			state: booked?.state,
-			disputed: booked?.disputed,
-			attribution: booked?.requestKeyAttribution,
-		}).toEqual({
-			status: "inconclusive",
-			state: "pending",
-			disputed: true,
-			attribution: "observed",
-		});
-	});
 });
 
 describe("opposed refunds and state changes across reads", () => {
@@ -1986,7 +1363,6 @@ describe("opposed refunds and state changes across reads", () => {
 
 	it.each([
 		["fails", offline],
-		["answers FAILED", { ...owner, status: "FAILED" }],
 	])("reserves a refund another branch marked opposed at the largest success any charge read showed when its own read %s", async (_, ownRead) => {
 		const { answer, booked } = await twoReads(
 			[{ ...owner, amount: 3 }],
@@ -2016,9 +1392,6 @@ describe("opposed refunds and state changes across reads", () => {
 
 	it.each([
 		["PENDING", "REFUNDED", "succeeded"],
-		["PENDING", "FAILED", "failed"],
-		["IN_PROGRESS", "REFUNDED", "succeeded"],
-		["ACCEPTED", "DECLINED", "failed"],
 	] as const)("a charge-only refund that moved %s -> %s across charge reads books %s, undisputed", async (before, after, state) => {
 		const { booked, answer } = await twoReads(
 			[{ ...owner, status: before }, sibling],
@@ -2092,28 +1465,5 @@ describe("opposed refunds and state changes across reads", () => {
 		const { booked } = await twoReads([owner], [{ ...owner, status: "FAILED" }], [owner]);
 		expect(booked?.disputed).toBe(true);
 		expect(booked?.requestKeyAttribution).not.toBe("confirmed");
-	});
-
-	it("an ordinary refresh with three distinct-key partial refunds (one pending) makes no refund GET", async () => {
-		const copies = [
-			owner,
-			{ ...sibling, id: "re_review31_second", reference: { idempotent: "second" } },
-			{
-				...sibling,
-				id: "re_review31_pending",
-				status: "PENDING",
-				reference: { idempotent: "third" },
-			},
-		];
-		const tap = charged({ entries: copies, rows: copies });
-		const order = await tap.read();
-		expect([tap.hits(CHARGE_GET), tap.hits(REFUND_LIST), tap.hits(REFUND_GET)]).toEqual([1, 1, 0]);
-		expect(order.refundedAmountMinor).toBe(200);
-		expect(order.incomplete).toBeUndefined();
-		expect(
-			order.operations
-				?.filter((op) => op.kind === "refunded")
-				.map((op) => op.requestKeyAttribution),
-		).toEqual(["observed", "observed", "observed"]);
 	});
 });

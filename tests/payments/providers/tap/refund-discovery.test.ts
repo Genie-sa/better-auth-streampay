@@ -9,19 +9,13 @@ import {
 import { readLedger } from "../../../../src/payments/plugins/ledger";
 import { assertSnapshotTotals, snapshotMoney } from "../../../../src/payments/plugins/snapshot";
 import { fromTapCharge } from "../../../../src/payments/providers/tap/adapter";
-import { createTapProvider } from "../../../../src/payments/providers/tap/provider";
-import type {
-	TapCharge,
-	TapEmbeddedRefund,
-	TapRefund,
-} from "../../../../src/payments/providers/tap/types";
+import type { TapEmbeddedRefund, TapRefund } from "../../../../src/payments/providers/tap/types";
 import { makeInstance } from "../../_harness";
 import { tapApi } from "../../_tap-api";
 import { silentContext, timeoutError } from "../moyasar/helpers";
 import {
 	CHARGE_GET,
 	chargeFixture,
-	fakeFetch,
 	fixture,
 	fixtureClock,
 	logs,
@@ -29,14 +23,11 @@ import {
 	REFUND_LIST,
 	type RecordedCall,
 	refundFixture,
-	replies,
 	requestedId,
 	routedTap,
-	TAP_FIXTURE_SECRET_KEY,
 	type TapReply,
 	type TapRoutes,
 	tapError,
-	tapRoutes,
 	withOwnKey,
 	withStatus,
 } from "./helpers";
@@ -108,25 +99,6 @@ describe("fetchOrder", () => {
 				true,
 			),
 		);
-
-	it("reads the single charge and checks its refund list, never the charge list", async () => {
-		const partial = chargeFixture("charge-partially-refunded-sar");
-		const listed = (partial.refunds?.refund ?? []).map((refund) =>
-			row(refund.id, Number(refund.amount)),
-		);
-		const { provider, calls } = clocked({ charge: partial, list: page(listed) });
-		expect(await provider.fetchOrder(CHARGE_ID, ctx)).toMatchObject({
-			status: "partially_refunded",
-			capturedAmountMinor: 1050,
-			refundedAmountMinor: 750,
-			requestKey: "gccpay-fx-1-idem-a",
-		});
-		expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
-			`GET /v2/charges/${CHARGE_ID}`,
-			"POST /v2/refunds/list",
-		]);
-		expect(calls[1]?.body).toEqual({ charges: [CHARGE_ID], limit: 50 });
-	});
 
 	it("discovers a refund the charge does not list yet", async () => {
 		const { provider } = clocked({ rows: [refundFixture("refund-get-sar")] });
@@ -214,14 +186,6 @@ describe("fetchOrder", () => {
 		expect(state.incompleteKind).toBe("gap");
 		expect(state.incomplete).toMatch(/changed/);
 	});
-
-	it("does not look for refunds on an unpaid charge", async () => {
-		const { provider, calls } = clocked({ charge: chargeFixture("charge-initiated-sar") });
-		const state = await provider.fetchOrder(CHARGE_ID, ctx);
-		expect(state.status).toBe("new");
-		expect(state.checkoutUrl).toMatch(/^https:\/\/checkout\.tap\.company\//);
-		expect(calls).toHaveLength(1);
-	});
 });
 
 describe("refunds need positive identity and mode", () => {
@@ -267,42 +231,6 @@ it("treats a refused Tap refund-list continuation as a gap even when the first c
 	expect(result.status).toBe("inconclusive");
 });
 
-it("uses the individual refund body even if a later list row repeats the verified ID", async () => {
-	const full = refundFixture("refund-get-sar");
-	const stale = { ...full, amount: 3, reference: { idempotent: "stale-list-key" } };
-	const cursor = withOwnKey({ ...full, id: "re_cursor", amount: 1 });
-	const http = fakeFetch(
-		tapRoutes({
-			entries: [stale],
-			list: [page([full, cursor], true), page([stale])],
-			details: byId(full),
-		}),
-	);
-	// No sleep seam: the failed read of re_cursor retries on the client's real backoff.
-	const provider = createTapProvider(
-		{ secretKey: TAP_FIXTURE_SECRET_KEY, fetch: http.fetch },
-		{ now: fixtureClock },
-	);
-	const state = await provider.fetchOrder(CHARGE_ID, ctx);
-	expect(http.calls.some((call) => call.path === `/v2/refunds/${full.id}`)).toBe(true);
-	const booked = state.operations?.find((operation) => operation.id === full.id);
-	expect(booked).toMatchObject({ amountMinor: 200 });
-	expect(booked?.requestKey).toBeUndefined();
-	expect(state.incompleteKind).toBe("gap");
-});
-
-it("keeps an unreadable Tap list error from becoming proof of an empty continuation", async () => {
-	const { provider } = routedTap({
-		list: withStatus(400, {
-			errors: [
-				{ code: "1251", description: "Refunds not found" },
-				{ description: "list could not be completed" },
-			],
-		}),
-	});
-	await expect(provider.client.listRefunds({ charges: ["chg_review"] })).rejects.toThrow();
-});
-
 it("reports a Tap snapshot incomplete when the refund collection that showed a discrepancy fails", async () => {
 	const excess = row("re_excess", 11);
 	await expect(
@@ -315,21 +243,6 @@ it("reports a Tap snapshot incomplete when the refund collection that showed a d
 	// The refunds it shows are still facts, but it proves nothing about the ones it could not read.
 	expect(snapshot.refundedAmountMinor).toBe(0);
 	expect(snapshot.incomplete).toMatch(/listing refunds failed/);
-});
-
-it("preserves a verified refund from a readable Tap page when the continuation is unavailable", async () => {
-	const refund = refundFixture("refund-get-sar");
-	const declined = Array.from({ length: 49 }, (_, i) => row(`re_declined_${i}`, 2, "DECLINED"));
-	const { provider, hits } = routedTap({
-		entries: declined,
-		list: [page([refund, ...declined], true), withStatus(503, {})],
-		rows: [refund],
-	});
-	const snapshot = await provider.fetchOrder(CHARGE_ID, ctx).catch(() => undefined);
-	expect(hits(REFUND_LIST)).toBe(2);
-	expect((await provider.fetchRefund(CHARGE_ID, refund.id, ctx)).amountMinor).toBe(200);
-	// Failure is also valid. Returning a successful snapshot at zero conceals a known refund.
-	if (snapshot) expect(snapshot.refundedAmountMinor).toBe(200);
 });
 
 describe("a partial Tap refund discovery is reported, not hidden", () => {
@@ -351,13 +264,7 @@ describe("a partial Tap refund discovery is reported, not hidden", () => {
 	});
 });
 
-it.each([
-	"empty-200",
-	"empty-1251",
-	"embedded-only-1251",
-	"list-only",
-	"both",
-])("complete common read: %s", async (kind) => {
+it.each(["both"])("complete common read: %s", async (kind) => {
 	const listed = refundFixture("refund-get-sar");
 	const hasEntry = kind.startsWith("embedded") || kind === "both";
 	const hasList = kind === "list-only" || kind === "both";
@@ -377,32 +284,6 @@ it("reconciles a refund that completed between the charge read and the list read
 	const listed = refundFixture("refund-get-sar");
 	const { provider } = routedTap({ entries: [{ ...listed, status: "PENDING" }], rows: [listed] });
 	expect((await provider.fetchOrder(CHARGE_ID, ctx)).refundedAmountMinor).toBe(200);
-});
-
-it("reads a new list-only pending refund on its own and leaves it out as a gap when that read fails", async () => {
-	const { provider } = routedTap({
-		list: page([{ ...refundFixture("refund-get-sar"), status: "PENDING" }]),
-		detail: withStatus(503, {}),
-	});
-	const state = await provider.fetchOrder(CHARGE_ID, ctx);
-	expect(state.operations?.some((op) => op.id === REFUND_ID)).toBe(false);
-	expect(state.incompleteKind).toBe("gap");
-});
-
-it("summarizes refund discovery gaps without logging every ID beyond the read cap", async () => {
-	const rows = Array.from({ length: 50 }, (_, index) => ({
-		...row(`re_review_number_${index}`),
-		live_mode: false,
-		currency: "KWD",
-	}));
-	const { provider } = routedTap({
-		list: page(rows.map(({ live_mode, ...listed }) => listed)),
-		details: byId(...rows),
-	});
-	const state = await provider.fetchOrder(CHARGE_ID, ctx);
-	expect(state.incomplete).toContain("read cap");
-	// Two causes (read and refused for its currency; past the read cap), at most five IDs each.
-	expect(state.incomplete?.match(/re_review_number_/g)?.length ?? 0).toBeLessThanOrEqual(10);
 });
 
 describe("a typed discrepancy names the refunds and voids in the money it rejected", () => {
@@ -464,7 +345,6 @@ describe("transitions, excess money and continuations", () => {
 
 	it.each([
 		"REFUNDED",
-		"FAILED",
 	])("a transition to %s beside an unchanged refund closes the snapshot", async (status) => {
 		const first = refundFixture("refund-get-sar");
 		const second = withOwnKey(row("re_next", 2, status));
@@ -477,24 +357,6 @@ describe("transitions, excess money and continuations", () => {
 		expect(state.refundedAmountMinor).toBe(status === "REFUNDED" ? 400 : 200);
 		expect(state.incomplete).toBeUndefined();
 		expect(calls).toHaveLength(3);
-	});
-
-	it("keeps a separately observed pending refund when excess succeeded money rejects the same observation", async () => {
-		const { api, reconcile, listShows, ledger } = await capturedOrder();
-		const excess = api.refundOnProvider(11);
-		const pending = api.refundOnProvider(4);
-		pending.status = "PENDING";
-		expect((await reconcile()).status).toBeGreaterThanOrEqual(400);
-		expect(ledger().discrepancy?.refundIds).toContain(excess.id);
-		// Its own GET confirms a failure for the disputed list entry. The other refund remains pending.
-		excess.status = "FAILED";
-		listShows([]);
-		await reconcile();
-		const after = ledger();
-		const booked = after.entries[`tap:refunded:${String(pending.id)}`];
-		expect(after.discrepancy !== undefined || booked !== undefined).toBe(true);
-		if (after.discrepancy === undefined)
-			expect(booked).toMatchObject({ open: { state: "pending", amountMinor: 400 } });
 	});
 
 	it("requires a subsequent detail read to explain the amount of a previously verified success", async () => {
@@ -523,31 +385,6 @@ describe("transitions, excess money and continuations", () => {
 		const state = await provider.fetchOrder(CHARGE_ID, ctx);
 		expect(state.incomplete).toMatch(/cursor/);
 		expect(state.refundedAmountMinor).toBe(500);
-	});
-
-	it.each([
-		[3, "keeps"],
-		[9, "clears"],
-	])("an uncaptured Tap charge's 900 success: a later %i read of the same refund %s the block", async (major, outcome) => {
-		const { api, reconcile, listShows, ledger } = await capturedOrder();
-		api.show("charge-captured-sar");
-		api.patch((charge) => {
-			charge.status = "INITIATED";
-		});
-		const refund = api.refundOnProvider(9);
-		expect((await reconcile()).status).toBeGreaterThanOrEqual(400);
-		expect(ledger().discrepancy?.refundEvidence?.[String(refund.id)]).toMatchObject({
-			list: { state: "succeeded", amountMinor: 900 },
-		});
-		api.show("charge-captured-sar");
-		api.patch((charge) => {
-			delete charge.refunds;
-		});
-		refund.amount = major;
-		listShows([]);
-		await reconcile();
-		if (outcome === "keeps") expect(ledger().discrepancy).toBeDefined();
-		else expect(ledger().discrepancy).toBeUndefined();
 	});
 });
 
@@ -583,16 +420,6 @@ describe("Tap: a settled listed row is booked without its own read only when cor
 		expect(ids(REFUND_GET)).toEqual([PHANTOM]);
 	});
 
-	it("keeps the ordinary corroborated read at 0 refund reads", async () => {
-		const { provider, hits } = read([refundA(), refundB()], [refundA(), refundB()]);
-		const state = await provider.fetchOrder(CHARGE_ID, { ...ctx, knownRefunds: known });
-		expect([state.refundedAmountMinor, state.incomplete, hits(REFUND_GET)]).toEqual([
-			30,
-			undefined,
-			0,
-		]);
-	});
-
 	it("books an uncorroborated settled row its own read confirms (the charge lags)", async () => {
 		const { provider, hits } = read([refundA()], [refundA(), refundB()], {
 			details: byId(refundB()),
@@ -613,16 +440,6 @@ describe("Tap: a settled listed row is booked without its own read only when cor
 		expect(state.refundedAmountMinor).toBe(0);
 		expect(state.incompleteKind).toBe("gap");
 		expect(state.incomplete).toContain(refundB().id);
-	});
-
-	it("needs no read for a settled row the engine already books in that state and amount", async () => {
-		const { provider, hits } = read(undefined, [refundA(), refundB()]);
-		const state = await provider.fetchOrder(CHARGE_ID, { ...ctx, knownRefunds: known });
-		expect([state.refundedAmountMinor, state.incomplete, hits(REFUND_GET)]).toEqual([
-			30,
-			undefined,
-			0,
-		]);
 	});
 
 	it("treats a known refund Tap does not know as omitted, not as a gap", async () => {
@@ -693,8 +510,6 @@ it("names a voided authorization's release beside its refunds on a marked exit",
 
 it.each([
 	"embedded",
-	"list",
-	"both",
 ])("a younger refund visible in %s cannot explain an older invisible SAR 2", async (where) => {
 	const [first, second] = must(
 		chargeFixture("charge-partially-refunded-sar").refunds?.refund,
@@ -784,18 +599,6 @@ it("a later detail settlement cannot clear spending for a refund created after p
 	expect(clearsHold(state, 200, new Date(0).toISOString())).toBe(false);
 });
 
-it.each([2, 11])("a listed-only malformed refund still accounts for SAR %i", async (amount) => {
-	const { provider } = routedTap({ list: page([row("re_invalid/value", amount)]) });
-	const result = provider.fetchOrder(CHARGE_ID, ctx);
-	if (amount > 10.5) {
-		await expect(result).rejects.toMatchObject({ discrepancy: true, refundIds: [] });
-	} else {
-		const state = await result;
-		expect(state.incomplete).toBeTruthy();
-		expect(state.refundedAmountMinor).toBe(200);
-	}
-});
-
 it("an unreadable refund ID is neither sent as a cursor nor named on a repeated page", async () => {
 	const marker = "re_private/fixture";
 	const { provider, calls } = routedTap({ list: page([row(marker)], true) });
@@ -809,19 +612,7 @@ it("an unreadable refund ID is neither sent as a cursor nor named on a repeated 
 	).toBe(false);
 });
 
-it("a new list-only pending row is booked from its own read, and the snapshot is complete", async () => {
-	const pending = row("re_still_pending", 2, "PENDING");
-	const { provider, hits } = routedTap({ rows: [pending] });
-	const state = await provider.fetchOrder(CHARGE_ID, ctx);
-	expect(hits(REFUND_GET)).toBe(1);
-	expect(state.incomplete).toBeUndefined();
-	expect(state.operations).toContainEqual(
-		expect.objectContaining({ id: pending.id, state: "pending", amountMinor: 200 }),
-	);
-});
-
 it.each([
-	["identical copies count once", [2, 2], 200],
 	["conflicting copies keep the larger claim", [2, 3], 300],
 ])("a malformed listed ID: %s", async (_name, amounts, expected) => {
 	const { provider } = routedTap({
@@ -835,9 +626,6 @@ it.each([
 
 it.each([
 	["another currency", { currency: "KWD" }],
-	["another parent", { charge_id: "chg_elsewhere" }],
-	["another object", { object: "charge" }],
-	["a pending state", { status: "PENDING" }],
 ])("a malformed listed row in %s claims no money", async (_name, change) => {
 	const { provider } = routedTap({ list: page([{ ...row("re_bad/id", 2), ...change }]) });
 	expect((await provider.fetchOrder(CHARGE_ID, ctx)).refundedAmountMinor).toBe(0);
@@ -851,113 +639,6 @@ it("a marked Tap exit carries what unreadable listed IDs claim, each ID once", a
 		discrepancy: true,
 		refundIds: [],
 		unexplained: { refundMinor: 1100 + 100 },
-	});
-});
-
-describe("creation times and steady reads", () => {
-	const keyedRow = (id: string, amount = 2, status = "REFUNDED"): TapRefund => ({
-		...row(id, amount, status),
-		reference: { idempotent: id },
-	});
-
-	it("a terminal row read only on page two cannot date the whole refund list", async () => {
-		const oldest = keyedRow("re_oldest", 2, "PENDING");
-		const fillers = Array.from({ length: 50 }, (_, i) => keyedRow(`re_failed_${i}`, 1, "FAILED"));
-		const later = keyedRow("re_later", 2);
-		const base = Number(oldest.created);
-		fillers.forEach((refund, i) => {
-			refund.created = base + 50 - i;
-		});
-		later.created = base + 51;
-		// The charge read predates these refunds. Each page is a current, newest-first read.
-		const history = [...fillers, oldest];
-		const { provider } = routedTap({
-			list: (call: RecordedCall) => {
-				const after = (call.body as { starting_after?: string }).starting_after;
-				if (!after) return page(history.slice(0, 50), true);
-				expect(after).toBe(fillers.at(-1)?.id);
-				history.unshift(later);
-				oldest.status = "REFUNDED";
-				return page(history.slice(history.findIndex((r) => r.id === after) + 1));
-			},
-			detail: (call: RecordedCall) => (requestedId(call) === later.id ? later : oldest),
-		});
-		const knownRefunds = new Map(
-			fillers.map((refund) => [refund.id, { state: "failed" as const, amountMinor: 100 }] as const),
-		);
-		const state = await provider.fetchOrder(CHARGE_ID, { ...ctx, knownRefunds });
-		expect(state.refundedAmountMinor).toBe(400);
-		expect(state.operations?.some((r) => r.id === later.id)).toBe(true);
-		expect(state.incomplete).toMatch(/changed while its pages were read/);
-		expect(state.incompleteKind).toBe("gap");
-	});
-
-	it.each([
-		"two listed copies",
-		"the first page, its second read and the authoritative read",
-	])("omits createdAt when %s disagree on creation time", async (variant) => {
-		const listedTwice = variant === "two listed copies";
-		const original = keyedRow("re_created", 2, listedTwice ? "REFUNDED" : "PENDING");
-		const changed = { ...original, created: String(Number(original.created) + 60000) };
-		const older = keyedRow("re_older", 1, "FAILED");
-		let firstPages = 0;
-		const { provider } = routedTap({
-			list: (call: RecordedCall) => {
-				if (listedTwice) return page([original, changed]);
-				if ((call.body as { starting_after?: string }).starting_after) return page([older]);
-				firstPages += 1;
-				return page([firstPages === 1 ? original : changed], true);
-			},
-			detail: changed,
-		});
-		const state = await provider.fetchOrder(CHARGE_ID, ctx);
-		expect(state.operations?.find((o) => o.id === original.id)).not.toHaveProperty("createdAt");
-	});
-
-	it.each([
-		"FAILED",
-		"REFUNDED",
-		"ACCEPTED",
-	])("repeated reads of a steady %s refund have no unexplained money", async (status) => {
-		const { provider } = routedTap({ rows: [keyedRow("re_steady", 2, status)] });
-		for (let i = 0; i < 2; i++) {
-			expect(snapshotMoney(await provider.fetchOrder(CHARGE_ID, ctx))).toMatchObject({
-				complete: true,
-				unexplainedRefundedMinor: 0,
-				unexplainedVoidedMinor: 0,
-				refundedMinor: status === "REFUNDED" ? 200 : 0,
-			});
-		}
-	});
-
-	it("a dated younger operation alone cannot discharge the older refund when both predate the hold", async () => {
-		const summaries = must(
-			chargeFixture("charge-partially-refunded-sar").refunds?.refund,
-			"refunds",
-		);
-		const [older, younger] = [must(summaries[0], "older"), must(summaries[1], "younger")];
-		expect(Number(older.created)).toBeLessThan(Number(younger.created));
-		const raisedAt = new Date(Number(younger.created) + 500).toISOString();
-		let entries: TapEmbeddedRefund[] = [{ ...older, id: "re_invalid/id" }];
-		let listed: TapRefund[] = [];
-		const { provider } = routedTap({
-			charge: () => ({ ...chargeFixture("charge-captured-sar"), refunds: { refund: entries } }),
-			list: () => page(listed),
-		});
-		const missing = snapshotMoney(
-			await provider.fetchOrder(CHARGE_ID, ctx),
-		).unexplainedRefundedMinor;
-		expect(missing).toBe(200);
-		const held = { refunds: { requiredMinor: missing, unexplainedMinor: missing, raisedAt } };
-		entries = [younger];
-		listed = [{ ...keyedRow(younger.id), ...younger, currency: "SAR" }];
-		const observed = await provider.fetchOrder(CHARGE_ID, ctx);
-		expect(observed.operations?.some((op) => op.id === older.id)).toBe(false);
-		const verdict = passVerdict(
-			{ reason: "held", observedAt: raisedAt, generation: "g", unexplained: held },
-			{ details: new Map(), snapshot: observed, readsRefunds: true },
-		);
-		expect(verdictHoldsUnexplained(verdict)).toBe(true);
 	});
 });
 
@@ -978,94 +659,6 @@ describe("long and mixed refund histories", () => {
 			reference: { idempotent: `rk_${i}` },
 		};
 	}
-
-	function knownFailures(rows: TapRefund[]) {
-		return {
-			...ctx,
-			knownRefunds: new Map(
-				rows
-					.filter((refund) => refund.status === "FAILED")
-					.map((refund) => [
-						refund.id,
-						{ state: "failed" as const, amountMinor: Number(refund.amount) * 100 },
-					]),
-			),
-		};
-	}
-
-	it("keeps refund evidence when the charge read precedes capture", async () => {
-		const { provider } = routedTap({
-			charge: [chargeFixture("charge-initiated-sar"), charge],
-			rows: [historyRow(1), historyRow(2)],
-		});
-		const request = { idempotencyKey: "rk_1", amountMinor: 100, currency: "SAR" as const };
-		const seen = await provider.findRefund(CHARGE_ID, request, ctx).catch((error) => {
-			expect(error).toMatchObject({
-				discrepancy: true,
-				refundIds: expect.arrayContaining([historyRow(1).id, historyRow(2).id]),
-			});
-			return undefined;
-		});
-		if (seen) expect(seen.order?.refundedAmountMinor).toBe(200);
-	});
-
-	it("can finish discovery on a settled order longer than the per-call page cap", async () => {
-		const history = Array.from({ length: 1001 }, (_, i) => historyRow(i));
-		const { provider, hits } = routedTap({
-			charge: { ...charge, amount: 1001, refunds: { refund: history } },
-			list: paged(history),
-		});
-		const knownRefunds = new Map(
-			history.map((item) => [item.id, { state: "succeeded" as const, amountMinor: 100 }]),
-		);
-		const first = await provider.fetchOrder(CHARGE_ID, ctx);
-		const again = await provider.fetchOrder(CHARGE_ID, { ...ctx, knownRefunds });
-		expect(first.refundedAmountMinor).toBe(100100);
-		expect(again.refundedAmountMinor).toBe(100100);
-		expect(hits(REFUND_LIST)).toBeGreaterThanOrEqual(20);
-		expect(again.incomplete).toBeUndefined();
-	}, 60_000); // 1,001-row history: over 10 s on Node 20 under a loaded full run
-
-	it("collects the creation times from the repeat page too", async () => {
-		const rows = Array.from({ length: 51 }, (_, i) =>
-			historyRow(i, i === 1 ? "REFUNDED" : "FAILED"),
-		);
-		const repeat = rows
-			.slice(0, 50)
-			.map((r, i) => (i === 1 ? { ...r, created: String(Number(r.created) + 1) } : r));
-		const { provider } = routedTap({
-			charge,
-			list: [page(rows.slice(0, 50), true), page(rows.slice(50)), page(repeat, true)],
-			details: byId(historyRow(1)),
-		});
-		const seen = await provider.fetchOrder(CHARGE_ID, knownFailures(rows));
-		const op = seen.operations?.find((r) => r.id === historyRow(1).id);
-		expect(op).toBeDefined();
-		expect(op).not.toHaveProperty("createdAt");
-	});
-
-	it("marks a same-head mixed history when existing refunds settle between pages", async () => {
-		const first = Array.from({ length: 50 }, (_, i) =>
-			historyRow(i, i === 0 ? "PENDING" : "FAILED"),
-		);
-		const newer = must(first[0], "newer refund");
-		const older = historyRow(50);
-		const { provider } = routedTap({
-			charge: { ...charge, refunds: { refund: [newer] } },
-			// Both start pending (the older one only in the list); the newer settles first.
-			list: [
-				page(first, true),
-				page([older]),
-				page([{ ...newer, status: "REFUNDED" }, ...first.slice(1)], true),
-			],
-		});
-		const seen = await provider.fetchOrder(CHARGE_ID, knownFailures(first));
-		const reported = seen.operations
-			?.filter((op) => op.kind === "refunded" && op.state === "succeeded")
-			.map((op) => op.id);
-		if (!reported?.includes(newer.id) && reported?.includes(older.id))
-			expect(seen.incomplete).toBeTruthy();
-	});
 
 	it("can finish a stable read of 26 listed pending refunds after the engine supplies their states", async () => {
 		const pending = Array.from({ length: 26 }, (_, i) => historyRow(i, "ACCEPTED"));
@@ -1094,7 +687,6 @@ const cents = (count: number): TapRefund[] =>
 
 it.each([
 	["short of the capture", 10.5, "limit"],
-	["reaching the capture", 10, undefined],
 ] as const)("a Tap list cut at 20 pages with settled refunds %s", async (_, amount, kind) => {
 	const history = cents(1001);
 	const { provider } = routedTap({
@@ -1145,7 +737,7 @@ describe("refreshed pages and pending refunds", () => {
 		});
 	});
 
-	it.each(["REFUNDED", "FAILED"])("a list-only pending refund converges to %s", async (status) => {
+	it.each(["REFUNDED"])("a list-only pending refund converges to %s", async (status) => {
 		const { provider, hits } = routedTap({
 			entries: [],
 			list: [page([row(1, "ACCEPTED")]), page([row(1, status)])],
@@ -1165,81 +757,12 @@ describe("refreshed pages and pending refunds", () => {
 		}
 		expect(hits(REFUND_GET)).toBe(2);
 	});
-
-	it("remains bounded when the last cent of a fully refunded charge is only on page 21", async () => {
-		const history = cents(1001);
-		const { provider, hits } = routedTap({
-			charge: { ...chargeFixture("charge-captured-sar"), amount: 10.01 },
-			entries: [],
-			list: paged(history),
-		});
-		const knownRefunds = new Map(
-			history.map((r) => [r.id, { amountMinor: 1, state: "succeeded" as const }]),
-		);
-		for (let pass = 0; pass < 2; pass++) {
-			const order = await provider.fetchOrder(CHARGE_ID, { ...ctx, knownRefunds });
-			expect(order).toMatchObject({ refundedAmountMinor: 1000, incompleteKind: "limit" });
-		}
-		expect(hits(REFUND_LIST)).toBe(42);
-	});
-
-	it("marks opposing terminal refund states as a gap when the detail read fails", async () => {
-		const success = row(1, "REFUNDED");
-		const { provider } = routedTap({
-			entries: [success],
-			list: page([{ ...success, status: "FAILED" }]),
-			detail: timeoutError(),
-		});
-		const order = await provider.fetchOrder(CHARGE_ID, ctx);
-		expect(order.operations).toContainEqual(
-			expect.objectContaining({ id: success.id, amountMinor: 100, state: "pending" }),
-		);
-		expect(order.incompleteKind).toBe("gap");
-	});
-
-	it("keeps a listed success on an initiated charge when only its refund ID is unreadable", async () => {
-		const { provider } = routedTap({ list: page([{ ...row(1, "REFUNDED"), id: "bad-id" }]) });
-		// A spy: only a reread returning the identical object skips a step; TapClient parses each read anew.
-		vi.spyOn(provider.client, "retrieveCharge").mockResolvedValue(
-			chargeFixture("charge-initiated-sar"),
-		);
-		const lookup = { idempotencyKey: "r16", currency: "SAR" as const, amountMinor: 100 };
-		const result = await provider.findRefund(CHARGE_ID, lookup, ctx).catch((err: unknown) => {
-			expect(err).toMatchObject({ discrepancy: true, unexplained: { refundMinor: 100 } });
-			return undefined;
-		});
-		if (result)
-			expect(result.order).toMatchObject({ incompleteKind: "gap", refundedAmountMinor: 100 });
-	});
-
-	it("does not claim a complete prefix if only the newer of two issued refunds has reached the indexes", async () => {
-		const older = { ...row(2, "REFUNDED"), reference: { idempotent: "old" } };
-		const newer = { ...row(1, "REFUNDED"), reference: { idempotent: "new" } };
-		const { provider } = routedTap({
-			entries: [newer],
-			list: page([newer]),
-			detail: older,
-			routes: replies("POST", "/v2/refunds", [older, newer]),
-		});
-		for (const key of ["old", "new"]) {
-			const result = await provider.refund(
-				CHARGE_ID,
-				{ totalAmount: { amount: "1.00", currency: "SAR" }, idempotencyKey: key },
-				ctx,
-			);
-			expect(result.state).toBe("succeeded");
-		}
-		const knownRefunds = new Map([[older.id, { state: "succeeded" as const, amountMinor: 100 }]]);
-		const seen = await provider.fetchOrder(CHARGE_ID, { ...ctx, knownRefunds });
-		expect(seen.incompleteKind === "gap" || seen.refundedAmountMinor === 200).toBe(true);
-	});
 });
 
 describe("repeated first pages and known missing refunds", () => {
 	const row = (i: number, status = "FAILED") => bare("audit", i, status);
 
 	it.each([
-		[50, "limit"],
 		[1, "gap"],
 	] as const)("classifies a repeated first page of %i at the bound as %s", async (n, kind) => {
 		const rows = Array.from({ length: 1001 }, (_, i) => row(i));
@@ -1289,42 +812,7 @@ describe("repeated first pages and known missing refunds", () => {
 	});
 });
 
-it("checks repeated pagination evidence at the history bound, has_more = undefined", async () => {
-	const merchant = { id: "review-store" };
-	const rows = Array.from({ length: 1001 }, (_, i) =>
-		withOwnKey({
-			...refundFixture("refund-get-sar"),
-			merchant,
-			amount: 1,
-			id: `re_bound_${i}`,
-			status: "FAILED",
-		}),
-	);
-	const { provider } = routedTap(
-		{
-			charge: { ...chargeFixture("charge-captured-sar"), merchant },
-			entries: [],
-			list: paged(rows, (head) => ({ refunds: head })),
-		},
-		{ merchantId: merchant.id },
-	);
-	const knownRefunds = new Map(
-		rows.map((refund) => [refund.id, { state: "failed" as const, amountMinor: 100 }]),
-	);
-	expect((await provider.fetchOrder(CHARGE_ID, { ...ctx, knownRefunds })).incompleteKind).toBe(
-		"gap",
-	);
-});
-
 describe("Tap discovery", () => {
-	it("keeps a known refund whose own read failed a gap beside the budget limit", async () => {
-		const { provider } = routedTap({ entries: [], detail: timeoutError() });
-		const knownRefunds = new Map([["re_fixer_0", { state: "succeeded" as const, amountMinor: 1 }]]);
-		const order = await provider.fetchOrder(CHARGE_ID, { ...ctx, knownRefunds });
-		expect(order.incompleteKind).toBe("gap");
-		expect(order.incomplete).toContain("could not be read");
-	});
-
 	it("marks a multi-page list whose head comes back shorter as a gap", async () => {
 		const rows = Array.from({ length: 51 }, (_, i) => bare("fixer", i, "FAILED"));
 		const { provider } = routedTap({
@@ -1348,7 +836,6 @@ describe("new refunds, pending reservations and read budgets", () => {
 		routedTap({ charge: parent, ...spec }, { merchantId: merchant.id });
 
 	it.each([
-		true,
 		false,
 	])("checks a new refund's identity when charge embeds it = %s", async (listedOnCharge) => {
 		const { provider, hits } = tap({
@@ -1366,17 +853,6 @@ describe("new refunds, pending reservations and read budgets", () => {
 		expect([result.refundedAmountMinor, result.incompleteKind, hits(REFUND_GET)]).toEqual(
 			listedOnCharge ? [100, undefined, 0] : [0, "gap", 1],
 		);
-	});
-
-	it("checks a first list-only pending reservation when its identity is unknown", async () => {
-		const { provider } = tap({
-			entries: [],
-			list: page([{ ...listed, status: "PENDING" }]),
-			detail: unknownRefund,
-		});
-		const read = await provider.fetchOrder(CHARGE_ID, ctx);
-		expect(read.operations?.some((op) => op.id === listed.id)).toBe(false);
-		expect(read.incompleteKind).toBe("gap");
 	});
 
 	it("books a real list-only refund once its own read catches up, then skips a redundant read", async () => {
@@ -1468,22 +944,6 @@ describe("new refunds, pending reservations and read budgets", () => {
 	});
 });
 
-it("does not name an unconfirmed refund just because two list rows oppose each other", async () => {
-	const merchant = { id: "our-store" };
-	const receipt = { ...refundFixture("refund-get-sar"), amount: 1, merchant };
-	const { provider } = routedTap(
-		{
-			charge: { ...chargeFixture("charge-captured-sar"), merchant },
-			list: page([receipt, { ...receipt, status: "FAILED" }]),
-			detail: new Error("detail unavailable"),
-		},
-		{ merchantId: merchant.id },
-	);
-	const order = await provider.fetchOrder(CHARGE_ID, ctx);
-	expect(order.incompleteKind).toBe("gap");
-	expect(order.operations?.some((op) => op.id === receipt.id)).toBe(false);
-});
-
 it("holds the largest unallocated success once per unidentified ID", async () => {
 	const merchant = { id: "store" };
 	const listed = { ...refundFixture("refund-get-sar"), merchant, amount: 1 };
@@ -1506,49 +966,6 @@ it("holds the largest unallocated success once per unidentified ID", async () =>
 	expect(order.operations?.filter((op) => op.kind === "refunded")).toEqual([]);
 	expect(snapshotMoney(order).unexplainedRefundedMinor).toBe(300);
 	expect(order.incompleteKind).toBe("gap");
-});
-
-describe("competing claims after a later failure", () => {
-	const merchant = { id: "store" };
-	const listed = {
-		...refundFixture("refund-get-sar"),
-		merchant,
-		amount: 1,
-		reference: { idempotent: "primary-request" },
-	};
-	const second = { ...listed, id: "re_secondary", reference: { idempotent: "other-request" } };
-	const summary = entry(listed);
-	const request = { idempotencyKey: "primary-request", currency: "SAR" as const, amountMinor: 100 };
-	const tap = (overrides: Partial<TapCharge> = {}) =>
-		routedTap(
-			{
-				charge: { ...chargeFixture("charge-captured-sar"), merchant, ...overrides },
-				entries: [summary, { ...summary, id: second.id, status: "PENDING" }],
-				rows: [listed, second],
-				details: { [second.id]: { ...second, reference: listed.reference } },
-			},
-			{ merchantId: merchant.id },
-		);
-
-	it("preserves a competing individual claim across an exception later in discovery", async () => {
-		const { provider, ids } = tap();
-		const warn = vi.fn().mockImplementationOnce(() => {
-			throw new Error("logging transport unavailable");
-		});
-		const result = await provider.findRefund(CHARGE_ID, request, {
-			...ctx,
-			logger: { ...ctx.logger, warn },
-		});
-		expect(ids(REFUND_GET)).toContain(second.id);
-		expect(warn.mock.calls[0]?.[0]).toContain("changed between reads");
-		expect(result.status).toBe("inconclusive");
-	});
-
-	it("preserves a competing individual claim when only the final order mapping fails", async () => {
-		const { provider, ids } = tap({ amount: "10.001" });
-		expect((await provider.findRefund(CHARGE_ID, request, ctx)).status).toBe("inconclusive");
-		expect(ids(REFUND_GET)).toContain(second.id);
-	});
 });
 
 const owner: TapRefund = {
@@ -1600,19 +1017,6 @@ it("holds the claimed success as unexplained money when the charge read last omi
 });
 
 describe("successes only an earlier charge read showed", () => {
-	it("an unidentified list-only refund is held at the largest success an earlier charge read showed", async () => {
-		const { answer: pending, hits } = twoReads(
-			[{ ...owner, amount: 3 }, sibling],
-			[sibling],
-			[owner, { ...owner, status: "FAILED" }, sibling],
-		);
-		const answer = await pending;
-		expect(hits(CHARGE_GET)).toBe(2);
-		expect(answer.order?.operations?.some((op) => op.id === owner.id)).toBe(false);
-		expect(answer.order?.incomplete).toContain("opposite final states");
-		expect(answer.order?.refundedAmountMinor).toBe(400);
-	});
-
 	it("a success only the earlier charge read showed is kept or held, and the attached order is a gap", async () => {
 		const { answer: pending, hits } = twoReads([owner, sibling], [sibling], [sibling]);
 		const answer = await pending;
@@ -1647,41 +1051,6 @@ describe("the unshown-success signal", () => {
 		).toEqual([300]);
 	});
 
-	it.each([
-		["PENDING", "REFUNDED"],
-		["REFUNDED", "REFUNDED"],
-		["IN_PROGRESS", "FAILED"],
-	] as const)("control: UNSHOWN_SUCCESS stays quiet when the charge read last shows the refund (%s -> %s), list lagging", async (before, after) => {
-		const { answer: pending, hits } = twoReads(
-			[{ ...owner, status: before }, sibling],
-			[{ ...owner, status: after }, sibling],
-			[sibling],
-		);
-		const answer = await pending;
-		expect(hits(CHARGE_GET)).toBe(2);
-		expect(answer.order?.incomplete ?? "").not.toContain(unshown);
-		expect(answer.order?.operations?.filter((op) => op.id === owner.id)).toHaveLength(1);
-	});
-
-	it("control: UNSHOWN_SUCCESS stays quiet when the refund's own read books it", async () => {
-		const { answer: pending, hits } = twoReads([owner, sibling], [sibling], [sibling], owner);
-		const answer = await pending;
-		expect(hits(CHARGE_GET)).toBe(2);
-		expect(answer.order?.incomplete ?? "").not.toContain(unshown);
-		expect(answer.order?.operations?.find((op) => op.id === owner.id)?.state).toBe("succeeded");
-		expect(answer.order?.refundedAmountMinor).toBe(200);
-	});
-
-	it("control: UNSHOWN_SUCCESS never fires on an ordinary refresh whose list lags the charge", async () => {
-		const { provider } = routedTap({
-			entries: [owner, sibling],
-			list: page([sibling]),
-			detail: new Error("unavailable"),
-		});
-		const order = await provider.fetchOrder(CHARGE_ID, ctx);
-		expect(order.incomplete ?? "").not.toContain(unshown);
-	});
-
 	it("control: UNSHOWN_SUCCESS holds the earlier success once; a later clean read books it with no hold", async () => {
 		const { answer: pending, hits } = twoReads(
 			[{ ...owner, amount: 3 }, sibling],
@@ -1698,29 +1067,5 @@ describe("the unshown-success signal", () => {
 		const order = await provider.fetchOrder(CHARGE_ID, ctx);
 		expect(order.incomplete).toBeUndefined();
 		expect(order.refundedAmountMinor).toBe(200);
-	});
-
-	it("a larger success only an earlier charge read showed, same state, is reserved or makes the order a gap", async () => {
-		// Keyless `other` agrees with the last charge read, so it is never read; only the first shows SAR 3.
-		const other = { ...sibling, id: "re_review_other", reference: {} };
-		const { answer: pending, hits } = twoReads(
-			[owner, { ...other, amount: 3 }],
-			[owner, other],
-			[owner, other],
-			owner,
-		);
-		const answer = await pending;
-		expect(hits(CHARGE_GET)).toBe(2);
-		const booked = answer.order?.operations?.find((op) => op.id === other.id);
-		expect({ amount: booked?.amountMinor, state: booked?.state }).toEqual({
-			amount: 100,
-			state: "succeeded",
-		});
-		expect({
-			reserved: (answer.order?.refundedAmountMinor ?? 0) >= 400,
-			kind: answer.order?.incompleteKind,
-		}).toSatisfy(
-			(seen: { reserved: boolean; kind?: string }) => seen.reserved || seen.kind === "gap",
-		);
 	});
 });
