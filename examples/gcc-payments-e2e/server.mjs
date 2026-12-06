@@ -1,12 +1,4 @@
-// End-to-end sandbox server for the gcc-payments engine.
-// 
-// Starts Better Auth (node:sqlite, email and password) with gccPayments() wired to the real Moyasar and Tap sandboxes
-// and every sub-plugin. Callbacks, log lines and onPayload projections go to `.data/*.jsonl` so `run.mjs` can assert on
-// them. Local-only control routes under /e2e/ (drop, deliveries, redeliver, fault, reconcile-pending) are never
-// reachable through the tunnel; RESULTS.md lists them. Usually started by `run.mjs`.
-// 
-// Env: PUBLIC_BASE_URL (the tunnel origin, required), PORT (default 3210), DATA_DIR, MOYASAR_SECRET_KEY,
-// MOYASAR_WEBHOOK_SECRET, TAP_SECRET_KEY, E2E_ADMIN_EMAIL (the one user the admin sub-plugin authorizes).
+// Live sandbox server for the gcc-payments harness (run.mjs); RESULTS.md lists its env, control routes and fault modes.
 
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -42,7 +34,6 @@ function record(file, entry) {
 	appendFileSync(file, `${JSON.stringify({ at: stamp(), ...entry })}\n`);
 }
 
-/** Drops `raw` (provider bodies) from callback contexts before logging. */
 function slim(ctx) {
 	const { event, ...rest } = ctx;
 	if (!event) return rest;
@@ -56,13 +47,12 @@ function callback(type) {
 	};
 }
 
-/** Server-side catalogue: the browser only names a product; the price comes from here. */
 const CATALOGUE = {
 	"e2e-widget": { amount: "10.00", currency: "SAR", name: "E2E widget" },
 	"e2e-gadget": { amount: "8.00", currency: "SAR", name: "E2E gadget" },
 	"e2e-trinket": { amount: "5.00", currency: "SAR", name: "E2E trinket" },
 	"e2e-tap-item": { amount: "3.00", currency: "SAR", name: "E2E Tap item" },
-	// Room for 52 refunds of distinct amounts (0.01–0.52 = 13.78); Tap refuses a repeated amount on a charge.
+	// Room for 52 refunds of distinct amounts: Tap refuses a repeated refund amount on a charge.
 	"e2e-tap-bulk": { amount: "15.00", currency: "SAR", name: "E2E Tap bulk" },
 	// Below Tap's 0.100 minimum; the checkout must be refused before any Tap request.
 	"e2e-tap-tiny": { amount: "0.05", currency: "SAR", name: "E2E Tap tiny" },
@@ -72,8 +62,7 @@ let faultRules = [];
 const faultHits = [];
 const realFetch = globalThis.fetch;
 const PROVIDER_HOSTS = new Set(["api.moyasar.com", "api.tap.company"]);
-// Moyasar rate-limits the whole account. Real Moyasar requests are spaced at least MOYASAR_MIN_GAP_MS apart. Pacing
-// only delays a request; it never changes or retries one.
+// Moyasar rate-limits the whole account, so real Moyasar requests are spaced MOYASAR_MIN_GAP_MS apart (never retried).
 const PACE_MS = { "api.moyasar.com": Number(process.env.MOYASAR_MIN_GAP_MS ?? 900) };
 const lastSentAt = {};
 let paceChain = Promise.resolve();
@@ -101,8 +90,6 @@ globalThis.fetch = async (input, init = {}) => {
 	const method = (init.method ?? (typeof input === "object" && "method" in input ? input.method : "GET")).toUpperCase();
 	const body = typeof init.body === "string" ? init.body : "";
 	let rule = faultRules.find((r) => r.remaining > 0 && r.method === method && url.includes(r.urlIncludes) && (!r.urlExcludes || !url.includes(r.urlExcludes)) && (!r.bodyIncludes || body.includes(r.bodyIncludes)));
-	// `skip` lets the first N matching requests through untouched (a void's pre-dispatch invoice read, say), so only the
-	// later ones (its follow-up read) fail.
 	if (rule && rule.skip > 0) {
 		rule.skip -= 1;
 		rule = undefined;
@@ -110,17 +97,12 @@ globalThis.fetch = async (input, init = {}) => {
 	if (!rule) {
 		await pace(pacedHost);
 		const res = await realFetch(input, init);
-		// Every real provider request is logged (method, host, path, status; never the query, headers or body), so the
-		// runner can count dispatches such as a sweeper re-send.
 		const parsedUrl = new URL(url);
 		if (PROVIDER_HOSTS.has(parsedUrl.host)) record(LOGS_FILE, { level: "http", message: "provider request", method, host: parsedUrl.host, path: parsedUrl.pathname, status: res.status, ...(body.includes("chg_") ? { chargeInBody: /chg_[A-Za-z0-9]+/.exec(body)?.[0] } : {}), ...(body.includes("starting_after") ? { startingAfter: true } : {}) });
 		return res;
 	}
 	rule.remaining -= 1;
 	const hit = { at: stamp(), mode: rule.mode, method, path: new URL(url).pathname };
-	// `rewrite-url` sends the request to another URL (`rewrite: { from, to }` substring) and hands the engine the
-	// provider's real answer for it (e.g. Tap's 1160 "Refund id not found" for a refund GET redirected to an ID Tap does
-	// not have). Nothing changes at the provider.
 	if (rule.mode === "rewrite-url") {
 		await pace(pacedHost);
 		const target = url.replace(rule.rewrite.from, rule.rewrite.to);
@@ -139,8 +121,6 @@ globalThis.fetch = async (input, init = {}) => {
 		headers.delete("content-encoding");
 		return new Response(text, { status: res.status, statusText: res.statusText, headers });
 	}
-	// `omit-object` sends the request and removes every array element whose `id` is `rewrite.matchId` from the
-	// provider's real JSON (a list or a charge that does not show a refund).
 	if (rule.mode === "omit-object") {
 		await pace(pacedHost);
 		const res = await realFetch(input, init);
@@ -176,8 +156,6 @@ globalThis.fetch = async (input, init = {}) => {
 		headers.delete("content-encoding");
 		return new Response(out, { status: res.status, statusText: res.statusText, headers });
 	}
-	// `rewrite-response` sends the request and hands the engine the provider's real answer with fields changed on every
-	// object whose `id` is `rewrite.matchId` (an inconsistent provider read). Nothing changes at the provider.
 	if (rule.mode === "rewrite-response") {
 		await pace(pacedHost);
 		const res = await realFetch(input, init);
@@ -297,8 +275,6 @@ const options = {
 				orders(),
 				webhooks({
 					onPayload: (ctx) => {
-						// The projection and the order money at this moment (the hook runs after the money write). Projections carry no payer
-						// identity or secret; the file stays in .data/.
 						const orders = {};
 						for (const ev of ctx.events) {
 							const id = ev.orderId;
@@ -347,7 +323,6 @@ await (await getMigrations(options)).runMigrations();
 const auth = betterAuth(options);
 const authHandler = toNodeHandler(auth);
 
-/** Paths the internet (providers, payer browser) may reach through the tunnel. */
 const PUBLIC_PATHS = [/^\/api\/auth\/gcc-payments\/webhooks\//, /^\/api\/auth\/gcc-payments\/return\//, /^\/payment\//];
 
 function landingPage(path) {
@@ -355,13 +330,10 @@ function landingPage(path) {
 	return `<!doctype html><meta charset="utf-8"><title>payment ${name}</title><h1 id="result">payment ${name}</h1>`;
 }
 
-/** Webhook deliveries seen by this process: raw bodies stay in memory only. */
 const deliveries = [];
 let dropRules = [];
 
-// Pinggy (the fallback tunnel) adds `forwarded`/`x-forwarded-*`, and the runner's browser sends `x-pinggy-no-screen`
-// to skip Pinggy's notice page. Unlike cloudflared, Pinggy passes hop-by-hop headers (`keep-alive`, `expect`, …)
-// through, and undici's fetch throws on them when /e2e/redeliver re-POSTs a delivery. None of these reach the engine.
+// Pinggy passes hop-by-hop headers through, and undici's fetch throws on them when /e2e/redeliver re-POSTs a delivery.
 const HOP_HEADERS = new Set(["host", "connection", "content-length", "transfer-encoding", "accept-encoding", "cdn-loop", "cf-connecting-ip", "cf-ipcountry", "cf-ray", "cf-visitor", "cf-warp-tag-id", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "forwarded", "x-pinggy-no-screen", "true-client-ip", "keep-alive", "expect", "upgrade", "te", "trailer", "proxy-connection"]);
 
 function readBody(request) {
@@ -444,8 +416,7 @@ async function handleControl(request, response, url) {
 	if (redeliver && request.method === "POST") {
 		const original = deliveries[Number(redeliver[1])];
 		if (!original) return sendJson(response, 404, { error: "no such delivery" });
-		// Pinggy closes idle keep-alive sockets, so a reused socket can fail at once with `TypeError: fetch failed` before
-		// anything is sent. Retry such a failure up to twice.
+		// Pinggy closes idle keep-alive sockets, so a reused socket can fail with `TypeError: fetch failed` before sending.
 		let res;
 		for (let attempt = 0; ; attempt++) {
 			try {
@@ -504,7 +475,7 @@ createServer(async (request, response) => {
 			for (const [key, value] of Object.entries(request.headers)) if (!HOP_HEADERS.has(key) && value !== undefined) headers[key] = Array.isArray(value) ? value.join(", ") : value;
 			const delivery = { n: deliveries.length, at: stamp(), provider, path: url, viaTunnel, repeatOf: deliveries.find((d) => d.rawBody === rawBody)?.n ?? null, summary: summarize(provider, rawBody), headers, rawBody };
 			deliveries.push(delivery);
-			// Log the arriving webhook before the engine sees it (no body: it can carry secrets).
+			// No body: Moyasar's carries the webhook secret.
 			const logged = Object.fromEntries(Object.entries(headers).filter(([key]) => ["x-event-id", "x-event-version", "idempotency-key", "content-type", "user-agent"].includes(key)));
 			record(LOGS_FILE, { level: "http", message: "webhook headers", n: delivery.n, headers: logged, summary: delivery.summary, headerNames: Object.keys(request.headers), hasHashstring: "hashstring" in headers, hasEventSecret: "x-event-secret" in headers });
 			const rule = dropRules.find((r) => r.kind === "webhook" && rawBody.includes(r.match));

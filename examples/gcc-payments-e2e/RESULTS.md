@@ -13,7 +13,9 @@ node --env-file=.env.local examples/gcc-payments-e2e/run.mjs --tunnel pinggy --o
 ```
 
 The harness imports the engine from `.dist-snapshot/`, so copy a fresh build there first. It needs test
-keys only (`sk_test_`, `pk_test_`).
+keys only (`sk_test_`, `pk_test_`). `run.mjs` holds the scenarios; `lib/` holds the modules they share
+(config, step runner, sqlite reads, HTTP and admin calls, tunnel and server, browser, provider calls,
+money checks).
 
 | Flag or variable | Meaning |
 |---|---|
@@ -68,19 +70,28 @@ browser really hits the return URL, but the server answers both itself. The orde
 the provider shows it paid, and only the sweeper can settle it. The dropped delivery is replayed
 afterwards, as a late webhook would arrive.
 
-## Latest run (2026-12-05, after the cleanup)
+## Latest run (2026-12-06, after cleanup round 2)
 
-Build: the cleaned-up tree (4,355 tests passing), copied to `.dist-snapshot/`. Tunnel: Pinggy, a
-fresh tunnel and database per run, default pacing. The two runs ran side by side.
+Build: the round-2 tree (4,227 tests passing), copied to `.dist-snapshot/`. Tunnel: Pinggy, a fresh
+tunnel and database per run, default pacing.
 
 | Run | Scope | Time (UTC) | Result |
 |---|---|---|---|
-| M | Moyasar | 17:51–18:29 | **137 PASS, 0 FAIL, 10 NOTE** |
-| T | Tap | 17:53–18:47 | **71 PASS, 0 FAIL, 7 NOTE** |
+| M | Moyasar | 23:24–23:55 | **137 PASS, 0 FAIL, 11 NOTE** |
+| T1 | Tap | 00:07–01:01 | 69 PASS, 2 FAIL, 7 NOTE |
+| T2 | Tap | 01:06–02:03 | **71 PASS, 0 FAIL, 7 NOTE** |
 
-Both match the run before the cleanup (Moyasar 137 PASS / 11 NOTE, Tap 71 PASS / 7 NOTE). No money
-moved wrongly, and there were 0 totals and 0 ledger mismatches. Every three-way check (order,
-provider, callbacks) passed. The Moyasar account had 0 webhooks after the run.
+Both clean runs match the runs before round 2 (Moyasar 137 PASS / 10 to 11 NOTE, Tap 71 PASS / 7 NOTE).
+The extra Moyasar NOTE is HR1-429-2: Moyasar answered 429 during a held-read pass, which the adapter
+absorbs. No money moved wrongly, and there were 0 totals and 0 ledger mismatches. Every three-way check
+(order, provider, callbacks) passed. The Moyasar account had 0 webhooks after the run.
+
+T1's two failures were the harness, not the engine. MP1 waits for Tap's own refund list to show its 16
+outside refunds settled before it reconciles; Tap's shared sandbox took longer than the 2-minute wait,
+so MP1 stopped before its reconcile, and the run-wide L1 check then saw that order at 0 refunded against
+Tap's 1.40. An admin reconcile of that order, run afterwards on a copy of T1's database, booked all 16
+refunds (1.40, 17 ledger entries, no discrepancy) and a second reconcile changed nothing. The wait is now
+4 minutes, and T2 passed MP1 and L1.
 
 | ID | Scenario | Result | Evidence |
 |---|---|---|---|

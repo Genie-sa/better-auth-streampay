@@ -1,1048 +1,17 @@
-// End-to-end sandbox run for the gcc-payments engine against real Moyasar and Tap.
-//
-//   node --env-file=.env.local examples/gcc-payments-e2e/run.mjs [--only moyasar|tap|tapnew] [--tunnel pinggy] [--keep-webhook]
-//
-// Starts a tunnel (cloudflared, falling back to Pinggy), starts server.mjs with the tunnel as Better Auth `baseURL`, and
-// drives checkout, payment, 3DS, verified return, webhooks, refunds, voids, cancels and admin actions per provider. Every
-// step prints PASS, FAIL or NOTE with evidence; results go to `.data/<run>/results.json`. Flags, variables and the
-// latest results are in RESULTS.md.
+// Live sandbox harness for gcc-payments against Moyasar and Tap; RESULTS.md has the flags, routes and fault modes.
 
-import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
-import { moyasar } from "./.dist-snapshot/payments/providers/moyasar/index.js";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tap } from "./.dist-snapshot/payments/providers/tap/index.js";
 import { createPaymentClient } from "./.dist-snapshot/payments/server-client.js";
-
-// Moyasar rate-limits the whole account (429). The runner spaces its own Moyasar requests at least
-// MOYASAR_RUNNER_GAP_MS apart. The provider clients capture `globalThis.fetch` when constructed, so this wraps it first.
-{
-	const realFetch = globalThis.fetch;
-	const gap = Number(process.env.MOYASAR_RUNNER_GAP_MS ?? 900);
-	let last = 0;
-	let chain = Promise.resolve();
-	globalThis.__runnerMoyasar = [];
-	globalThis.fetch = (input, init) => {
-		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-		if (!/^https:\/\/api\.moyasar\.com\//.test(url)) return realFetch(input, init);
-		globalThis.__runnerMoyasar.push({
-			method: (init?.method ?? (typeof input === "object" && input.method) ?? "GET").toUpperCase(),
-			path: new URL(url).pathname,
-			at: Date.now(),
-		});
-		const turn = chain.then(async () => {
-			const wait = last + gap - Date.now();
-			if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-			last = Date.now();
-		});
-		chain = turn.catch(() => {});
-		return turn.then(() => realFetch(input, init));
-	};
-}
-const args = process.argv.slice(2);
-const only = args.includes("--only") ? args[args.indexOf("--only") + 1] : undefined;
-const keepWebhook = args.includes("--keep-webhook");
-const PORT = Number(process.env.PORT ?? 3210);
-const LOCAL = `http://127.0.0.1:${PORT}`;
-const MOYASAR_API = "https://api.moyasar.com";
-const SESSION = process.env.E2E_SESSION ?? "e2e-r19";
-const here = fileURLToPath(new URL(".", import.meta.url));
-const runId = new Date().toISOString().replace(/[:.]/g, "-");
-const DATA = `${here}.data/run-${runId}`;
-mkdirSync(DATA, { recursive: true, mode: 0o700 });
-const CALLBACKS_FILE = `${DATA}/callbacks.jsonl`;
-const LOGS_FILE = `${DATA}/logs.jsonl`;
-
-for (const key of [
-	"MOYASAR_SECRET_KEY",
-	"MOYASAR_PUBLISHABLE_KEY",
-	"MOYASAR_WEBHOOK_SECRET",
-	"TAP_SECRET_KEY",
-]) {
-	if (!process.env[key]) throw new Error(`${key} is required (load .env.local)`);
-}
-if (!process.env.MOYASAR_PUBLISHABLE_KEY.startsWith("pk_test_")) throw new Error("test keys only");
-
-
-const results = [];
-function log(...parts) {
-	console.log(...parts);
-}
-async function step(id, name, fn) {
-	const started = Date.now();
-	const startedIso = new Date(started).toISOString();
-	const tapRefundGets = () => {
-		try {
-			const n = readJsonl(LOGS_FILE).filter((l) => l.at >= startedIso && l.message === "provider request" && l.method === "GET" && /^\/v2\/refunds\/re_/.test(String(l.path))).length;
-			if (n > 0 || /^T|^U|^V|^D|^M[OP]|^OW|^NF/.test(id)) (globalThis.__tapRefundGets ??= {})[id] = n;
-		} catch {}
-	};
-	try {
-		const value = await fn();
-		tapRefundGets();
-		const shown = redact(
-			value && typeof value === "object" && "evidence" in value ? value.evidence : value,
-		);
-		results.push({ id, name, status: "PASS", evidence: shown, ms: Date.now() - started });
-		log(
-			`PASS ${id} ${name}${shown ? `\n     ${typeof shown === "string" ? shown : JSON.stringify(shown)}` : ""}`,
-		);
-		return value;
-	} catch (error) {
-		const message = redact(error instanceof Error ? error.message : String(error));
-		tapRefundGets();
-		results.push({ id, name, status: "FAIL", evidence: message, ms: Date.now() - started });
-		log(`FAIL ${id} ${name}\n     ${message}`);
-		return undefined;
-	}
-}
-/** Tunnel origins and hosts (cloudflared quick tunnels, Pinggy): never written to results. */
-const TUNNEL_ORIGIN =
-	/https?:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(trycloudflare\.com|pinggy\.(net|link|io|online)|pinggy-free\.link)/gi;
-const TUNNEL_HOST =
-	/\b[a-z0-9-]+(\.[a-z0-9-]+)*\.(trycloudflare\.com|pinggy\.(net|link|io|online)|pinggy-free\.link)\b/gi;
-/** Hides bearer links (return tokens, hosted-page tokens) and tunnel hosts in printed evidence. */
-function redact(value) {
-	if (value === undefined || value === null) return value;
-	const text = typeof value === "string" ? value : JSON.stringify(value);
-	const out = text
-		.replace(/\/return\/(moyasar|tap)\/[A-Za-z0-9_-]{22}/g, "/return/$1/<token>")
-		.replace(/token=[A-Za-z0-9._-]+/g, "token=<redacted>")
-		.replace(TUNNEL_ORIGIN, "<tunnel>")
-		.replace(TUNNEL_HOST, "<tunnel>");
-	return typeof value === "string" ? out : JSON.parse(out);
-}
-function note(id, text) {
-	text = redact(text);
-	results.push({ id, name: "observation", status: "NOTE", evidence: text });
-	log(`NOTE ${id} ${text}`);
-}
-function assert(condition, message) {
-	if (!condition) throw new Error(message);
-}
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-async function waitFor(label, fn, { timeoutMs = 60_000, intervalMs = 1000 } = {}) {
-	const deadline = Date.now() + timeoutMs;
-	let last;
-	while (Date.now() < deadline) {
-		try {
-			last = await fn();
-			if (last) return last;
-		} catch (error) {
-			last = error;
-		}
-		await sleep(intervalMs);
-	}
-	throw new Error(
-		`timed out waiting for ${label}${last instanceof Error ? `: ${last.message}` : ""}`,
-	);
-}
-
-
-const children = [];
-let tunnelKind = "none";
-let tunnelStartedAt = 0;
-function spawnTunnel(label, command, argv, pattern, timeoutMs) {
-	return new Promise((resolve, reject) => {
-		const child = spawn(command, argv, { stdio: ["ignore", "pipe", "pipe"] });
-		children.push(child);
-		let buffer = "";
-		let settled = false;
-		const fail = (error) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			if (child.exitCode === null) child.kill("SIGTERM");
-			reject(error);
-		};
-		const timer = setTimeout(
-			() => fail(new Error(`${label} did not print a URL in ${timeoutMs / 1000}s`)),
-			timeoutMs,
-		);
-		const onData = (chunk) => {
-			buffer += chunk.toString();
-			writeFileSync(
-				`${DATA}/${label}.log`,
-				buffer.replace(TUNNEL_ORIGIN, "<tunnel>").replace(TUNNEL_HOST, "<tunnel>"),
-			);
-			const match = pattern.exec(buffer);
-			if (match && !settled) {
-				settled = true;
-				clearTimeout(timer);
-				resolve(match[0]);
-			}
-		};
-		child.stdout.on("data", onData);
-		child.stderr.on("data", onData);
-		child.on("exit", (code) =>
-			fail(
-				new Error(
-					`${label} exited ${code}: ${buffer.replace(TUNNEL_ORIGIN, "<tunnel>").slice(-200).trim()}`,
-				),
-			),
-		);
-	});
-}
-/**
- * Cloudflare quick tunnels get rate-limited (error 1015 / 429), so the runner tries cloudflared once and falls back to
- * Pinggy's free SSH tunnel (60-minute lifetime). `--tunnel pinggy` skips cloudflared.
- */
-async function startTunnel() {
-	if (
-		process.argv.includes("--tunnel") &&
-		process.argv[process.argv.indexOf("--tunnel") + 1] === "pinggy"
-	) {
-		log("tunnel: --tunnel pinggy, skipping cloudflared");
-	} else {
-		try {
-			const url = await spawnTunnel(
-				"cloudflared",
-				"cloudflared",
-				["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${PORT}`],
-				/https:\/\/[a-z0-9-]+\.trycloudflare\.com/,
-				30_000,
-			);
-			tunnelKind = "cloudflared";
-			tunnelStartedAt = Date.now();
-			return url;
-		} catch (error) {
-			log(`tunnel: cloudflared failed (${redact(error.message)}); falling back to Pinggy`);
-		}
-	}
-	const url = await spawnTunnel(
-		"pinggy",
-		"ssh",
-		[
-			"-p",
-			"443",
-			"-o",
-			"StrictHostKeyChecking=accept-new",
-			"-o",
-			"ServerAliveInterval=30",
-			"-o",
-			"ExitOnForwardFailure=yes",
-			"-R0:127.0.0.1:" + PORT,
-			"a.pinggy.io",
-		],
-		/https:\/\/[a-z0-9-]+\.free\.pinggy\.net/,
-		45_000,
-	);
-	tunnelKind = "pinggy";
-	tunnelStartedAt = Date.now();
-	return url;
-}
-const tunnelMinutes = () => Math.round((Date.now() - tunnelStartedAt) / 60_000);
-
-/**
- * Pinggy shows browser user agents a notice page first. agent-browser's `--headers` scopes
- * `X-Pinggy-No-Screen: true` to the tunnel origin for the whole session, so Tap's hosted page and
- * its 3DS frames get no extra header, and the redirect back to the tunnel skips the notice.
- * Returns null when the browser reaches the tunnel, or a reason when it cannot (browser scenarios
- * then fail with that reason recorded as a NOTE).
- */
-function primeBrowser() {
-	if (tunnelKind !== "pinggy") return null;
-	try {
-		const res = spawnSync(
-			"agent-browser",
-			[
-				"--session",
-				SESSION,
-				"--headers",
-				JSON.stringify({ "X-Pinggy-No-Screen": "true" }),
-				"open",
-				`${BASE}/payment/ping`,
-			],
-			{ encoding: "utf8", timeout: 90_000 },
-		);
-		if (res.status !== 0)
-			return `agent-browser open failed: ${(res.stderr || res.stdout).slice(0, 200)}`;
-		const text =
-			spawnSync("agent-browser", ["--session", SESSION, "get", "text", "body"], {
-				encoding: "utf8",
-				timeout: 30_000,
-			}).stdout ?? "";
-		if (/pinggy/i.test(text))
-			return `the tunnel still shows Pinggy's notice page: ${redact(text.slice(0, 120))}`;
-		return null;
-	} catch (error) {
-		return String(error?.message ?? error);
-	}
-}
-
-function startServer(baseURL) {
-	const child = spawn(process.execPath, [`${here}server.mjs`], {
-		env: {
-			...process.env,
-			PUBLIC_BASE_URL: baseURL,
-			PORT: String(PORT),
-			DATA_DIR: DATA,
-			E2E_ADMIN_EMAIL: ADMIN.email,
-		},
-		stdio: ["ignore", "pipe", "pipe"],
-	});
-	children.push(child);
-	let out = "";
-	const capture = (chunk) => {
-		out += chunk.toString();
-		writeFileSync(`${DATA}/server.log`, out);
-	};
-	child.stdout.on("data", capture);
-	child.stderr.on("data", capture);
-	return child;
-}
-
-function cleanupProcesses() {
-	for (const child of children) if (child.exitCode === null) child.kill("SIGTERM");
-	spawnSync("agent-browser", ["--session", SESSION, "close"], { stdio: "ignore" });
-}
-process.on("SIGINT", () => {
-	cleanupProcesses();
-	process.exit(130);
-});
-
-
-let BASE;
-let AUTH;
-
-class Jar {
-	cookies = new Map();
-	header() {
-		return [...this.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
-	}
-	store(res) {
-		for (const cookie of res.headers.getSetCookie()) {
-			const [pair] = cookie.split(";");
-			const index = pair.indexOf("=");
-			this.cookies.set(pair.slice(0, index).trim(), pair.slice(index + 1));
-		}
-	}
-}
-
-/** Calls the Better Auth API on the local port (Origin = tunnel, so CSRF checks pass). */
-async function api(jar, method, path, body) {
-	const res = await fetch(`${LOCAL}/api/auth${path}`, {
-		method,
-		headers: {
-			origin: BASE,
-			...(body ? { "content-type": "application/json" } : {}),
-			...(jar?.cookies.size ? { cookie: jar.header() } : {}),
-		},
-		...(body ? { body: JSON.stringify(body) } : {}),
-		redirect: "manual",
-	});
-	jar?.store(res);
-	const text = await res.text();
-	let json;
-	try {
-		json = text ? JSON.parse(text) : null;
-	} catch {
-		json = { raw: text.slice(0, 300) };
-	}
-	return { status: res.status, json, headers: res.headers };
-}
-
-const password = `E2e-${randomBytes(9).toString("base64url")}`;
-const BUYER = {
-	email: `buyer.${runId.toLowerCase()}@example.com`,
-	name: "Test Buyer",
-	jar: new Jar(),
-};
-const ADMIN = {
-	email: `admin.${runId.toLowerCase()}@example.com`,
-	name: "Test Admin",
-	jar: new Jar(),
-};
-
-async function signUpAndIn(user) {
-	const up = await api(user.jar, "POST", "/sign-up/email", {
-		email: user.email,
-		password,
-		name: user.name,
-	});
-	assert(up.status === 200, `sign-up ${up.status} ${JSON.stringify(up.json)}`);
-	user.jar.cookies.clear();
-	const inRes = await api(user.jar, "POST", "/sign-in/email", { email: user.email, password });
-	assert(inRes.status === 200, `sign-in ${inRes.status} ${JSON.stringify(inRes.json)}`);
-	const session = await api(user.jar, "GET", "/get-session");
-	assert(session.json?.user?.email === user.email, "get-session did not return the user");
-	user.id = session.json.user.id;
-	return `${user.name}: sign-up 200, sign-in 200, session user ${user.id}`;
-}
-
-async function checkoutFor(provider, product, extra = {}) {
-	const res = await api(BUYER.jar, "POST", "/gcc-payments/checkout", {
-		provider,
-		additionalData: { product },
-		...extra,
-	});
-	assert(res.status === 200, `checkout ${res.status} ${JSON.stringify(res.json)}`);
-	assert(
-		!("attempt" in res.json),
-		`checkout response still carries attempt: ${JSON.stringify(redact(res.json))}`,
-	);
-	if (!extra.orderReferenceId)
-		assert(
-			res.json.outcome === "payable" && res.json.checkoutUrl,
-			`new checkout is not payable: ${JSON.stringify(redact(res.json))}`,
-		);
-	return res.json;
-}
-
-async function control(method, path, body) {
-	const res = await fetch(`${LOCAL}/e2e${path}`, {
-		method,
-		...(body
-			? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
-			: {}),
-	});
-	const json = await res.json();
-	assert(res.ok, `control ${path} ${res.status} ${JSON.stringify(json)}`);
-	return json;
-}
-const sweep = (body = { staleAfterMinutes: 0 }) => control("POST", "/reconcile-pending", body);
-const fault = (rule) => control("POST", "/fault", rule);
-const faultHits = () => control("GET", "/fault-hits");
-/**
- * Calls `resolve-refund-owner`, waiting out the in-flight 409 (until about 60 s after the command's lease ends).
- * Retries every 5 s for up to 3 minutes and records how long the 409 lasted.
- */
-async function ownerCallWaiting(providerOrderId, body, provider, { label = "owner", maxMs = 180_000 } = {}) {
-	const t0 = Date.now();
-	let first409 = null;
-	let tries = 0;
-	for (;;) {
-		const res = await adminCallRaw("POST", `/orders/${providerOrderId}/resolve-refund-owner`, body);
-		tries++;
-		const inFlight = res.status === 409 && /may still be in flight/.test(String(res.json?.message ?? ""));
-		if (!inFlight || Date.now() - t0 > maxMs) {
-			if (first409 !== null)
-				round19.inflight.push({ route: "resolve-refund-owner", label, provider, tries, waitedMs: Date.now() - t0, commandIdOn409: first409.commandId === body.commandId, endedWith: codeOf(res) });
-			return res;
-		}
-		first409 ??= { at: Date.now(), commandId: res.json?.commandId ?? null };
-		await sleep(5000);
-	}
-}
-const journal = (providerOrderId) =>
-	JSON.parse(orderRow(providerOrderId)?.moneyCommands ?? "[]").map((e) => ({
-		id: e.id,
-		key: e.key,
-		state: e.state,
-		operation: e.operation ?? e.awaiting?.operation,
-		amountMinor: e.amountMinor ?? e.awaiting?.amountMinor,
-		reference: e.reference ?? e.awaiting?.reference,
-		reservedAt: e.reservedAt,
-		leaseUntil: e.leaseUntil,
-		hasRequestKey: typeof e.requestKey === "string",
-		awaiting: e.awaiting
-			? { amountMinor: e.awaiting.amountMinor, refundId: e.awaiting.refundId ?? null }
-			: undefined,
-	}));
-const pendingOf = (providerOrderId) =>
-	journal(providerOrderId).filter((e) => e.state === "pending");
-async function waitOutGrace(providerOrderIds, marginMs = 4000) {
-	const ids = Array.isArray(providerOrderIds) ? providerOrderIds : [providerOrderIds];
-	const entries = ids.flatMap((id) => pendingOf(id));
-	assert(entries.length > 0, "no pending command to wait for");
-	const quietFrom = Math.max(...entries.map((entry) => entry.leaseUntil ?? entry.reservedAt));
-	const waitMs = quietFrom + 60_000 + marginMs - Date.now();
-	if (waitMs > 0) await sleep(waitMs);
-	return Math.round(Math.max(waitMs, 0) / 1000);
-}
-async function adminOrder(providerOrderId) {
-	const res = await adminCall("GET", `/orders/${providerOrderId}`);
-	assert(
-		res.status === 200 && Array.isArray(res.json?.commands),
-		`admin GET order → ${codeOf(res)} ${JSON.stringify(res.json).slice(0, 200)}`,
-	);
-	if (!Array.isArray(res.json.refundVerifications)) (round12.dtoMissing ??= new Set()).add("refundVerifications");
-	(round12.dtoReads ??= { n: 0 }).n++;
-	if (!Array.isArray(res.json.captureDecisions)) (round12.dtoMissing ??= new Set()).add("captureDecisions");
-	for (const o of res.json.openRefunds ?? []) if (!("generation" in o)) (round12.dtoMissing ??= new Set()).add("openRefunds[].generation");
-	for (const c of Object.values(res.json.discrepancy?.captures ?? {}))
-		for (const k of ["bookedMinor", "generation", "decidable", "refundFloorMinor"]) if (!(k in c)) (round12.dtoMissing ??= new Set()).add(`discrepancy.captures[].${k}`);
-	for (const c of Object.values(res.json.discrepancy?.captures ?? {})) {
-		const miss = (k) => (round12.dtoMissing ??= new Set()).add(k);
-		(round15.dtoCaptures ??= []).push({ ceilingMinor: c.ceilingMinor, refundFloorMinor: c.refundFloorMinor, decidable: c.decidable, rejectable: c.rejectable ?? null, shortfallMinor: c.shortfallMinor ?? null, releasableMinor: c.releasableMinor ?? null });
-		if (!Number.isSafeInteger(c.ceilingMinor)) miss("discrepancy.captures[].ceilingMinor");
-		if (c.decidable && Number.isSafeInteger(c.ceilingMinor) && c.decidable.toMinor > c.ceilingMinor) miss("discrepancy.captures[].decidable<=ceilingMinor");
-		if (c.decidable === null) {
-			if (c.rejectable) {
-				if (!(c.rejectable.fromMinor === c.refundFloorMinor && c.rejectable.toMinor === c.refundFloorMinor)) miss("discrepancy.captures[].rejectable={floor,floor}");
-			} else if (!Number.isSafeInteger(c.shortfallMinor) || !Number.isSafeInteger(c.releasableMinor)) miss("discrepancy.captures[].shortfallMinor+releasableMinor");
-		} else if (c.rejectable !== undefined) miss("discrepancy.captures[].rejectable-with-decidable");
-		const obs = c.observedMinor;
-		(round16.dtoCaptures ??= []).push({ observedMinor: obs ?? null, awaitingProviderMinor: c.awaitingProviderMinor ?? null, releasableMinor: c.releasableMinor ?? null, shortfallMinor: c.shortfallMinor ?? null, rejectable: c.rejectable ?? null, decidable: c.decidable, refundFloorMinor: c.refundFloorMinor });
-		if (!Array.isArray(obs) || obs.length === 0 || !obs.every((v, i) => Number.isSafeInteger(v) && (i === 0 || v > obs[i - 1]))) miss("discrepancy.captures[].observedMinor");
-		if (c.awaitingProviderMinor !== undefined && (!Number.isSafeInteger(c.awaitingProviderMinor) || c.shortfallMinor === undefined)) miss("discrepancy.captures[].awaitingProviderMinor-with-shortfall");
-		if (Number.isSafeInteger(c.shortfallMinor) && Number.isSafeInteger(c.releasableMinor) && c.releasableMinor + (c.awaitingProviderMinor ?? 0) < c.shortfallMinor) miss("discrepancy.captures[].releasable+awaiting>=shortfall");
-	}
-	{
-		const miss = (k) => (round12.dtoMissing ??= new Set()).add(k);
-		const own = res.json.refundOwnership;
-		(round17.dtoOwnership ??= { reads: 0, nonEmpty: 0, keys: [] }).reads++;
-		if (!Array.isArray(own)) miss("refundOwnership");
-		else if (own.length) {
-			round17.dtoOwnership.nonEmpty++;
-			for (const d of own) {
-				round17.dtoOwnership.keys = [...new Set([...round17.dtoOwnership.keys, ...Object.keys(d)])].sort();
-				if (typeof d.actor !== "string" || !d.actor) miss("refundOwnership[].actor");
-				if (typeof d.decidedAt !== "string" && typeof d.decidedAt !== "number") miss("refundOwnership[].decidedAt");
-				if (!Array.isArray(d.refundIds) || d.refundIds.length === 0) miss("refundOwnership[].refundIds");
-				if (!(d.commandId === null || typeof d.commandId === "string")) miss("refundOwnership[].commandId");
-				if (d.overruledKeys !== undefined && !Array.isArray(d.overruledKeys)) miss("refundOwnership[].overruledKeys");
-				if (typeof d.reason !== "string" || !d.reason) miss("refundOwnership[].reason");
-			}
-		}
-	}
-	if ((res.json.openRefunds ?? []).length) round13.dtoOpenRefundKeys = [...new Set([...(round13.dtoOpenRefundKeys ?? []), ...res.json.openRefunds.flatMap((o) => Object.keys(o))])];
-	assert(
-		Array.isArray(res.json.openRefunds) && "discrepancy" in res.json,
-		`admin GET order lacks openRefunds/discrepancy: ${Object.keys(res.json).join(",")}`,
-	);
-	return res.json;
-}
-const brieflyCommands = (commands) =>
-	commands.map((c) => ({
-		id: `${c.id.slice(0, 8)}…`,
-		operation: c.operation,
-		state: c.state,
-		amountMinor: c.amountMinor,
-		inFlight: c.inFlight,
-	}));
-const providerRequests = (pred = () => true) =>
-	logs().filter((l) => l.message === "provider request" && pred(l));
-/** A message's text with provider IDs removed, so a charge ID containing "1225" is not read as Tap's throttle code. */
-const throttleText = (message) => String(message ?? "").replace(/\b(re|chg|auth)_[A-Za-z0-9]+/g, "<id>").replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "<uuid>");
-/** The shared Tap sandbox rate-limits (429, or HTTP 400 code 1225): the runner's own reads back off. */
-async function tapRetry(fn, label = "tap read") {
-	for (let attempt = 0; ; attempt++) {
-		try {
-			return await fn();
-		} catch (error) {
-			const limited =
-				error?.rateLimited === true ||
-				error?.status === 429 ||
-				error?.providerCode === "1225" ||
-				/Too many requests|limit exceeded/i.test(String(error?.message));
-			if (!limited || attempt >= 4) throw error;
-			log(`     (${label}: Tap rate limit, backing off ${8 * 2 ** attempt}s)`);
-			await sleep(8000 * 2 ** attempt);
-		}
-	}
-}
-const codeOf = (res) => `${res.status} ${res.json?.code ?? ""}`.trim();
-const deliveries = () => control("GET", "/deliveries");
-async function releaseHeldWebhooks(match) {
-	await control("DELETE", "/drop");
-	const held = (await deliveries()).filter(
-		(d) => d.dropped && Object.values(d.summary ?? {}).includes(match) && !d.released,
-	);
-	const out = [];
-	for (const d of held) {
-		const r = await control("POST", `/redeliver/${d.n}`);
-		out.push(r.status);
-		await sleep(600);
-	}
-	return out;
-}
-const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
-
-/**
- * `resolve-command` and `resolve-refund-owner` answer 409 with the `commandId` while a command's dispatch may be live,
- * including a completed command a read finished during its dispatch (the grace can run about 2 minutes). adminCall
- * waits that out (every 5 s, up to 4 minutes) and records each wait. `adminCallRaw` returns the first answer.
- */
-async function adminCall(method, path, body) {
-	const gated = method === "POST" && /\/resolve-(command|refund-owner)$/.test(path);
-	const t0 = Date.now();
-	let first = null;
-	for (let tries = 1; ; tries++) {
-		const res = await adminCallRaw(method, path, body);
-		const inFlight = gated && res.status === 409 && /may still be in flight/.test(String(res.json?.message ?? ""));
-		if (!inFlight || Date.now() - t0 > 240_000) {
-			if (first)
-				round19.inflight.push({ route: path.endsWith("resolve-refund-owner") ? "resolve-refund-owner" : "resolve-command", outcome: body?.outcome ?? null, tries, waitedS: Math.round((Date.now() - t0) / 1000), commandIdOn409: body?.commandId ? first.commandId === body.commandId : first.commandId !== null, endedWith: codeOf(res), at: new Date(t0).toISOString() });
-			return res;
-		}
-		first ??= { commandId: res.json?.commandId ?? null };
-		await sleep(5000);
-	}
-}
-async function adminCallRaw(method, path, body) {
-	return api(ADMIN.jar, method, `/gcc-payments/admin${path}`, body);
-}
-
-async function getNoFollow(url) {
-	const res = await fetch(url, {
-		redirect: "manual",
-		headers: { "user-agent": "gccp-e2e-runner" },
-	});
-	await res.arrayBuffer().catch(() => {});
-	return { status: res.status, location: res.headers.get("location") };
-}
-
-
-function readJsonl(file) {
-	if (!existsSync(file)) return [];
-	return readFileSync(file, "utf8")
-		.split("\n")
-		.filter(Boolean)
-		.map((line) => JSON.parse(line));
-}
-const callbacksFor = (orderId, type) =>
-	readJsonl(CALLBACKS_FILE).filter(
-		(c) => (c.orderId === orderId || c.providerOrderId === orderId) && (!type || c.type === type),
-	);
-const logs = () => readJsonl(LOGS_FILE);
-
-let db;
-function sql(query, ...params) {
-	db ??= new DatabaseSync(`${DATA}/e2e.sqlite`, { readOnly: true });
-	return db.prepare(query).all(...params);
-}
-const orderRow = (providerOrderId) =>
-	sql('SELECT * FROM "gccPaymentOrder" WHERE "providerOrderId" = ?', providerOrderId)[0];
-const webhookRows = (providerOrderId) =>
-	sql(
-		'SELECT coalesce(json_extract("payload", \'$.type\'), json_extract("payload", \'$.object\')) AS "providerType", json_extract("payload", \'$.status\') AS "providerStatus", "eventType","eventKind","status","attempts","lastError","receivedAt","providerOrderId" FROM "gccPaymentWebhookEvent" WHERE "providerOrderId" = ? ORDER BY "receivedAt"',
-		providerOrderId,
-	);
-const brief = (row) =>
-	row && {
-		status: row.status,
-		captured: row.capturedAmountMinor,
-		refunded: row.refundedAmountMinor,
-		pendingRefund: row.pendingRefundAmountMinor,
-		voided: row.voidedAmountMinor,
-		paymentId: row.providerPaymentId,
-		version: row.version,
-	};
-
-
-function ledgerEntries(row) {
-	if (!row?.appliedOperations) return [];
-	const parsed = JSON.parse(row.appliedOperations);
-	return Object.entries(parsed.entries ?? {}).map(([key, entry]) => ({ key, ...entry }));
-}
-const refundEntries = (row) => ledgerEntries(row).filter((e) => e.kind === "refunded");
-const succeededRefunds = (row) => refundEntries(row).filter((e) => e.succeeded);
-const briefEntry = (e) => ({
-	key: e.key
-		.replace(/gccp-[0-9a-f]{48}/, "gccp-…")
-		.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/, (m) => `${m.slice(0, 8)}…`),
-	...(e.amountMinor !== undefined ? { amountMinor: e.amountMinor } : {}),
-	...(e.open ? { open: `${e.open.state}/${e.open.amountMinor}` } : {}),
-	...(e.succeeded ? { succeeded: e.succeeded.amountMinor } : {}),
-	...(e.failed ? { failed: e.failed.amounts } : {}),
-	...(e.request ? { request: true } : {}),
-	...(e.announced ? { announced: e.announced } : {}),
-});
-const ledgerMismatches = [];
-const referenceOnlyBindings = [];
-async function providerMoney(row) {
-	if (row.provider === "moyasar") {
-		if (!row.providerPaymentId) return { captured: 0, refunded: 0, voided: 0, note: "no payment" };
-		const p = await moyasarProvider.client.getPayment(row.providerPaymentId);
-		const paidLike = ["paid", "captured", "refunded", "voided"].includes(p.status);
-		const captured = paidLike ? p.captured || p.amount : 0;
-		return {
-			captured,
-			refunded: p.refunded ?? 0,
-			voided: p.status === "voided" ? captured : 0,
-			note: `payment ${p.status}`,
-			refundCount: (p.refunded ?? 0) > 0 ? 1 : 0,
-		};
-	}
-	const charge = await tapRetry(
-		() => tapc.retrieveCharge(row.providerOrderId),
-		"ledger charge read",
-	);
-	const captured = charge.status === "CAPTURED" ? Math.round(Number(charge.amount) * 100) : 0;
-	const ids = (charge.refunds?.refund ?? []).map((r) => r.id ?? r);
-	let refunded = 0;
-	const states = [];
-	// A charge with many refunds is read through Tap's paged refund list (50 a page), not one GET per refund, to stay
-	// inside the shared sandbox's rate limit.
-	if (ids.length >= 40 || succeededRefunds(row).length >= 40) {
-		const rows = [];
-		let after;
-		let pages = 0;
-		for (;;) {
-			await sleep(1500);
-			const page = await tapRetry(
-				() =>
-					tapProvider.client.listRefunds({
-						charges: [row.providerOrderId],
-						limit: 50,
-						...(after ? { starting_after: after } : {}),
-					}),
-				"ledger refund list",
-			);
-			pages++;
-			const got = page.refunds ?? [];
-			rows.push(...got.filter((r) => !rows.some((x) => x.id === r.id)));
-			if (got.length === 0 || !(page.has_more ?? got.length >= 50) || pages >= 10) break;
-			after = got.at(-1).id;
-		}
-		for (const r of rows) {
-			states.push(r.status);
-			if (r.status === "REFUNDED") refunded += Math.round(Number(r.amount) * 100);
-		}
-		return {
-			captured,
-			refunded,
-			voided: 0,
-			note: `charge ${charge.status}, ${rows.length} refunds over ${pages} list pages (charge embeds ${ids.length}), ${states.filter((x) => x === "REFUNDED").length} REFUNDED`,
-			refundCount: states.filter((x) => x === "REFUNDED").length,
-		};
-	}
-	for (const id of ids) {
-		await sleep(1200);
-		const r = await tapRetry(() => tapc.retrieveRefund(id), "ledger refund read");
-		states.push(r.status);
-		if (r.status === "REFUNDED") refunded += Math.round(Number(r.amount) * 100);
-	}
-	return {
-		captured,
-		refunded,
-		voided: 0,
-		note: `charge ${charge.status}, ${ids.length} refunds ${JSON.stringify(states)}`,
-		refundCount: states.filter((s) => s === "REFUNDED").length,
-	};
-}
-function callbackMoney(row) {
-	const mine = orderCallbacks(row).filter((c) => c.event);
-	const sum = (type) =>
-		mine.filter((c) => c.type === type).reduce((s, c) => s + (c.event.amountMinor ?? 0), 0);
-	return {
-		captured: sum("captured"),
-		refunded: sum("refunded"),
-		voided: sum("voided"),
-		n: mine.length,
-	};
-}
-const totalsMismatches = [];
-const TOTAL_KEYS = [
-	["captured", "capturedAmountMinor"],
-	["refunded", "refundedAmountMinor"],
-	["voided", "voidedAmountMinor"],
-];
-const totalsOf = (c) =>
-	c.totals && Object.fromEntries(TOTAL_KEYS.map(([k, f]) => [k, c.totals[f]]));
-const orderCallbacks = (row) => {
-	const seen = new Set();
-	// A redelivered callback (same callbackId) counts once, at its first delivery.
-	return readJsonl(CALLBACKS_FILE).filter(
-		(c) =>
-			c.orderReferenceId === row.orderReferenceId &&
-			!["payload", "checkoutCreated"].includes(c.type) &&
-			!seen.has(c.callbackId) &&
-			seen.add(c.callbackId),
-	);
-};
-/**
- * Callback `totals` against the money the callbacks report. Callbacks owed by one write carry the same totals and run
- * in order, so each run of consecutive callbacks with identical totals is one write: after its money deltas, the running
- * sums must equal its totals. The last callback must equal the order's final booked state.
- */
-function totalsCheck(row) {
-	const cbs = orderCallbacks(row);
-	const problems = [];
-	if (cbs.length === 0) return { problems, trace: "no callbacks" };
-	const missing = cbs.filter(
-		(c) => !c.totals || TOTAL_KEYS.some(([, f]) => !Number.isSafeInteger(c.totals[f])),
-	);
-	if (missing.length)
-		problems.push(
-			`totals missing on ${missing.length} callbacks (${[...new Set(missing.map((c) => c.type))]})`,
-		);
-	const sums = { captured: 0, refunded: 0, voided: 0 };
-	const groups = [];
-	for (let i = 0; i < cbs.length; ) {
-		const key = JSON.stringify(totalsOf(cbs[i]));
-		let j = i;
-		while (j < cbs.length && JSON.stringify(totalsOf(cbs[j])) === key) j++;
-		for (const c of cbs.slice(i, j))
-			if (["captured", "refunded", "voided"].includes(c.type) && c.event)
-				sums[c.type] += c.event.amountMinor ?? 0;
-		const t = totalsOf(cbs[i]);
-		groups.push(
-			`${cbs
-				.slice(i, j)
-				.map((c) => c.type)
-				.join("+")}→${t ? `${t.captured}/${t.refunded}/${t.voided}` : "?"}`,
-		);
-		if (t)
-			for (const [k] of TOTAL_KEYS)
-				if (t[k] !== sums[k])
-					problems.push(
-						`totals.${k} ${t[k]} ≠ running sum ${sums[k]} after [${cbs
-							.slice(i, j)
-							.map((c) => c.type)
-							.join("+")}]`,
-					);
-		i = j;
-	}
-	const last = totalsOf(cbs.at(-1));
-	const final = {
-		captured: row.capturedAmountMinor,
-		refunded: row.refundedAmountMinor,
-		voided: row.voidedAmountMinor,
-	};
-	if (last)
-		for (const [k] of TOTAL_KEYS)
-			if (last[k] !== final[k])
-				problems.push(`last callback totals.${k} ${last[k]} ≠ order ${final[k]}`);
-	return { problems, trace: groups.join(", ") };
-}
-async function ledgerAgree(providerOrderId, label, { throwOnMismatch = true } = {}) {
-	const row = orderRow(providerOrderId);
-	assert(row, `no order for ${providerOrderId}`);
-	const remote = await providerMoney(row);
-	const cb = callbackMoney(row);
-	const order = {
-		captured: row.capturedAmountMinor,
-		refunded: row.refundedAmountMinor,
-		pendingRefund: row.pendingRefundAmountMinor,
-		voided: row.voidedAmountMinor,
-	};
-	const refundable = Math.max(
-		0,
-		order.captured - order.refunded - order.pendingRefund - order.voided,
-	);
-	const remoteRefundable = Math.max(0, remote.captured - remote.refunded - remote.voided);
-	const problems = [];
-	for (const k of ["captured", "refunded", "voided"]) {
-		if (order[k] !== remote[k]) problems.push(`${k}: order ${order[k]} vs provider ${remote[k]}`);
-		if (order[k] !== cb[k]) problems.push(`${k}: order ${order[k]} vs callbacks ${cb[k]}`);
-	}
-	if (refundable !== remoteRefundable)
-		problems.push(`refundable: order ${refundable} vs provider ${remoteRefundable}`);
-	if (
-		order.pendingRefund !== 0 &&
-		pendingOf(providerOrderId).length === 0 &&
-		!journal(providerOrderId).some((e) => e.awaiting)
-	)
-		problems.push(`pendingRefund ${order.pendingRefund} with no open command`);
-	const ledgerRefunded = succeededRefunds(row).reduce((s, e) => s + e.succeeded.amountMinor, 0);
-	if (ledgerRefunded !== order.refunded)
-		problems.push(`refunded: order ${order.refunded} vs ledger succeeded sum ${ledgerRefunded}`);
-	const tc = totalsCheck(row);
-	if (tc.problems.length) {
-		problems.push(...tc.problems.map((p) => `totals: ${p}`));
-		totalsMismatches.push({
-			label,
-			providerOrderId: `${providerOrderId.slice(0, 12)}…`,
-			provider: row.provider,
-			problems: tc.problems,
-			trace: tc.trace,
-		});
-	}
-	const inferred = refundEntries(row)
-		.filter((e) => e.request?.inferred)
-		.map((e) => briefEntry(e).key);
-	if (inferred.length)
-		referenceOnlyBindings.push({ label, provider: row.provider, keys: inferred });
-	const evidence = `${label}: order ${JSON.stringify(order)} refundable=${refundable}; provider ${JSON.stringify({ captured: remote.captured, refunded: remote.refunded, voided: remote.voided })} (${remote.note}) refundable=${remoteRefundable}; callbacks ${JSON.stringify({ captured: cb.captured, refunded: cb.refunded, voided: cb.voided })}; totals [${tc.trace}]; ledger ${ledgerEntries(row).length} entries${inferred.length ? `; reference-only (inferred) refund bindings ${JSON.stringify(inferred)}` : ""}`;
-	if (problems.length) {
-		ledgerMismatches.push({
-			label,
-			providerOrderId: `${providerOrderId.slice(0, 12)}…`,
-			provider: row.provider,
-			problems,
-		});
-		if (throwOnMismatch) throw new Error(`ledger mismatch: ${problems.join("; ")} — ${evidence}`);
-	}
-	return evidence;
-}
-
-
-const moyasarProvider = moyasar({
-	secretKey: process.env.MOYASAR_SECRET_KEY,
-	webhookSecret: process.env.MOYASAR_WEBHOOK_SECRET,
-});
-async function moyasarRetry(fn, label = "moyasar read") {
-	for (let attempt = 0; ; attempt++) {
-		try {
-			return await fn();
-		} catch (error) {
-			const limited =
-				error?.status === 429 ||
-				error?.rateLimited === true ||
-				/Too many requests/i.test(String(error?.message));
-			if (!limited || attempt >= 4) throw error;
-			log(`     (${label}: Moyasar rate limit, backing off ${5 * 2 ** attempt}s)`);
-			await sleep(5000 * 2 ** attempt);
-		}
-	}
-}
-{
-	const raw = moyasarProvider.client;
-	moyasarProvider.client = new Proxy(raw, {
-		get(target, prop) {
-			const value = target[prop];
-			return typeof value === "function"
-				? (...a) => moyasarRetry(() => value.apply(target, a), `moyasar ${String(prop)}`)
-				: value;
-		},
-	});
-}
-const tapProvider = tap({ secretKey: process.env.TAP_SECRET_KEY, timeoutMs: 30_000 });
-const tapc = new Proxy(tapProvider.client, {
-	get(target, prop) {
-		const value = target[prop];
-		return typeof value === "function"
-			? (...a) => tapRetry(() => value.apply(target, a), `tap ${String(prop)}`)
-			: value;
-	},
-});
-
-const TEST_CARD = {
-	type: "creditcard",
-	number: "4111111111111111",
-	month: "12",
-	year: "2030",
-	cvc: "123",
-	name: "Test Buyer",
-};
-
-/**
- * Drives Moyasar's "ACS Emulator for 3DS V2" with plain form posts (prepare → authenticate →
- * acs_emulator → set_auth_result → acs_return), like tests/live/moyasar.live.test.ts, but stops at
- * the final redirect and returns its Location (the payment's callback_url) instead of following it.
- */
-async function complete3ds(transactionUrl, result) {
-	const cookies = new Map();
-	const send = async (url, form, follow = true) => {
-		const res = await fetch(url, {
-			method: form ? "POST" : "GET",
-			headers: {
-				...(form ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
-				...(cookies.size > 0
-					? { Cookie: [...cookies].map(([k, v]) => `${k}=${v}`).join("; ") }
-					: {}),
-			},
-			...(form ? { body: new URLSearchParams(form).toString() } : {}),
-			redirect: follow ? "follow" : "manual",
-		});
-		for (const cookie of res.headers.getSetCookie()) {
-			const [pair] = cookie.split(";");
-			const [key, ...rest] = (pair ?? "").split("=");
-			if (key) cookies.set(key.trim(), rest.join("="));
-		}
-		return {
-			text: await res.text(),
-			status: res.status,
-			location: res.headers.get("location"),
-			url: res.url,
-		};
-	};
-	const action = (html) => {
-		const match = /<form[^>]*action="([^"]+)"/i.exec(html);
-		if (!match?.[1]) throw new Error(`3DS emulator page has no form: ${html.slice(0, 200)}`);
-		return new URL(match[1].replace(/&amp;/g, "&"), MOYASAR_API).toString();
-	};
-	const prepare = await send(transactionUrl);
-	const challenge = await send(action(prepare.text), {
-		color_depth: "24",
-		js_enabled: "true",
-		language: "en-US",
-		screen_height: "900",
-		screen_width: "1440",
-		time_zone: "0",
-	});
-	const creq = /name="creq" value="([^"]+)"/.exec(challenge.text)?.[1];
-	if (!creq) throw new Error("3DS emulator did not return a creq");
-	const emulator = await send(action(challenge.text), { creq });
-	const done = await send(action(emulator.text), { auth_result: result });
-	// acs_return redirects (302) to the payment's callback_url; capture it without following.
-	let final = await send(action(done.text), {}, false);
-	let hops = 0;
-	while (
-		final.location &&
-		hops < 5 &&
-		new URL(final.location, MOYASAR_API).origin === MOYASAR_API
-	) {
-		final = await send(new URL(final.location, MOYASAR_API).toString(), undefined, false);
-		hops += 1;
-	}
-	if (!final.location) {
-		// Some flows return an auto-submitting page instead of a 302.
-		const meta =
-			/url=([^"'>]+)/i.exec(final.text)?.[1] ??
-			/window\.location(?:\.href)?\s*=\s*["']([^"']+)/.exec(final.text)?.[1];
-		if (meta) return meta.replace(/&amp;/g, "&");
-		throw new Error(
-			`3DS did not end in a redirect (HTTP ${final.status}): ${final.text.slice(0, 200)}`,
-		);
-	}
-	return new URL(final.location, MOYASAR_API).toString();
-}
-
-async function moyasarInvoice(invoiceId) {
-	return moyasarProvider.client.getInvoice(invoiceId);
-}
-
-/** Pays an invoice like the hosted page: a publishable-key card payment, callback = engine return URL. */
-async function payInvoice(invoiceId, amountMinor, callbackUrl, result) {
-	let res;
-	for (let attempt = 0; attempt < 5; attempt++) {
-		res = await fetch(`${MOYASAR_API}/v1/payments`, {
-			method: "POST",
-			headers: {
-				Authorization: `Basic ${Buffer.from(`${process.env.MOYASAR_PUBLISHABLE_KEY}:`).toString("base64")}`,
-				"Content-Type": "application/json",
-			},
-			body: JSON.stringify({
-				amount: amountMinor,
-				currency: "SAR",
-				description: "gcc-payments e2e",
-				invoice_id: invoiceId,
-				callback_url: callbackUrl,
-				source: TEST_CARD,
-			}),
-		});
-		if (res.status !== 429) break;
-		log(`     (payInvoice: Moyasar rate limit, backing off ${5 * 2 ** attempt}s)`);
-		await sleep(5000 * 2 ** attempt);
-	}
-	const payment = await res.json();
-	assert(
-		res.status === 201 || res.status === 200,
-		`create payment HTTP ${res.status}: ${JSON.stringify(payment).slice(0, 300)}`,
-	);
-	const transactionUrl = payment.source?.transaction_url;
-	assert(transactionUrl, `payment did not start 3DS (status ${payment.status})`);
-	const redirect = await complete3ds(transactionUrl, result);
-	return { paymentId: payment.id, redirect };
-}
-
-function returnUrlParts(url) {
-	const parsed = new URL(url);
-	const match = /\/gcc-payments\/return\/([^/]+)\/([A-Za-z0-9_-]{22})(\/cancel)?$/.exec(
-		parsed.pathname,
-	);
-	return match ? { provider: match[1], token: match[2], cancel: Boolean(match[3]) } : null;
-}
-
-const expectDestination = (location, kind, ref) => {
-	assert(location, "no Location header");
-	const url = new URL(location);
-	assert(url.origin === BASE, `Location origin ${url.origin} is not the tunnel ${BASE}`);
-	assert(
-		url.pathname === `/payment/${kind}`,
-		`expected /payment/${kind}, got ${url.pathname}${url.search}`,
-	);
-	if (ref !== undefined)
-		assert(
-			url.searchParams.get("orderReferenceId") === ref,
-			`orderReferenceId ${url.searchParams.get("orderReferenceId")} ≠ ${ref}`,
-		);
-};
+import { AUTH, BASE, CALLBACKS_FILE, DATA, here, keepWebhook, LOCAL, MOYASAR_API, only, runId, setBase } from "./lib/config.mjs";
+import { assert, ISO, log, note, redact, results, round10, round11, round12, round13, round14, round15, round16, round17, round18, round19, round9, sleep, step, TUNNEL_HOST, waitFor } from "./lib/runner.mjs";
+import { blockView, brief, briefEntry, callbacksFor, db, journal, ledgerEntries, logs, orderRow, pendingOf, providerRequests, readJsonl, refundEntries, sql, succeededRefunds, webhookRows } from "./lib/store.mjs";
+import { ADMIN, adminCall, adminCallRaw, adminOrder, api, brieflyCommands, BUYER, checkoutFor, codeOf, control, deliveries, expectDestination, fault, faultHits, getNoFollow, isInFlight, ownerCallWaiting, releaseHeldWebhooks, retryInFlight, returnUrlParts, signUpAndIn, sweep, waitOutGrace, withFaults } from "./lib/http.mjs";
+import { cleanupProcesses, startServer, startTunnel, tunnelKind, tunnelMinutes } from "./lib/tunnel.mjs";
+import { payTapHostedPage, primeBrowser } from "./lib/browser.mjs";
+import { complete3ds, moyasarInvoice, moyasarProvider, payInvoice, tapc, tapProvider, tapRetry, TEST_CARD, throttleText } from "./lib/providers.mjs";
+import { ledgerAgree, ledgerMismatches, orderCallbacks, referenceOnlyBindings, totalsCheck, totalsMismatches, totalsOf } from "./lib/money.mjs";
 
 async function payMoyasarCheckout(co, amountMinor, result = "AUTHENTICATED") {
 	const invoice = await moyasarInvoice(co.providerOrderId);
@@ -1065,48 +34,9 @@ const moyasarThrottled = [];
 let d1aResult;
 let d4Reads;
 const blocksSeen = [];
-const blockView = (providerOrderId) => {
-	const d = JSON.parse(orderRow(providerOrderId)?.appliedOperations ?? "{}").discrepancy;
-	return d
-		? {
-				generation: d.generation,
-				gen: typeof d.generation === "string" ? `${d.generation.slice(0, 8)}…` : d.generation,
-				refundIds: d.refundIds ?? null,
-				voidIds: d.voidIds ?? null,
-				refundEvidence: d.refundEvidence
-					? Object.fromEntries(
-							Object.entries(d.refundEvidence).map(([id, ev]) => [
-								id.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/, "<paymentId>"),
-								ev,
-							]),
-						)
-					: null,
-				observedAt: d.observedAt,
-				reason: String(d.reason)
-					.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "<uuid>")
-					.replace(/ord[-_][\w-]+/g, "<ref>")
-					.slice(0, 140),
-			}
-		: null;
-};
 const blockReconciles = [];
 const noteBlockReconcile = (step, res) =>
 	blockReconciles.push({ step, status: res?.status, code: res?.json?.code ?? null });
-const round9 = {};
-const round10 = {};
-const round11 = {};
-const round12 = {};
-const round13 = {};
-const round14 = {};
-const round15 = {};
-const round16 = {};
-const round17 = {};
-const round18 = { inflight: [] };
-const round19 = { inflight: [] };
-/**
- * A typed Moyasar block keeps the rewritten payment's `refunded` as list evidence above the capture, so no honest read
- * covers it. Lifts it with the operator exit and records the facts.
- */
 async function liftStuck(providerOrderId, label, { expectOutcome = "lifted" } = {}) {
 	const stored = JSON.parse(orderRow(providerOrderId).appliedOperations ?? "{}").discrepancy;
 	if (!stored) return null;
@@ -1263,8 +193,7 @@ async function moyasarPhase() {
 		},
 	);
 
-	// A short verification budget still reads the new webhook once. Run before W2, whose 30 s rotation then deletes
-	// everything listed before it, so W2 still ends with exactly one webhook.
+	// Runs before W2, whose 30 s rotation deletes every webhook listed before it.
 	await step(
 		"W2s",
 		"Round 10: rotation with verificationTimeoutMs 500 still makes at least one GET of the new webhook before giving up (was: slept through the budget with no read); whatever it reports is recorded; W2 below rotates again and leaves exactly one",
@@ -2376,7 +1305,6 @@ async function moyasarPhase() {
 	const paidOrder = async (product = "e2e-widget", amount = 1000) => {
 		// Spread the back-to-back setups out (Moyasar's account rate limit).
 		await sleep(Number(process.env.MOYASAR_SETUP_PAUSE_MS ?? 12_000));
-		// A transient runner-side "fetch failed" during setup is retried with a fresh checkout (up to twice, 20 s apart).
 		for (let attempt = 0; ; attempt++) {
 			try {
 				const c = await checkoutFor("moyasar", product);
@@ -2439,33 +1367,26 @@ async function moyasarPhase() {
 		providerRequests(
 			(l) => l.at >= since && l.method === "GET" && l.path === `/v1/invoices/${invoiceId}`,
 		).length;
-	/** Rewrites the order's payment in every invoice and payment read (nothing changes at Moyasar). */
-	const rewriteMoyasar = async (order, set, times = 60) => {
-		await fault({
+	const moyasarRewrite = (order, set, times = 60) => [
+		{
 			method: "GET",
 			urlIncludes: `/v1/invoices/${order.providerOrderId}`,
 			mode: "rewrite-response",
 			rewrite: { matchId: order.paymentId, set },
 			times,
-		});
-		await fault({
+		},
+		{
 			method: "GET",
 			urlIncludes: `/v1/payments/${order.paymentId}`,
 			urlExcludes: "/refund",
 			mode: "rewrite-response",
 			rewrite: { matchId: order.paymentId, set },
 			times,
-		});
-	};
+		},
+	];
 	const raiseBlock = async (order, set, label) => {
 		const startedAt = new Date().toISOString();
-		await rewriteMoyasar(order, set);
-		let rec;
-		try {
-			rec = await adminCall("POST", `/orders/${order.providerOrderId}/reconcile`);
-		} finally {
-			await control("DELETE", "/fault");
-		}
+		const rec = await withFaults(moyasarRewrite(order, set), () => adminCall("POST", `/orders/${order.providerOrderId}/reconcile`));
 		const rewritten = (await faultHits()).filter(
 			(h) => h.at >= startedAt && h.mode === "rewrite-response" && h.rewritten > 0,
 		).length;
@@ -2644,8 +1565,6 @@ async function moyasarPhase() {
 					`resolve inside the grace → ${codeOf(earlyNa)} / ${codeOf(earlyA)} ${JSON.stringify(earlyNa.json)}`,
 				);
 				assert(pendingOf(qa.providerOrderId).length === 1, "the command left pending");
-				// The adapter's recovery read saw the payment still paid, so the unknown result is named
-				// `<paymentId>:refund-attempt:<requestKey>`, never `<paymentId>:refund`.
 				const rEntries = refundEntries(orderRow(qa.providerOrderId));
 				const attempt = rEntries.filter((e) =>
 					e.id.startsWith(`${qa.paymentId}:refund-attempt:gccp-`),
@@ -2992,9 +1911,8 @@ async function moyasarPhase() {
 				let retry;
 				let cleared;
 				let pendingSnapshot;
-				// The invoice's webhooks are held until the state is read, then redelivered.
 				await control("POST", "/drop", { kind: "webhook", match: cu.providerOrderId });
-				try {
+				await withFaults([], async () => {
 					first = await adminCall("POST", `/orders/${cu.providerOrderId}/cancel`, {
 						reason: "e2e cancel unknown",
 					});
@@ -3008,12 +1926,12 @@ async function moyasarPhase() {
 					retry = await adminCall("POST", `/orders/${cu.providerOrderId}/cancel`, {
 						reason: "e2e cancel unknown",
 					});
-				} finally {
-					cleared = await control("DELETE", "/fault");
+				}, async (c) => {
+					cleared = c;
 					pendingSnapshot = pendingOf(cu.providerOrderId);
 					const late = await releaseHeldWebhooks(cu.providerOrderId);
 					(round13.cancelHeld ??= {})["cu"] = late;
-				}
+				});
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt).length;
 				const puts = providerRequests(
 					(l) =>
@@ -3060,19 +1978,13 @@ async function moyasarPhase() {
 			"Round 13 (F12-1 fixed): a block on an unpaid invoice (the invoice read rewritten to status paid), then a cancel whose post-send read fails (every invoice GET faulted): 200 { providerOrderId, status: canceled, discrepancy }; stored row and callback match; the retry replays the 200; Moyasar shows the invoice canceled",
 			async () => {
 				let startedAt = new Date().toISOString();
-				await fault({
+				const rec = await withFaults([{
 					method: "GET",
 					urlIncludes: `/v1/invoices/${cub.providerOrderId}`,
 					mode: "rewrite-response",
 					rewrite: { matchId: cub.providerOrderId, set: { status: "paid" } },
 					times: 10,
-				});
-				let rec;
-				try {
-					rec = await adminCall("POST", `/orders/${cub.providerOrderId}/reconcile`);
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				}], () => adminCall("POST", `/orders/${cub.providerOrderId}/reconcile`));
 				const rewritten = (await faultHits()).filter(
 					(h) => h.at >= startedAt && h.mode === "rewrite-response" && h.rewritten > 0,
 				).length;
@@ -3095,7 +2007,7 @@ async function moyasarPhase() {
 				let cleared;
 				let pendingSnapshot;
 				await control("POST", "/drop", { kind: "webhook", match: cub.providerOrderId });
-				try {
+				await withFaults([], async () => {
 					first = await adminCall("POST", `/orders/${cub.providerOrderId}/cancel`, {
 						reason: "e2e cancel under a block",
 					});
@@ -3110,12 +2022,12 @@ async function moyasarPhase() {
 					retry = await adminCall("POST", `/orders/${cub.providerOrderId}/cancel`, {
 						reason: "e2e cancel under a block",
 					});
-				} finally {
-					cleared = await control("DELETE", "/fault");
+				}, async (c) => {
+					cleared = c;
 					pendingSnapshot = pendingOf(cub.providerOrderId);
 					const late = await releaseHeldWebhooks(cub.providerOrderId);
 					(round13.cancelHeld ??= {})["cub"] = late;
-				}
+				});
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt).length;
 				const puts = providerRequests(
 					(l) =>
@@ -3324,7 +2236,6 @@ async function moyasarPhase() {
 			async () => {
 				const commandId = ids.qc;
 				const path = `/orders/${qc.providerOrderId}/resolve-command`;
-				// The limit is MAX_NAMED_REFUNDS = 1000, so 51 IDs are accepted as a hold.
 				const fiftyOne = Array.from({ length: 1001 }, () => `${crypto.randomUUID()}:refund`);
 				const tooMany = await adminCall("POST", path, {
 					commandId,
@@ -3382,23 +2293,21 @@ async function moyasarPhase() {
 					JSON.stringify(view.commands),
 				);
 				const startedAt = new Date().toISOString();
-				await fault({
-					method: "GET",
-					urlIncludes: `/v1/invoices/${qc.providerOrderId}`,
-					mode: "drop-request",
-					times: 60,
-				});
-				await fault({
-					method: "GET",
-					urlIncludes: `/v1/payments/${qc.paymentId}`,
-					mode: "drop-request",
-					times: 60,
-				});
 				let res;
 				let again;
 				let na;
 				let other;
-				try {
+				await withFaults([{
+					method: "GET",
+					urlIncludes: `/v1/invoices/${qc.providerOrderId}`,
+					mode: "drop-request",
+					times: 60,
+				}, {
+					method: "GET",
+					urlIncludes: `/v1/payments/${qc.paymentId}`,
+					mode: "drop-request",
+					times: 60,
+				}], async () => {
 					res = await adminCall("POST", `/orders/${qc.providerOrderId}/resolve-command`, {
 						commandId,
 						outcome: "applied",
@@ -3415,9 +2324,7 @@ async function moyasarPhase() {
 						totalAmount: { amount: "5.00", currency: "SAR" },
 						merchantRefundId: rcRef("c2"),
 					});
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				});
 				const readHits = (await faultHits()).filter((h) => h.at >= startedAt).length;
 				assert(
 					res.status === 200 &&
@@ -3491,23 +2398,19 @@ async function moyasarPhase() {
 				);
 				const postsBefore = refundPosts(qd.paymentId);
 				const startedAt = new Date().toISOString();
-				await fault({
+				let cleared;
+				const res = await withFaults([{
 					method: "GET",
 					urlIncludes: `/v1/invoices/${qd.providerOrderId}`,
 					mode: "drop-request",
 					times: 9,
+				}], () => adminCall("POST", `/orders/${qd.providerOrderId}/refund`, {
+					totalAmount: { amount: "3.00", currency: "SAR" },
+					merchantRefundId: rcRef("d"),
+					reason: "e2e lost after dispatch",
+				}), (c) => {
+					cleared = c;
 				});
-				let res;
-				let cleared;
-				try {
-					res = await adminCall("POST", `/orders/${qd.providerOrderId}/refund`, {
-						totalAmount: { amount: "3.00", currency: "SAR" },
-						merchantRefundId: rcRef("d"),
-						reason: "e2e lost after dispatch",
-					});
-				} finally {
-					cleared = await control("DELETE", "/fault");
-				}
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt);
 				assert(
 					res.status === 409 &&
@@ -3515,8 +2418,6 @@ async function moyasarPhase() {
 						res.json.commandId === commandId,
 					`retry → ${codeOf(res)} ${JSON.stringify(res.json)}`,
 				);
-				// Before a re-send the order's balance is verified with a full read; with every invoice read failing, that
-				// verification fails and nothing is re-sent.
 				const verifyWarn = logs().filter(
 					(l) =>
 						l.at >= startedAt &&
@@ -3609,17 +2510,9 @@ async function moyasarPhase() {
 					qd: qd && refundPosts(qd.paymentId),
 					qh: qh && refundPosts(qh.paymentId),
 				};
-				// qh's block stands and its reads stay inconsistent during the sweep, so the block must refuse the sweeper's re-send
-				// of qh's lost refund.
+				// qh's block stands during the sweep, so it must refuse the sweeper's re-send of qh's lost refund.
 				const swbAt = new Date().toISOString();
-				if (ids.qh) await rewriteMoyasar(qh, { amount: 2000 });
-				try {
-					sweepResult = await sweep({ staleAfterMinutes: 0 });
-				} finally {
-					if (ids.qh) await control("DELETE", "/fault");
-				}
-				// The SR order's provider requests during the sweep, in order. The balance is verified with a full read
-				// (reconcileOrder → fetchOrder) between findRefund and the re-send.
+				sweepResult = await (ids.qh ? withFaults(moyasarRewrite(qh, { amount: 2000 }), () => sweep({ staleAfterMinutes: 0 })) : sweep({ staleAfterMinutes: 0 }));
 				if (qb)
 					round10.srSequence = providerRequests(
 						(l) =>
@@ -3946,16 +2839,15 @@ async function moyasarPhase() {
 					merchantRefundId: rcRef("pd"),
 					reason: "e2e preflight discrepancy",
 				};
-				await rewriteMoyasar(qh, { captured: 2000 }, 30);
 				let res;
 				let retry;
 				let cleared;
-				try {
+				await withFaults(moyasarRewrite(qh, { captured: 2000 }, 30), async () => {
 					res = await adminCall("POST", `/orders/${qh.providerOrderId}/refund`, body);
 					retry = await adminCall("POST", `/orders/${qh.providerOrderId}/refund`, body);
-				} finally {
-					cleared = await control("DELETE", "/fault");
-				}
+				}, (c) => {
+					cleared = c;
+				});
 				const hits = (await faultHits()).filter(
 					(h) => h.at >= startedAt && h.mode === "rewrite-response",
 				);
@@ -4092,25 +2984,20 @@ async function moyasarPhase() {
 			"Direct void fact: the void reply (status voided, void ID) is recorded even though the follow-up invoice read fails (fault); 200, no 409, a warn line; voided callback once with totals",
 			async () => {
 				const startedAt = new Date().toISOString();
-				// The adapter's void reads the invoice once before its POST (loadForMutation); every later invoice read (the engine's
-				// follow-up reconcile) fails. The skip is fixed at 1: a measured count can include a concurrent webhook's read.
+				// The void reads the invoice once before its POST; only the later reads fail, so the skip is fixed at 1.
 				voidPreReads = 1;
-				await fault({
+				let cleared;
+				const res = await withFaults([{
 					method: "GET",
 					urlIncludes: `/v1/invoices/${qf.providerOrderId}`,
 					mode: "drop-request",
 					skip: voidPreReads,
 					times: 12,
+				}], () => adminCall("POST", `/orders/${qf.providerOrderId}/void`, {
+					reason: "e2e direct void fact",
+				}), (c) => {
+					cleared = c;
 				});
-				let res;
-				let cleared;
-				try {
-					res = await adminCall("POST", `/orders/${qf.providerOrderId}/void`, {
-						reason: "e2e direct void fact",
-					});
-				} finally {
-					cleared = await control("DELETE", "/fault");
-				}
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt);
 				const posts = providerRequests(
 					(l) =>
@@ -4212,9 +3099,8 @@ async function moyasarPhase() {
 				let refund;
 				let voidRes;
 				let view;
-				try {
-					// A Moyasar 429 can throttle this reconcile (503 PROVIDER_RATE_LIMITED), and then no block stands and the refund below
-					// would really go out. Retry the throttled reconcile, and send nothing unless the block stands.
+				await withFaults([], async () => {
+					// A Moyasar 429 can throttle this reconcile and leave no block, so retry it and send nothing unless the block stands.
 					for (let attempt = 0; attempt < 4; attempt++) {
 						rec = await adminCall("POST", `/orders/${qg.providerOrderId}/reconcile`);
 						if (!(rec.status === 503 || rec.json?.code === "PROVIDER_RATE_LIMITED")) break;
@@ -4230,9 +3116,7 @@ async function moyasarPhase() {
 					voidRes = await adminCall("POST", `/orders/${qg.providerOrderId}/void`, {
 						reason: "e2e blocked void",
 					});
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				});
 				const hits = (await faultHits()).filter(
 					(h) => h.at >= startedAt && h.mode === "rewrite-response",
 				);
@@ -4316,8 +3200,7 @@ async function moyasarPhase() {
 						!JSON.parse(orderRow(qg.providerOrderId).appliedOperations).discrepancy,
 						"ledger still has discrepancy",
 					);
-					// D3 to B1 all need this refund. A refund Moyasar throttled (PROVIDER_RATE_LIMITED, nothing sent) is retried after a
-					// pause with the same input.
+					// Moyasar can throttle this refund (PROVIDER_RATE_LIMITED, nothing sent), so retry it with the same input.
 					let refund;
 					for (let attempt = 0; attempt < 4; attempt++) {
 						refund = await adminCall("POST", `/orders/${qg.providerOrderId}/refund`, {
@@ -4325,8 +3208,6 @@ async function moyasarPhase() {
 						merchantRefundId: `d2-${runId.slice(-12)}`,
 						reason: "e2e after the block",
 					});
-						// A refund answered 429 keeps its money reserved, so a retry inside the 60 s grace answers 409
-						// REFUND_OUTCOME_UNKNOWN (in flight). Wait out the grace first.
 						const inFlight = refund.status === 409 && refund.json?.code === "REFUND_OUTCOME_UNKNOWN" && /in flight/.test(String(refund.json?.message));
 						if (refund.status !== 429 && refund.json?.code !== "PROVIDER_RATE_LIMITED" && !inFlight) break;
 						(round13.d2Throttled ??= []).push(codeOf(refund));
@@ -4396,7 +3277,6 @@ async function moyasarPhase() {
 					settledAmount: { amount: "0.00", currency: "SAR" },
 				});
 				assert(buyer.status === 403, `buyer → ${buyer.status}`);
-				// The amount is validated before the refund, so 0.00 → 400 INVALID_AMOUNT. Every refusal must be 4xx and change nothing.
 				assert(
 					zero.status === 400 && zero.json?.code === "INVALID_AMOUNT",
 					`0.00 → ${codeOf(zero)} ${JSON.stringify(zero.json)} (F7-1 regression)`,
@@ -4409,8 +3289,6 @@ async function moyasarPhase() {
 					unknown.status === 404 && unknown.json?.code === "REFUND_NOT_FOUND",
 					`unknown → ${codeOf(unknown)} ${JSON.stringify(unknown.json)}`,
 				);
-				// 0.00 is valid input for a disputed or omitted refund, so for a refund the order does not know the engine answers 404
-				// REFUND_NOT_FOUND.
 				assert(
 					unknownZero.status === 404 && unknownZero.json?.code === "REFUND_NOT_FOUND",
 					`unknown + 0.00 → ${codeOf(unknownZero)} (round 13: expected 404 REFUND_NOT_FOUND)`,
@@ -4465,20 +3343,16 @@ async function moyasarPhase() {
 				);
 				await sleep(1500);
 				const startedAt = new Date().toISOString();
-				await fault({
+				let cleared;
+				const rec = await withFaults([{
 					method: "GET",
 					urlIncludes: `/v1/invoices/${qg.providerOrderId}`,
 					mode: "drop-request",
 					skip: 1,
 					times: 6,
+				}], () => adminCall("POST", `/orders/${qg.providerOrderId}/reconcile`), (c) => {
+					cleared = c;
 				});
-				let rec;
-				let cleared;
-				try {
-					rec = await adminCall("POST", `/orders/${qg.providerOrderId}/reconcile`);
-				} finally {
-					cleared = await control("DELETE", "/fault");
-				}
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt).length;
 				const passed = invoiceReads(qg.providerOrderId, startedAt);
 				const after = blockView(qg.providerOrderId);
@@ -4522,21 +3396,20 @@ async function moyasarPhase() {
 				let a;
 				let b;
 				let g2;
-				try {
+				await withFaults([], async () => {
 					await waitFor(
 						"A's held-back refund read",
 						async () =>
 							(await faultHits()).some((h) => h.at >= startedAt && h.mode === "delay-response"),
 						{ timeoutMs: 20_000, intervalMs: 200 },
 					);
-					await rewriteMoyasar(qg, { amount: 2000 });
+					for (const rule of moyasarRewrite(qg, { amount: 2000 })) await fault(rule);
 					b = await adminCall("POST", `/orders/${qg.providerOrderId}/reconcile`);
 					g2 = blockView(qg.providerOrderId);
 					a = await aPromise;
-				} finally {
-					await control("DELETE", "/fault");
+				}, async () => {
 					a ??= await aPromise.catch((e) => ({ status: 0, json: { message: String(e) } }));
-				}
+				});
 				const final = blockView(qg.providerOrderId);
 				const reads = providerRequests(
 					(l) =>
@@ -4599,13 +3472,7 @@ async function moyasarPhase() {
 				const view = await adminOrder(qg.providerOrderId);
 				await sleep(1500);
 				const startedAt = new Date().toISOString();
-				await rewriteMoyasar(qg, { status: "paid", refunded: 0 });
-				let weak;
-				try {
-					weak = await adminCall("POST", `/orders/${qg.providerOrderId}/reconcile`);
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const weak = await withFaults(moyasarRewrite(qg, { status: "paid", refunded: 0 }), () => adminCall("POST", `/orders/${qg.providerOrderId}/reconcile`));
 				const weakRewrites = (await faultHits()).filter(
 					(h) => h.at >= startedAt && h.mode === "rewrite-response" && h.rewritten > 0,
 				).length;
@@ -4658,9 +3525,7 @@ async function moyasarPhase() {
 			},
 		);
 	}
-	// A refund-amount rewrite the Moyasar adapter itself rejects (refunded 12.00 on a 10.00 payment). The adapter's
-	// discrepancy flag is optional, so this records whether a block appears; it must book nothing either way. A clean read
-	// afterwards must leave no block.
+	// D1a: a refund-amount rewrite the Moyasar adapter itself rejects (12.00 refunded on 10.00) must book nothing.
 	await step(
 		"D1a",
 		"Refund-amount rewrite on a refunded Moyasar order (refunded 12.00 on a 10.00 payment): nothing is booked; round 8 (F7-2 fixed): a block is stored with a generation (refundIds recorded); refund and void are refused; a clean read clears it",
@@ -4669,25 +3534,23 @@ async function moyasarPhase() {
 			const pid = row0.providerPaymentId;
 			const startedAt = new Date().toISOString();
 			const before = brief(row0);
-			await fault({
+			let rec;
+			let view;
+			let refund;
+			let voidRes;
+			await withFaults([{
 				method: "GET",
 				urlIncludes: `/v1/invoices/${main.providerOrderId}`,
 				mode: "rewrite-response",
 				rewrite: { matchId: pid, set: { refunded: 1200 } },
 				times: 30,
-			});
-			await fault({
+			}, {
 				method: "GET",
 				urlIncludes: `/v1/payments/${pid}`,
 				mode: "rewrite-response",
 				rewrite: { matchId: pid, set: { refunded: 1200 } },
 				times: 30,
-			});
-			let rec;
-			let view;
-			let refund;
-			let voidRes;
-			try {
+			}], async () => {
 				rec = await adminCall("POST", `/orders/${main.providerOrderId}/reconcile`);
 				view = await adminOrder(main.providerOrderId);
 				refund = await adminCall("POST", `/orders/${main.providerOrderId}/refund`, {
@@ -4697,9 +3560,7 @@ async function moyasarPhase() {
 				voidRes = await adminCall("POST", `/orders/${main.providerOrderId}/void`, {
 					reason: "e2e blocked void",
 				});
-			} finally {
-				await control("DELETE", "/fault");
-			}
+			});
 			const hits = (await faultHits()).filter(
 				(h) => h.at >= startedAt && h.mode === "rewrite-response",
 			);
@@ -4717,8 +3578,7 @@ async function moyasarPhase() {
 				`no block stored after the adapter rejected the read (F7-2 regression): reconcile → ${codeOf(rec)} ${JSON.stringify(rec.json).slice(0, 200)}`,
 			);
 			const namesRefund = (stored.refundIds ?? []).includes(`${pid}:refund`);
-			// The order is partially refunded: Moyasar takes one refund per payment and no void after a refund,
-			// so the refund and void may be refused locally for that reason first; both must be refusals.
+			// Moyasar takes one refund per payment and no void after a refund, so both may be refused locally first.
 			assert(
 				refund.status >= 400 &&
 					refund.status < 500 &&
@@ -4760,9 +3620,7 @@ async function moyasarPhase() {
 		},
 	);
 
-	// Moyasar's fetchRefund answers `unknown` with 0 for `<paymentId>:refund` on a paid card payment with nothing refunded
-	// (a refund that timed out can still land), and such an answer covers nothing. So a typed block naming that refund
-	// stands after clean reads. Run last in the Moyasar phase, on the sweeper order, which nothing else uses afterwards.
+	// Moyasar answers `unknown` with 0 for `<paymentId>:refund` on an unrefunded payment, so this typed block stands.
 	if (sw)
 		await step(
 			"F72P",
@@ -4827,21 +3685,13 @@ async function moyasarPhase() {
 					`money moved ${JSON.stringify(before)} → ${JSON.stringify(after)}`,
 				);
 				assert(row.nextReconcileAt != null, "the blocked order is not due");
-				// The operator exit: (a) a rewritten read during the exit still does not add up → 409 DISCREPANCY_UNRESOLVED and a
-				// new block; (b) the old generation → 409 DISCREPANCY_CHANGED; (c) a clean read with the current generation lifts it.
 				const exitPath = `/orders/${sw.providerOrderId}/resolve-discrepancy`;
 				const genBefore = blockView(sw.providerOrderId)?.generation;
 				await sleep(1500);
-				await rewriteMoyasar(sw, { refunded: 600 });
-				let ex1;
-				try {
-					ex1 = await adminCall("POST", exitPath, {
-						generation: genBefore,
-						reason: "e2e round 10: rewritten read during the exit",
-					});
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const ex1 = await withFaults(moyasarRewrite(sw, { refunded: 600 }), () => adminCall("POST", exitPath, {
+					generation: genBefore,
+					reason: "e2e round 10: rewritten read during the exit",
+				}));
 				const blockAfterEx1 = blockView(sw.providerOrderId);
 				if (blockAfterEx1 && blockAfterEx1.generation !== genBefore)
 					blocksSeen.push({ step: "F72P-exit-unresolved", ...blockAfterEx1 });
@@ -5124,14 +3974,7 @@ async function moyasarPhase() {
 				round13.cp1Order = inv;
 				const before = brief(orderRow(inv));
 				const startedAt = new Date().toISOString();
-				await fault({ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 });
-				await fault({ method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", captured: 300 } }, times: 1 });
-				let refund;
-				try {
-					refund = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `cp1-${runId.slice(-10)}`, reason: "e2e capture dispute" });
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const refund = await withFaults([{ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 }, { method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", captured: 300 } }, times: 1 }], () => adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `cp1-${runId.slice(-10)}`, reason: "e2e capture dispute" }));
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt).map((h) => `${h.mode}:${h.method} ${h.path.replace(pid, "<pid>")}:${h.rewritten ?? ""}`);
 				const rowA = orderRow(inv);
 				const viewA = await adminOrder(inv);
@@ -5173,13 +4016,7 @@ async function moyasarPhase() {
 				assert(Array.isArray(capA.observedMinor) && capA.observedMinor.includes(300) && capA.observedMinor.includes(500), `observedMinor on the raise ${JSON.stringify(capA.observedMinor)}`);
 				await sleep(1500);
 				const newAt = new Date().toISOString();
-				await fault({ method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", captured: 400 } }, times: 1 });
-				let recNew;
-				try {
-					recNew = await adminCall("POST", `/orders/${inv}/reconcile`);
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const recNew = await withFaults([{ method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", captured: 400 } }, times: 1 }], () => adminCall("POST", `/orders/${inv}/reconcile`));
 				const viewNew = await adminOrder(inv);
 				const capNew = viewNew.discrepancy?.captures?.[pid] ?? null;
 				const oldTokenGen = capB.generation;
@@ -5324,19 +4161,10 @@ async function moyasarPhase() {
 					commands: brieflyCommands(viewF.commands ?? []),
 				};
 				assert(late.status === 200 && rowF.capturedAmountMinor === amended && !viewF.discrepancy?.captures?.[pid] && cp.after.callbacks.length === 0, `a read at the reviewed claim reopened or moved the decided capture: ${JSON.stringify(cp.after)}`);
-				// A read above the reviewed claim. On a 5.00 order any read above 5.00 is refused before any capture evidence (a plain
-				// block), so this records that, lifts the block, and reopens the capture the other way: a typed conflict whose proven
-				// amount (2.00) is below the reviewed proven (3.00). Deciding the truth (5.00) then moves the capture +200 with a
-				// `:moved:<n>` callback ID, and the order agrees with Moyasar again.
+				// A read above the reviewed claim, then a typed conflict below it; deciding the truth moves the capture +200.
 				await sleep(1500);
 				const aboveAt = new Date().toISOString();
-				await rewriteMoyasar(qk, { amount: 600 }, 4);
-				let above;
-				try {
-					above = await adminCall("POST", `/orders/${inv}/reconcile`);
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const above = await withFaults(moyasarRewrite(qk, { amount: 600 }, 4), () => adminCall("POST", `/orders/${inv}/reconcile`));
 				const viewAbove = await adminOrder(inv);
 				cp.above = {
 					reconcile: codeOf(above),
@@ -5353,14 +4181,7 @@ async function moyasarPhase() {
 				assert(orderRow(inv).capturedAmountMinor === amended, `the read above the order total moved the booking: ${JSON.stringify(cp.above.order)}`);
 				await sleep(1500);
 				const reopenAt = new Date().toISOString();
-				await fault({ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 });
-				await fault({ method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", captured: 200 } }, times: 1 });
-				let reopen;
-				try {
-					reopen = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `cp1b-${runId.slice(-10)}`, reason: "e2e capture reopen" });
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const reopen = await withFaults([{ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 }, { method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", captured: 200 } }, times: 1 }], () => adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `cp1b-${runId.slice(-10)}`, reason: "e2e capture reopen" }));
 				const reopenHits = (await faultHits()).filter((h) => h.at >= reopenAt).map((h) => `${h.mode}:${h.method} ${h.path.replace(pid, "<pid>").replace(inv, "<inv>")}:${h.rewritten ?? ""}`);
 				const rowG = orderRow(inv);
 				const viewG = await adminOrder(inv);
@@ -5425,14 +4246,7 @@ async function moyasarPhase() {
 				const inv = ql.providerOrderId;
 				const c2 = (round14.cp2 = {});
 				const startedAt = new Date().toISOString();
-				await fault({ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 });
-				await fault({ method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", captured: 300 } }, times: 1 });
-				let refund;
-				try {
-					refund = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "4.00", currency: "SAR" }, merchantRefundId: `cp2-${runId.slice(-10)}`, reason: "e2e capture floor" });
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const refund = await withFaults([{ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 }, { method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", captured: 300 } }, times: 1 }], () => adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "4.00", currency: "SAR" }, merchantRefundId: `cp2-${runId.slice(-10)}`, reason: "e2e capture floor" }));
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt).map((h) => `${h.mode}:${h.method} ${h.path.replace(pid, "<pid>")}:${h.rewritten ?? ""}`);
 				const viewA = await adminOrder(inv);
 				const capA = viewA.discrepancy?.captures?.[pid] ?? null;
@@ -5446,13 +4260,7 @@ async function moyasarPhase() {
 				assert(orderRow(inv).capturedAmountMinor === 500, "the refused decision moved the booking");
 				await sleep(1500);
 				const typedAt = new Date().toISOString();
-				await rewriteMoyasar(ql, { refunded: 600 }, 6);
-				let typed;
-				try {
-					typed = await adminCall("POST", `/orders/${inv}/reconcile`);
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const typed = await withFaults(moyasarRewrite(ql, { refunded: 600 }, 6), () => adminCall("POST", `/orders/${inv}/reconcile`));
 				noteBlockReconcile("CP2", typed);
 				const viewB = await adminOrder(inv);
 				const capB = viewB.discrepancy?.captures?.[pid] ?? null;
@@ -5506,14 +4314,7 @@ async function moyasarPhase() {
 				const inv = qp.providerOrderId;
 				const c3 = (round15.cp3 = {});
 				const startedAt = new Date().toISOString();
-				await fault({ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 });
-				await fault({ method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", amount: 700, captured: 700 } }, times: 1 });
-				let refund;
-				try {
-					refund = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `cp3-${runId.slice(-10)}`, reason: "e2e capture above total" });
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const refund = await withFaults([{ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 }, { method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { status: "captured", amount: 700, captured: 700 } }, times: 1 }], () => adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `cp3-${runId.slice(-10)}`, reason: "e2e capture above total" }));
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt).map((h) => `${h.mode}:${h.method} ${maskPid(h.path, pid)}:${h.rewritten ?? ""}`);
 				const view = await adminOrder(inv);
 				const cap = view.discrepancy?.captures?.[pid] ?? null;
@@ -5582,13 +4383,7 @@ async function moyasarPhase() {
 				const t0 = (round14.tr0 = {});
 				await control("POST", "/drop", { kind: "webhook", match: pid });
 				const startedAt = new Date().toISOString();
-				await fault({ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-response", times: 1 });
-				let res;
-				try {
-					res = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `tr0-${runId.slice(-10)}`, reason: "e2e lost reply" });
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const res = await withFaults([{ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-response", times: 1 }], () => adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `tr0-${runId.slice(-10)}`, reason: "e2e lost reply" }));
 				await sleep(2500);
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt).map((h) => `${h.mode}:${h.method} ${h.path.replace(pid, "<pid>")}:${h.providerStatus ?? ""}`);
 				const mo = await moyasarProvider.client.getPayment(pid);
@@ -5603,7 +4398,6 @@ async function moyasarPhase() {
 				for (const d of held) await control("POST", `/redeliver/${d.n}`);
 				await sleep(4000);
 				t0.late = held.length;
-				// refundPosts counts completed provider requests; the lost one is a fault hit, so 0 means nothing was re-sent.
 				assert(again.status === 200 && callbacksFor(inv, "refunded").length === 1 && refundPosts(pid) === 0, `retry ${t0.again.code}, refunded callbacks ${callbacksFor(inv, "refunded").length}, refund POSTs beyond the lost one ${refundPosts(pid)}`);
 				const lg = await ledgerAgree(inv, "TR0");
 				return `refund 1.00 (reply dropped after Moyasar refunded) → ${t0.reply.code} ${JSON.stringify(t0.reply.body).slice(0, 200)}; faults ${JSON.stringify(hits)}; journal ${JSON.stringify(t0.reply.journal)}; refunded callbacks 1; same request again → ${t0.again.code} (same refund ${t0.again.same}); refund POSTs beyond the lost one ${refundPosts(pid)}; late webhooks ×${held.length} → still 1 callback; ${lg}`;
@@ -5625,14 +4419,7 @@ async function moyasarPhase() {
 				const tr = (round14.tr1 = {});
 				await control("POST", "/drop", { kind: "webhook", match: pid });
 				const startedAt = new Date().toISOString();
-				await fault({ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-response", times: 1 });
-				await fault({ method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { captured: 300 } }, times: 1 });
-				let res;
-				try {
-					res = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `tr1-${runId.slice(-10)}`, reason: "e2e thrown reply" });
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const res = await withFaults([{ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-response", times: 1 }, { method: "GET", urlIncludes: `/v1/payments/${pid}`, urlExcludes: "/refund", mode: "rewrite-response", rewrite: { matchId: pid, set: { captured: 300 } }, times: 1 }], () => adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `tr1-${runId.slice(-10)}`, reason: "e2e thrown reply" }));
 				await sleep(2500);
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt).map((h) => `${h.mode}:${h.method} ${h.path.replace(pid, "<pid>")}:${h.providerStatus ?? ""}:${h.rewritten ?? ""}`);
 				const row = orderRow(inv);
@@ -5653,13 +4440,10 @@ async function moyasarPhase() {
 				};
 				assert(mo.refunded === 100, `Moyasar refunded ${mo.refunded}`);
 				assert(hits.some((h) => h.startsWith("drop-response:POST")) && hits.some((h) => h.startsWith("rewrite-response:GET") && !h.endsWith(":0")), `faults ${JSON.stringify(hits)}`);
-				// The reply path runs the sweep's own lookup at once. Moyasar's records prove the request, so the call answers 200 with
-				// the saved result, no re-send, one callback, and the refund is counted once.
 				tr.requestsDuring = providerRequests((l) => l.at >= startedAt && l.at <= new Date(Date.parse(startedAt) + 60_000).toISOString()).map((l) => `${l.method} ${maskPid(l.path, pid).replace(inv, "<inv>")}`).slice(0, 12);
 				tr.commandsView = brieflyCommands(view.commands ?? []);
 				tr.ledgerSucceeded = succeededRefunds(row).reduce((a, e) => a + (e.succeeded?.amountMinor ?? 0), 0);
 				const capNow = view.discrepancy?.captures?.[pid] ?? null;
-				// The engine's own refundable rule (order.ts refundableMinor): captured − unproven − (refunded + pending + claimed) − voided.
 				tr.refundable = { harness: Math.max(0, (capNow ? capNow.provenMinor : row.capturedAmountMinor) - row.refundedAmountMinor - row.pendingRefundAmountMinor - row.voidedAmountMinor - (tr.commandsView.filter((c) => c.operation === "refund" && c.state !== "completed").reduce((a, c) => a + (c.amountMinor ?? 0), 0))), floor: capNow?.refundFloorMinor ?? null };
 				round15.tr1 = { code: tr.reply.code, body: tr.reply.body, journal: tr.reply.journal, commands: tr.commandsView, floor: tr.refundable.floor, ledgerSucceeded: tr.ledgerSucceeded, requestsDuring: tr.requestsDuring, posts: refundPosts(pid) };
 				assert(res.status === 200, `thrown reply → ${codeOf(res)} ${JSON.stringify(tr.reply.body).slice(0, 300)}; journal ${JSON.stringify(tr.reply.journal)}; order ${JSON.stringify(tr.reply.order)} (expected 200 with the saved result since the N14-1 fix)`);
@@ -5671,7 +4455,6 @@ async function moyasarPhase() {
 				const sameAgain = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "1.00", currency: "SAR" }, merchantRefundId: `tr1-${runId.slice(-10)}`, reason: "e2e thrown reply" });
 				tr.again = { code: codeOf(sameAgain), refundId: maskPid(sameAgain.json?.refundId ?? null, pid), message: maskPid(String(sameAgain.json?.message ?? ""), pid).slice(0, 140) };
 				round15.tr1.again = tr.again;
-				// Stale capture evidence dropped in this write keeps a provider read due.
 				const dropLines = logs().filter((l) => l.at >= startedAt && /evidence is dropped/.test(String(l.message)) && String(l.message).includes(pid));
 				const dueLines = logs().filter((l) => l.at >= startedAt && /keeps a provider read due/.test(String(l.message)));
 				(round15.staleDrop ??= []).push({ scenario: "TR1", dropped: dropLines.length, dueWarns: dueLines.length, nextReconcileAt: row.nextReconcileAt ? "set" : null });
@@ -5708,17 +4491,10 @@ async function moyasarPhase() {
 				};
 				await control("POST", "/drop", { kind: "webhook", match: pid });
 				const startedAt = new Date().toISOString();
-				await fault({ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "rewrite-response", rewrite: { matchId: pid, set: { refunded: 100 } }, times: 1 });
-				let res;
-				try {
-					res = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "2.00", currency: "SAR" }, merchantRefundId: `px1-${runId.slice(-10)}`, reason: "e2e partial token" });
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const res = await withFaults([{ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "rewrite-response", rewrite: { matchId: pid, set: { refunded: 100 } }, times: 1 }], () => adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount: "2.00", currency: "SAR" }, merchantRefundId: `px1-${runId.slice(-10)}`, reason: "e2e partial token" }));
 				const a = await openOf();
 				px.partial = { code: codeOf(res), body: res.json ? Object.fromEntries(Object.entries(res.json).filter(([k]) => k !== "order").map(([k, v]) => [k, maskPid(v, pid)])) : null, hits: (await faultHits()).filter((h) => h.at >= startedAt).length, order: brief(orderRow(inv)), open: a.open };
-				// Moyasar's adapter refuses a reply that does not confirm the requested amount (409 REFUND_OUTCOME_UNKNOWN), and its
-				// follow-up read books the real 2.00, so no partial success exists to decide.
+				// Moyasar's adapter refuses a reply that does not confirm the requested amount, so no partial success exists to decide.
 				if (res.status === 409 && res.json?.code === "REFUND_OUTCOME_UNKNOWN") {
 					px.commandId = res.json.commandId;
 					px.moyasar = (await moyasarProvider.client.getPayment(pid)).refunded;
@@ -5797,7 +4573,6 @@ async function moyasarPhase() {
 				const problems = [];
 				for (const [i, o] of [qm, qn].entries()) {
 					const a = t2.after[i];
-					// TR1's and PX1's POSTs were fault hits (drop-response, rewrite-response), not logged requests: 0 means no re-send.
 					if (a.posts !== 0) problems.push(`${a.order}: refund POSTs beyond the faulted one ${a.posts} (re-sent?)`);
 					if (callbacksFor(o.providerOrderId, "refunded").length !== 1) problems.push(`${a.order}: refunded callbacks ${callbacksFor(o.providerOrderId, "refunded").length}`);
 					if (a.commands.length) problems.push(`${a.order}: commands still open after the sweep ${JSON.stringify(a.commands)}`);
@@ -5968,8 +4743,7 @@ async function moyasarPhase() {
 		},
 	);
 
-	// NF1, IF1 and HR1 on one dedicated, never-refunded order. Every command here is a refund whose POST never reaches
-	// Moyasar (drop-request), so nothing moves at Moyasar and `not_applied` is the honest exit.
+	// NF1, IF1 and HR1 share one never-refunded order whose refund POSTs never reach Moyasar (drop-request).
 	const qnf = await step(
 		"Q0nf",
 		"Setup (round 19): a paid 5.00 Moyasar order that is never refunded, for NF1, NF1b, IF1 and HR1 (the last money steps of the phase)",
@@ -5996,13 +4770,7 @@ async function moyasarPhase() {
 		const inv = qnf.providerOrderId;
 		const before = new Set(nfRaw().map((e) => e.id));
 		const at = new Date().toISOString();
-		await fault({ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 });
-		let res;
-		try {
-			res = await adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount, currency: "SAR" }, merchantRefundId: `${tag}-${runId.slice(-10)}`, reason: `e2e r19 ${tag}` });
-		} finally {
-			await control("DELETE", "/fault");
-		}
+		const res = await withFaults([{ method: "POST", urlIncludes: `/v1/payments/${pid}/refund`, mode: "drop-request", times: 1 }], () => adminCall("POST", `/orders/${inv}/refund`, { totalAmount: { amount, currency: "SAR" }, merchantRefundId: `${tag}-${runId.slice(-10)}`, reason: `e2e r19 ${tag}` }));
 		const endedAt = Date.now();
 		const droppedPosts = (await faultHits()).filter((h) => h.at >= at && h.method === "POST").length;
 		const realPosts = providerRequests((l) => l.at >= at && l.method === "POST" && l.path === `/v1/payments/${pid}/refund`).length;
@@ -6041,14 +4809,11 @@ async function moyasarPhase() {
 				const commandId = lost.cmd.id;
 				const typo = `${crypto.randomUUID()}:refund`;
 				const tries = [];
-				let res;
-				for (;;) {
-					res = await adminCallRaw("POST", `/orders/${inv}/resolve-command`, { commandId, outcome: "applied", refundIds: [typo] });
-					const inFlight = res.status === 409 && /may still be in flight/.test(String(res.json?.message ?? ""));
-					tries.push({ s: Math.round((Date.now() - lost.endedAt) / 1000), code: codeOf(res), commandId: res.json?.commandId === commandId, inFlight });
-					if (!inFlight || Date.now() - lost.endedAt > 240_000) break;
-					await sleep(5000);
-				}
+				const res = await retryInFlight(
+					() => adminCallRaw("POST", `/orders/${inv}/resolve-command`, { commandId, outcome: "applied", refundIds: [typo] }),
+					() => Date.now() - lost.endedAt > 240_000,
+					(r) => tries.push({ s: Math.round((Date.now() - lost.endedAt) / 1000), code: codeOf(r), commandId: r.json?.commandId === commandId, inFlight: isInFlight(r) }),
+				);
 				const gated = tries.filter((t) => t.inFlight);
 				n.if1 = { tries: tries.length, first: tries[0], lastGatedAtS: gated.at(-1)?.s ?? null, acceptedAtS: tries.at(-1).s, endedWith: tries.at(-1).code, leaseEndS: lost.cmd.leaseUntil ? Math.round((lost.cmd.leaseUntil - lost.endedAt) / 1000) : null, message: nfMask(gated[0] ? "A dispatch of this command may still be in flight; retry shortly" : "") };
 				round19.inflight.push({ route: "resolve-command", outcome: "applied", label: "IF1 (Moyasar, NF1's command)", tries: tries.length, waitedS: tries.at(-1).s, commandIdOn409: Boolean(tries[0].commandId), endedWith: tries.at(-1).code });
@@ -6175,7 +4940,6 @@ async function moyasarPhase() {
 						if (p.invoiceGets > 50 + 6) problems.push(`a pass made ${p.invoiceGets} invoice GETs (> 50 + the pass's own reads)`);
 					}
 					if (p0.heldReads + passes[0].heldReads + passes[1].heldReads > 0 && h.coverage.union012 < 60) note("HR1-COVERAGE", `three passes read ${h.coverage.union012} of 60 distinct held IDs (rotation per process, random start: ${JSON.stringify(h.coverage)})`);
-					// not_applied with 60 unrecorded IDs: more than MAX_HELD_REFUND_READS, nothing is read, the hold stays.
 					await sleep(65_000);
 					const at60 = new Date().toISOString();
 					const na60 = await adminCall("POST", `/orders/${inv}/resolve-command`, { commandId, outcome: "not_applied" });
@@ -6183,7 +4947,6 @@ async function moyasarPhase() {
 					h.notApplied60 = { code: codeOf(na60), message: nfMask(na60.json?.message).slice(0, 240), commandId: na60.json?.commandId === commandId, invoiceGets: nfInvoiceGets(at60).length, entry: nfView(nfEntry(commandId)) };
 					if (na60.status !== 409 || nfEntry(commandId)?.state !== "completed") problems.push(`not_applied naming 60 unrecorded IDs → ${JSON.stringify(h.notApplied60)} (expected 409, hold kept)`);
 				} finally {
-					// The exit (also the cleanup, so no later sweep keeps reading held IDs): correct the hold to 50 IDs, release it.
 					const keep = ids.slice(0, 50);
 					if (nfEntry(commandId)?.awaiting) {
 						await sleep(5_000);
@@ -6209,10 +4972,7 @@ async function moyasarPhase() {
 			},
 		);
 
-	/**
-	 * A delivery answered 503 PROVIDER_RATE_LIMITED (Moyasar throttled the engine's read) is correct when Moyasar later
-	 * redelivered the same event and it got 200.
-	 */
+	// A delivery answered 503 PROVIDER_RATE_LIMITED is fine when Moyasar redelivered the event and it got 200.
 	const throttledThenRedelivered = (n) => {
 		const all = logs();
 		const eventId = all.find((l) => l.message === "webhook headers" && l.n === n)?.summary?.eventId;
@@ -6318,114 +5078,6 @@ async function moyasarPhase() {
 		);
 }
 
-
-function ab(...cmd) {
-	const res = spawnSync("agent-browser", ["--session", SESSION, ...cmd], {
-		encoding: "utf8",
-		timeout: 90_000,
-	});
-	if (res.status !== 0)
-		throw new Error(
-			`agent-browser ${cmd.join(" ")} failed: ${(res.stderr || res.stdout).slice(0, 300)}`,
-		);
-	return res.stdout;
-}
-function refFor(snapshot, pattern) {
-	for (const line of snapshot.split("\n")) {
-		if (pattern.test(line)) {
-			const ref = /\[ref=(e\d+)\]/.exec(line)?.[1] ?? /@(e\d+)/.exec(line)?.[1];
-			if (ref) return `@${ref}`;
-		}
-	}
-	return null;
-}
-async function typeSlowly(ref, text) {
-	ab("click", ref);
-	await sleep(300);
-	for (const ch of text) {
-		ab("press", ch === " " ? "Space" : ch);
-		await sleep(120);
-	}
-}
-
-/**
- * Pays a Tap hosted page with the 3DS emulator; returns the final browser URL. `authResult` "N"
- * picks "(N) Not Authenticated" in the emulator's dropdown (type-ahead on the focused select; arrow
- * keys do not change it in headless Chrome), which Tap turns into DECLINED/516.
- */
-async function payTapHostedPage(url, shotPrefix, authResult = "Y") {
-	ab("open", url);
-	ab("wait", "3000");
-	const field = async (pattern, text) => {
-		const snap = await waitFor(
-			`Tap field ${pattern}`,
-			() => {
-				const s = ab("snapshot", "-i");
-				return refFor(s, pattern) ? s : null;
-			},
-			{ timeoutMs: 45_000, intervalMs: 1500 },
-		);
-		await typeSlowly(refFor(snap, pattern), text);
-	};
-	await field(/textbox "\s*Card number"/i, "5123450000000008");
-	await field(/textbox "MM\/YY"/i, "0139");
-	await field(/textbox "CVV"/i, "100");
-	await field(/textbox "Card Holder Name/i, "Test Buyer");
-	await sleep(800);
-	const clickPay = () => {
-		const snap = ab("snapshot", "-i");
-		const line = snap.split("\n").find((l) => /button "button"/.test(l) && !/disabled/.test(l));
-		const ref = line && /ref=(e\d+)/.exec(line)?.[1];
-		if (!ref) return false;
-		try {
-			ab("scrollintoview", `@${ref}`);
-		} catch {}
-		ab("click", `@${ref}`);
-		return true;
-	};
-	writeFileSync(`${DATA}/${shotPrefix}-snapshot-filled.txt`, ab("snapshot", "-i"));
-	assert(clickPay(), "no enabled pay button");
-	// The ACS emulator sits in a nested iframe the snapshot cannot see: click Submit by coordinates.
-	let finalUrl = "";
-	const deadline = Date.now() + 150_000;
-	for (let round = 0; Date.now() < deadline; round++) {
-		await sleep(10_000);
-		finalUrl = ab("get", "url").trim();
-		if (finalUrl.startsWith(BASE)) break;
-		ab("screenshot", `${DATA}/${shotPrefix}-round-${round}.png`);
-		const snap = ab("snapshot", "-i");
-		if (
-			/textbox "Card Holder Name[^\n]*: \S/.test(snap) &&
-			snap.split("\n").some((l) => /button "button"/.test(l) && !/disabled/.test(l))
-		) {
-			clickPay(); // the first click sometimes only scrolls the button into view
-			continue;
-		}
-		if (authResult === "N") {
-			ab("mouse", "move", "706", "312");
-			ab("mouse", "down");
-			ab("mouse", "up");
-			await sleep(500);
-			ab("press", "Escape");
-			await sleep(300);
-			ab("press", "(");
-			ab("press", "N");
-			await sleep(800);
-			ab("screenshot", `${DATA}/${shotPrefix}-round-${round}-selected.png`);
-		}
-		ab("mouse", "move", "607", "356");
-		ab("mouse", "down");
-		ab("mouse", "up");
-		for (let i = 0; i < 6; i++) {
-			await sleep(4000);
-			finalUrl = ab("get", "url").trim();
-			if (finalUrl.startsWith(BASE)) break;
-		}
-		if (finalUrl.startsWith(BASE)) break;
-	}
-	ab("screenshot", `${DATA}/${shotPrefix}-final.png`);
-	return finalUrl;
-}
 
 async function tapPhase() {
 	log("\n══ Tap ══");
@@ -6770,8 +5422,6 @@ async function tapPhase() {
 				hit && hit.providerStatus === 200 && /^re_/.test(hit.providerObject?.id ?? ""),
 				`fault hit ${JSON.stringify(hit)}`,
 			);
-			// Either the adapter recovers inside refund() (lookup by requestKey) and answers 200 at once,
-			// or the engine answers REFUND_OUTCOME_UNKNOWN and a retry settles it from Tap's records.
 			const attempts = [codeOf(first)];
 			let settled = first.status === 200 ? first.json : undefined;
 			if (!settled) {
@@ -7010,26 +5660,21 @@ async function tapPhase() {
 			tp.refundedBefore = orderRow(co.providerOrderId).refundedAmountMinor;
 			await control("POST", "/drop", { kind: "webhook", match: co.providerOrderId });
 			const startedAt = new Date().toISOString();
-			await fault({
+			let cleared;
+			const res = await withFaults([{
 				method: "POST",
 				urlIncludes: "/v2/refunds",
 				urlExcludes: "/v2/refunds/list",
 				bodyIncludes: co.providerOrderId,
 				mode: "drop-response",
-			});
-			await fault({
+			}, {
 				method: "GET",
 				urlIncludes: `/v2/charges/${co.providerOrderId}`,
 				mode: "drop-request",
 				times: 3,
+			}], () => adminCall("POST", `/orders/${co.providerOrderId}/refund`, tp.body), (c) => {
+				cleared = c;
 			});
-			let res;
-			let cleared;
-			try {
-				res = await adminCall("POST", `/orders/${co.providerOrderId}/refund`, tp.body);
-			} finally {
-				cleared = await control("DELETE", "/fault");
-			}
 			const hits = (await faultHits()).filter((h) => h.at >= startedAt);
 			tp.hit = hits.find((h) => h.mode === "drop-response");
 			assert(
@@ -7071,9 +5716,7 @@ async function tapPhase() {
 		},
 	);
 	if (tp.commandId) {
-		// Recovery verifies the order's balance with a full read before any re-send. With the charge reads failing, Tap's
-		// lookup is inconclusive and so is the verification, so nothing is re-sent (TP2). A clean sweep then settles it from
-		// Tap's records (TP2b).
+		// TP2: with the charge reads failing, recovery's balance check is inconclusive and nothing is re-sent; TP2b settles it.
 		await step(
 			"TP2",
 			"Round 10: after the grace, the sweeper with its charge reads failing does NOT re-send the refund: the lookup and the balance verification both fail, the command stays pending and reserved, a warn says it is not sent again (round 9 re-sent here)",
@@ -7082,19 +5725,15 @@ async function tapPhase() {
 				const postsBefore = tapRefundPosts().length;
 				const startedAt = new Date().toISOString();
 				const pendingBefore = orderRow(co.providerOrderId).pendingRefundAmountMinor;
-				await fault({
+				let cleared;
+				const result = await withFaults([{
 					method: "GET",
 					urlIncludes: `/v2/charges/${co.providerOrderId}`,
 					mode: "drop-request",
 					times: 60,
+				}], () => sweep({ staleAfterMinutes: 0 }), (c) => {
+					cleared = c;
 				});
-				let result;
-				let cleared;
-				try {
-					result = await sweep({ staleAfterMinutes: 0 });
-				} finally {
-					cleared = await control("DELETE", "/fault");
-				}
 				const readHits = (await faultHits()).filter((h) => h.at >= startedAt).length;
 				const posts = tapRefundPosts();
 				const pending = pendingOf(co.providerOrderId);
@@ -7235,14 +5874,13 @@ async function tapPhase() {
 				throw Object.assign(new Error("Too many requests"), { rateLimited: true });
 			return r;
 		}, "admin reconcile");
-	const failRefundList = () =>
-		fault({
-			method: "POST",
-			urlIncludes: "/v2/refunds/list",
-			bodyIncludes: co.providerOrderId,
-			mode: "drop-request",
-			times: 40,
-		});
+	const refundListFault = () => ({
+		method: "POST",
+		urlIncludes: "/v2/refunds/list",
+		bodyIncludes: co.providerOrderId,
+		mode: "drop-request",
+		times: 40,
+	});
 	const tapBlock = () => blockView(co.providerOrderId);
 	const tapReads = (since, targetId) => {
 		const real = providerRequests((l) => l.at >= since);
@@ -7261,38 +5899,29 @@ async function tapPhase() {
 			).length,
 		};
 	};
-	/** Raises a Tap block by rewriting `target`'s amount to 3.00 in the charge, the list and its own GET. */
 	const tapRaise = async (target, label) => {
 		const startedAt = new Date().toISOString();
 		const set = { amount: 3 };
-		await fault({
+		const rec = await withFaults([{
 			method: "GET",
 			urlIncludes: `/v2/charges/${co.providerOrderId}`,
 			mode: "rewrite-response",
 			rewrite: { matchId: target, set },
 			times: 40,
-		});
-		await fault({
+		}, {
 			method: "POST",
 			urlIncludes: "/v2/refunds/list",
 			bodyIncludes: co.providerOrderId,
 			mode: "rewrite-response",
 			rewrite: { matchId: target, set },
 			times: 40,
-		});
-		await fault({
+		}, {
 			method: "GET",
 			urlIncludes: `/v2/refunds/${target}`,
 			mode: "rewrite-response",
 			rewrite: { matchId: target, set },
 			times: 40,
-		});
-		let rec;
-		try {
-			rec = await tapReconcile();
-		} finally {
-			await control("DELETE", "/fault");
-		}
+		}], () => tapReconcile());
 		const block = tapBlock();
 		blocksSeen.push({ step: label, ...block });
 		if (block) noteBlockReconcile(label, rec);
@@ -7311,12 +5940,11 @@ async function tapPhase() {
 					.sort();
 				const cbBefore = readJsonl(CALLBACKS_FILE).length;
 				const startedAt = new Date().toISOString();
-				await failRefundList();
 				let rec;
 				let adminView;
 				let buyerView;
 				let cleared;
-				try {
+				await withFaults([refundListFault()], async () => {
 					rec = await tapReconcile();
 					await sleep(4000);
 					adminView = await tapRetry(async () => {
@@ -7333,9 +5961,9 @@ async function tapPhase() {
 						"GET",
 						`/gcc-payments/orders/${co.providerOrderId}?refresh=true`,
 					);
-				} finally {
-					cleared = await control("DELETE", "/fault");
-				}
+				}, (c) => {
+					cleared = c;
+				});
 				const hits = (await faultHits()).filter((h) => h.at >= startedAt).length;
 				const after = brief(orderRow(co.providerOrderId));
 				const okAfter = succeededRefunds(orderRow(co.providerOrderId))
@@ -7372,8 +6000,7 @@ async function tapPhase() {
 				const rowNow = orderRow(co.providerOrderId);
 				const ledgerNow = JSON.parse(rowNow.appliedOperations);
 				const mk = ledgerNow.incompleteRead;
-				// Money a read reports without a nameable operation raises `discrepancy.unexplained`. Tap lists what it totals, so
-				// null is expected here.
+				// Tap lists what it totals, so `discrepancy.unexplained` is expected to be null.
 				const sb = ledgerNow.discrepancy?.unexplained ?? null;
 				round9.ti1 = {
 					marker: mk
@@ -7408,31 +6035,28 @@ async function tapPhase() {
 				const before = brief(row);
 				const startedAt = new Date().toISOString();
 				const set = { amount: 3 };
-				await fault({
+				let rec;
+				let refund;
+				await withFaults([{
 					method: "GET",
 					urlIncludes: `/v2/charges/${co.providerOrderId}`,
 					mode: "rewrite-response",
 					rewrite: { matchId: target.id, set },
 					times: 40,
-				});
-				await fault({
+				}, {
 					method: "POST",
 					urlIncludes: "/v2/refunds/list",
 					bodyIncludes: co.providerOrderId,
 					mode: "rewrite-response",
 					rewrite: { matchId: target.id, set },
 					times: 40,
-				});
-				await fault({
+				}, {
 					method: "GET",
 					urlIncludes: `/v2/refunds/${target.id}`,
 					mode: "rewrite-response",
 					rewrite: { matchId: target.id, set },
 					times: 40,
-				});
-				let rec;
-				let refund;
-				try {
+				}], async () => {
 					rec = await tapRetry(async () => {
 						const r = await adminCall("POST", `/orders/${co.providerOrderId}/reconcile`);
 						if (
@@ -7448,9 +6072,7 @@ async function tapPhase() {
 						totalAmount: { amount: "0.10", currency: "SAR" },
 						merchantRefundId: refundRef(8),
 					});
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				});
 				const hits = (await faultHits()).filter(
 					(h) => h.at >= startedAt && h.mode === "rewrite-response",
 				);
@@ -7503,14 +6125,10 @@ async function tapPhase() {
 					await sleep(8000);
 					const before = brief(orderRow(co.providerOrderId));
 					const startedAt = new Date().toISOString();
-					await failRefundList();
-					let rec;
 					let cleared;
-					try {
-						rec = await tapReconcile();
-					} finally {
-						cleared = await control("DELETE", "/fault");
-					}
+					const rec = await withFaults([refundListFault()], () => tapReconcile(), (c) => {
+						cleared = c;
+					});
 					const after = brief(orderRow(co.providerOrderId));
 					const block = tapBlock();
 					assert(
@@ -7542,8 +6160,6 @@ async function tapPhase() {
 						...reads,
 					};
 					assert(rec.status === 200, `clean reconcile → ${codeOf(rec)} ${JSON.stringify(rec.json).slice(0, 200)}`);
-					// The typed Tap error keeps the rewritten list amount (300) as evidence. With the others at 150 the capacity is 150,
-					// above the honest 100, so the block stands.
 					let lifted = null;
 					if (block !== null) {
 						note(
@@ -7568,10 +6184,7 @@ async function tapPhase() {
 					return `block before: refundIds ${JSON.stringify(before?.refundIds)}; clean reconcile → 200, remote.incomplete ${JSON.stringify(rec.json.remote?.incomplete ?? null)}; reads during it ${JSON.stringify(reads)} (the required refund read on its own); ${lifted ? `block stood (F10-1), operator exit → ${lifted.status} resolution ${JSON.stringify(lifted.resolution)}` : "discrepancy null"}; ${lg}`;
 				},
 			);
-		// A complete read does not clear the discovery marker on its own. The first complete pass planned against it confirms
-		// it; only a complete pass that starts its read at least 5 minutes after that confirmation clears it
-		// (DISCOVERY_CONFIRM_MS). So (b) and (d) confirm, and (e) waits out the 5 minutes once before the clearing reconcile:
-		// the harness's database handle is read-only, so it cannot age `confirmedAt` the way the engine tests do.
+		// The discovery marker clears only on a complete pass starting 5+ minutes after its confirmation (DISCOVERY_CONFIRM_MS).
 		await step(
 			"TI3",
 			"Round 9/12: incomplete-read scheduling on the refunded Tap charge. (a) a faulted refund list → remote.incomplete, the stored `incompleteRead` marker, the order due now, no `discrepancy.unexplained` (Tap lists what it totals); (b) a clean sweep confirms the marker (same generation, `confirmedAt`) and keeps the order scheduled; (c) faulted again: the confirmation is withdrawn (new generation), and a faulted sweep revisits it and backs off (reconcileAttempts 1, due ≈ 5 min later); (d) a clean reconcile confirms the new generation; (e) a clean reconcile started 5+ min after that confirmation clears the marker and the schedule",
@@ -7597,16 +6210,9 @@ async function tapPhase() {
 				const trace = {};
 				const before = brief(orderRow(co.providerOrderId));
 				const refundableBefore = (await adminOrder(co.providerOrderId)).refundableAmountMinor;
-				// (a)
 				await sleep(8000);
 				trace.start = sched();
-				await failRefundList();
-				let recA;
-				try {
-					recA = await tapReconcile();
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const recA = await withFaults([refundListFault()], () => tapReconcile());
 				trace.a = {
 					reconcile: codeOf(recA),
 					incomplete: typeof recA.json?.remote?.incomplete === "string",
@@ -7616,7 +6222,6 @@ async function tapPhase() {
 				const viewA = await adminOrder(co.providerOrderId);
 				trace.a.refundable = viewA.refundableAmountMinor;
 				trace.a.adminUnexplained = viewA.discrepancy?.unexplained ?? null;
-				// (b) a clean sweep: confirms, does not clear
 				await sleep(8000);
 				const sweepB = await tapRetry(async () => sweep({ staleAfterMinutes: 0 }), "sweep");
 				trace.b = {
@@ -7630,13 +6235,12 @@ async function tapPhase() {
 					sameGeneration: marker()?.generation === generationA,
 					...sched(),
 				};
-				// (c) faulted reconcile, then a faulted sweep
 				await sleep(8000);
-				await failRefundList();
+				await fault(refundListFault());
 				let recC;
 				let sweepC;
 				const cAt = new Date().toISOString();
-				try {
+				await withFaults([], async () => {
 					recC = await tapReconcile();
 					trace.c1 = {
 						reconcile: codeOf(recC),
@@ -7646,9 +6250,7 @@ async function tapPhase() {
 					};
 					await sleep(8000);
 					sweepC = await sweep({ staleAfterMinutes: 0 });
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				});
 				const chargeReadsInSweep = providerRequests(
 					(l) =>
 						l.at >= cAt && l.method === "GET" && l.path === `/v2/charges/${co.providerOrderId}`,
@@ -7664,10 +6266,8 @@ async function tapPhase() {
 					chargeReadsSinceC: chargeReadsInSweep,
 					...sched(),
 				};
-				// Measure the back-off here, not after (e)'s 5-minute wait.
 				trace.c2.dueInMs =
 					trace.c2.nextReconcileAt == null ? null : Number(new Date(trace.c2.nextReconcileAt)) - Date.now();
-				// (d) a clean reconcile confirms the new generation
 				await sleep(8000);
 				const recD = await tapReconcile();
 				trace.d = {
@@ -7675,7 +6275,6 @@ async function tapPhase() {
 					incomplete: recD.json?.remote?.incomplete ?? null,
 					...sched(),
 				};
-				// (e) a clean reconcile that starts 5+ minutes after the confirmation clears it
 				const confirmedAt = marker()?.confirmedAt ?? null;
 				const waitMs = confirmedAt
 					? Math.max(0, Date.parse(confirmedAt) + 5 * 60_000 + 15_000 - Date.now())
@@ -7748,9 +6347,7 @@ async function tapPhase() {
 				return r;
 			}, "resolve-discrepancy");
 		const ledgerJson = () => JSON.parse(orderRow(co.providerOrderId).appliedOperations ?? "{}");
-		// The block is expected to stand after a clean reconcile (coverage cap: the honest read 100 is below the capacity, 300
-		// minus the other refunds' 150), and resolve-discrepancy lifts it. A Tap refund command whose request never reached
-		// Tap is left pending first, so the step can show the lift releases no reservation.
+		// DT3: the coverage cap keeps the block after a clean reconcile; resolve-discrepancy lifts it and releases no reservation.
 		let dt3Done = false;
 		if (dt)
 			await step(
@@ -7758,23 +6355,17 @@ async function tapPhase() {
 				"Round 10 (F9-1 + operator exit): a pending refund command (request lost before Tap); a new block (the refund rewritten to 3.00 everywhere), then only its own GET still says 3.00: the block stands; a clean reconcile leaves it (coverage cap); resolve-discrepancy with a stale generation → 409 DISCREPANCY_CHANGED; with the current one → 200, audit entry, no reservation released, no unexplained hold; again → 404 DISCREPANCY_NOT_FOUND; the command is then released and the ledger agrees",
 				async () => {
 					await sleep(8000);
-					await fault({
+					const pend = await withFaults([{
 						method: "POST",
 						urlIncludes: "/v2/refunds",
 						urlExcludes: "/v2/refunds/list",
 						bodyIncludes: co.providerOrderId,
 						mode: "drop-request",
-					});
-					let pend;
-					try {
-						pend = await adminCall("POST", `/orders/${co.providerOrderId}/refund`, {
-							totalAmount: { amount: "0.10", currency: "SAR" },
-							merchantRefundId: refundRef("dt3p"),
-							reason: "e2e pending under the exit",
-						});
-					} finally {
-						await control("DELETE", "/fault");
-					}
+					}], () => adminCall("POST", `/orders/${co.providerOrderId}/refund`, {
+						totalAmount: { amount: "0.10", currency: "SAR" },
+						merchantRefundId: refundRef("dt3p"),
+						reason: "e2e pending under the exit",
+					}));
 					assert(
 						pend.status === 409 &&
 							pend.json?.code === "REFUND_OUTCOME_UNKNOWN" &&
@@ -7790,20 +6381,16 @@ async function tapPhase() {
 					);
 					await sleep(8000);
 					const startedAt = new Date().toISOString();
-					await fault({
+					let cleared;
+					const half = await withFaults([{
 						method: "GET",
 						urlIncludes: `/v2/refunds/${dt.target}`,
 						mode: "rewrite-response",
 						rewrite: { matchId: dt.target, set: { amount: 3 } },
 						times: 10,
+					}], () => tapReconcile(), (c) => {
+						cleared = c;
 					});
-					let half;
-					let cleared;
-					try {
-						half = await tapReconcile();
-					} finally {
-						cleared = await control("DELETE", "/fault");
-					}
 					const hits = (await faultHits()).filter(
 						(h) => h.at >= startedAt && h.mode === "rewrite-response",
 					);
@@ -7952,8 +6539,7 @@ async function tapPhase() {
 					return `pending refund 0.10 (request dropped) → 409 REFUND_OUTCOME_UNKNOWN; raise → ${codeOf(rec)}; half-clean reconcile (refund GET rewritten ${hits.filter((h) => h.rewritten > 0).length}×) → ${codeOf(half)}, block ${afterHalf.generation === block.generation ? "same" : "new"} generation; clean reconcile → 200 (reads ${JSON.stringify(cleanReads)}), block STILL standing as expected: honest ${honest} < min(retained ${retained}, capacity ${capacity} = ${rowMid.capturedAmountMinor} − others ${others}); resolve-discrepancy stale → ${codeOf(r1)}; current → ${codeOf(r2)} resolution ${JSON.stringify(r2.json.resolution)} (reads ${JSON.stringify(resolveReads)}); audit entry #${after.resolutions} {generation ${audit.generation.slice(0, 8)}…, blockReason "${String(audit.blockReason).replace(/ord[-_][\w-]+/g, "<ref>").slice(0, 60)}…", reason "${audit.reason}", refunds ${JSON.stringify(audit.refunds)}}; commands before ${JSON.stringify(before.commands)} → after ${JSON.stringify(after.commands)} (the 0.10 command and its reservation kept); refunded ${after.refunded}; unexplained ${JSON.stringify(before.unexplained)} → ${JSON.stringify(after.unexplained)}, outcome ${r2.json?.outcome}, audit actor ${audit.actor ? "set" : "MISSING"}, id ${audit.id ? "set" : "MISSING"}; again → ${codeOf(r3)}; after ${waited}s, resolve-command not_applied → 200; ${lg}`;
 				},
 			);
-		// The coverage cap clearing on its own. With the charge fully refunded, the target refund's capacity (capture minus the
-		// others) equals its honest amount, so a clean read covers the retained 3.00 and the block clears without the exit.
+		// DT4: with the charge fully refunded, a clean read covers the retained 3.00 and the block clears without the exit.
 		if (dt && dt3Done)
 			await step(
 				"DT4",
@@ -7975,8 +6561,7 @@ async function tapPhase() {
 							() => orderRow(co.providerOrderId).refundedAmountMinor === row0.capturedAmountMinor,
 							{ timeoutMs: 90_000, intervalMs: 3000 },
 						);
-						// The rest refund's Tap webhook can take 15 s to process, and its re-planned read can clear the DT4 block (through the
-						// cap) before the half-clean step. Wait for it to finish.
+						// The rest refund's Tap webhook can take 15 s, and its read can clear the DT4 block early, so wait for it.
 						const restId = restRefund.json?.refundId;
 						await waitFor(
 							"rest refund webhook processed",
@@ -7992,19 +6577,13 @@ async function tapPhase() {
 					const { rec, block } = await tapRaise(dt.target, "DT4-raise");
 					await sleep(8000);
 					const startedAt = new Date().toISOString();
-					await fault({
+					const half = await withFaults([{
 						method: "GET",
 						urlIncludes: `/v2/refunds/${dt.target}`,
 						mode: "rewrite-response",
 						rewrite: { matchId: dt.target, set: { amount: 3 } },
 						times: 10,
-					});
-					let half;
-					try {
-						half = await tapReconcile();
-					} finally {
-						await control("DELETE", "/fault");
-					}
+					}], () => tapReconcile());
 					const afterHalf = tapBlock();
 					if (afterHalf && afterHalf.generation !== block.generation) {
 						blocksSeen.push({ step: "DT4-half", ...afterHalf });
@@ -8280,7 +6859,7 @@ async function tapPhase() {
 				refundPosts: real.filter((l) => l.method === "POST" && l.path === "/v2/refunds" && l.chargeInBody === chargeId).length,
 			};
 		};
-		/** A refund created straight through Tap's API (no `post` URL), the way a dashboard refund appears. */
+		// A refund made straight through Tap's API (no `post` URL), as a dashboard refund appears.
 		const outsideTapRefund = async (amount, tag, chargeId = tswId) => {
 			const r = await tapc.createRefund({
 				charge_id: chargeId,
@@ -8302,8 +6881,7 @@ async function tapPhase() {
 			}
 			return out;
 		};
-		// Tap's POST /v2/refunds/list answers 400 code 1251 "Refunds not found" for a fresh charge's refunds for about
-		// 3 minutes (the list index lags the charge). Steps that need the list to show a refund wait for it first.
+		// Tap's refund list answers 400 code 1251 for a fresh charge's refunds for about 3 minutes, so wait for it.
 		const waitListed = async (chargeId, refundIds, label) => {
 			const t0 = Date.now();
 			let last = "";
@@ -8339,24 +6917,18 @@ async function tapPhase() {
 				ts.siblingId = sibling.id;
 				await sleep(6000);
 				const startedAt = new Date().toISOString();
-				await fault({
-					method: "POST",
-					urlIncludes: "/v2/refunds",
-					urlExcludes: "/v2/refunds/list",
-					bodyIncludes: tswId,
-					mode: "drop-response",
-				});
 				const body = {
 					totalAmount: { amount: "0.20", currency: "SAR" },
 					merchantRefundId: `ts1-${runId.slice(-10)}`,
 					reason: "e2e engine refund beside a dashboard refund",
 				};
-				let first;
-				try {
-					first = await adminCall("POST", `/orders/${tswId}/refund`, body);
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const first = await withFaults([{
+					method: "POST",
+					urlIncludes: "/v2/refunds",
+					urlExcludes: "/v2/refunds/list",
+					bodyIncludes: tswId,
+					mode: "drop-response",
+				}], () => adminCall("POST", `/orders/${tswId}/refund`, body));
 				const hit = (await faultHits()).find((h) => h.at >= startedAt && h.mode === "drop-response");
 				assert(
 					hit && hit.providerStatus === 200 && /^re_/.test(hit.providerObject?.id ?? ""),
@@ -8364,8 +6936,6 @@ async function tapPhase() {
 				);
 				ts.engineId = hit.providerObject.id;
 				const firstReads = tapReadsOf(tswId, startedAt);
-				// Did the command complete in the same request (recovery's lookup), or does a later plain refresh's inline lookup
-				// (confirmObservedCommands) complete it?
 				const pendingAfterFirst = pendingOf(tswId).length;
 				let recoveredBy = first.status === 200 && pendingAfterFirst === 0 ? "in-request search" : null;
 				let sweepResult = null;
@@ -8398,7 +6968,6 @@ async function tapPhase() {
 					}
 				}
 				const recoveryReads = tapReadsOf(tswId, startedAt);
-				// A `found` lookup completes the command only on the owner's own detail, read in the same pass.
 				const getIds = providerRequests((l) => l.at >= startedAt && l.method === "GET" && /^\/v2\/refunds\/re_/.test(String(l.path))).map((l) => { const id = l.path.split("/").pop(); return id === ts.engineId ? "engine" : id === sibling.id ? "sibling" : "other"; });
 				(round15.tapReadCost ??= {}).ts1 = { recoveredBy, firstReads, recoveryReads, detailGets: getIds };
 				round16.ts1 = { first: codeOf(first), pendingAfterFirst, completedInSameRequest: recoveredBy === "in-request search", recoveredBy, refreshTry, firstReads, recoveryReads, detailGets: getIds };
@@ -8508,13 +7077,7 @@ async function tapPhase() {
 					const before = brief(orderRow(tswId));
 					const cbBefore = callbacksFor(tswId).length;
 					const startedAt = new Date().toISOString();
-					await fault({ method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "rewrite-response", rewrite: { matchId: ts.siblingId, set: { id: fakeId } }, times: 6 });
-					let rec;
-					try {
-						rec = await reconcileTap(tswId, "UX1 reconcile");
-					} finally {
-						await control("DELETE", "/fault");
-					}
+					const rec = await withFaults([{ method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "rewrite-response", rewrite: { matchId: ts.siblingId, set: { id: fakeId } }, times: 6 }], () => reconcileTap(tswId, "UX1 reconcile"));
 					const rewritten = (await faultHits()).filter((h) => h.at >= startedAt && h.rewritten > 0).length;
 					const reads = tapReadsOf(tswId, startedAt);
 					const fakeGets = refundGetsOf(fakeId, startedAt);
@@ -8581,13 +7144,7 @@ async function tapPhase() {
 					];
 					const omittingReconcile = async (tag, label) => {
 						const at = new Date().toISOString();
-						for (const rule of omitRules(tag)) await fault(rule);
-						let r;
-						try {
-							r = await reconcileTap(tswId, label);
-						} finally {
-							await control("DELETE", "/fault");
-						}
+						const r = await withFaults(omitRules(tag), () => reconcileTap(tswId, label));
 						const hits = (await faultHits()).filter((h) => h.at >= at);
 						return {
 							res: r,
@@ -8616,7 +7173,6 @@ async function tapPhase() {
 					assert(a.hits.omitted.length >= 2 && a.hits.redirected.length >= 1, `faults did not fire as planned: ${JSON.stringify(a.hits)}`);
 					const u = lA.discrepancy?.unshown;
 					assert(u && u.refundIds?.includes(ts.siblingId) && u.shortfallMinor === 10 && u.raisedAt, `no unshown hold: discrepancy ${JSON.stringify(lA.discrepancy ? { ...lA.discrepancy, reason: un.a.reason } : null).slice(0, 300)}; reconcile ${un.a.reconcile} incomplete "${un.a.incomplete}"`);
-					// The stored reason carries the engine's "gcc-payments: " prefix before the documented text.
 					assert(/^(gcc-payments: )?settled refunds booked but not shown by the provider/.test(String(lA.discrepancy.reason)), `block reason "${un.a.reason}"`);
 					un.a.reasonPrefixed = String(lA.discrepancy.reason).startsWith("gcc-payments: ");
 					assert(viewA.discrepancy?.unshown?.shortfallMinor === 10, `admin read lacks discrepancy.unshown: ${JSON.stringify(un.a.admin)}`);
@@ -8653,8 +7209,6 @@ async function tapPhase() {
 					const stored = ledgerOf(tswId).discrepancy;
 					const lifted = await liftStuck(tswId, "UN1", { expectOutcome: "lifted" });
 					const audit = (ledgerOf(tswId).discrepancyResolutions ?? []).at(-1);
-					// The audit entry is the resolution itself, so `unshown` sits at its top level (and on the lift response's
-					// `resolution`).
 					un.b.lift = { ...lifted, responseUnshown: lifted.unshown ? { refundIds: shortIds(lifted.unshown.refundIds ?? []), shortfallMinor: lifted.unshown.shortfallMinor } : null };
 					const lastLift = (await adminOrder(tswId)).discrepancyResolutions?.at(-1);
 					const resUnshown = lastLift?.unshown ?? audit?.unshown;
@@ -8695,14 +7249,7 @@ async function tapPhase() {
 					await sleep(6000);
 					const before = brief(orderRow(tswId));
 					const startedAt = new Date().toISOString();
-					await fault({ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "omit-object", rewrite: { matchId: r.id }, times: 6 });
-					await fault({ method: "GET", urlIncludes: `/v2/refunds/${r.id}`, mode: "rewrite-response", rewrite: { matchId: r.id, set: { status: "FAILED" } }, times: 6 });
-					let rec;
-					try {
-						rec = await reconcileTap(tswId, "DS1 disputed reconcile");
-					} finally {
-						await control("DELETE", "/fault");
-					}
+					const rec = await withFaults([{ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "omit-object", rewrite: { matchId: r.id }, times: 6 }, { method: "GET", urlIncludes: `/v2/refunds/${r.id}`, mode: "rewrite-response", rewrite: { matchId: r.id, set: { status: "FAILED" } }, times: 6 }], () => reconcileTap(tswId, "DS1 disputed reconcile"));
 					const hits = (await faultHits()).filter((h) => h.at >= startedAt).map((h) => `${h.mode}:${h.path.replace(/(re|chg)_\w+/, "<id>")}:${h.rewritten ?? ""}`);
 					const rowA = orderRow(tswId);
 					const lA = ledgerOf(tswId);
@@ -8734,20 +7281,16 @@ async function tapPhase() {
 					assert(rowA.pendingRefundAmountMinor === (before.pendingRefund ?? 0) + 5 && rowA.refundedAmountMinor === before.refunded, `money: ${JSON.stringify(before)} → ${JSON.stringify(brief(rowA))} (expected 5 reserved, refunded unchanged)`);
 					assert(ds.incompleteKind === "gap", `remote.incompleteKind ${ds.incompleteKind} (expected gap)`);
 					assert(!cbsA.includes("refunded") && !cbsA.includes("refundFailed"), `terminal callback for the disputed refund: ${JSON.stringify(cbsA)}`);
-					// While disputed the order reserves what Tap shows settled, so only totals are compared here.
 					const tcA = totalsCheck(rowA);
 					ds.totals = { problems: tcA.problems, trace: tcA.trace };
 					if (tcA.problems.length) totalsMismatches.push({ label: "DS1-disputed", providerOrderId: `${tswId.slice(0, 12)}…`, provider: "tap", problems: tcA.problems, trace: tcA.trace });
 					assert(tcA.problems.length === 0, `totals while disputed: ${JSON.stringify(tcA.problems)}`);
-					// The frozen refund's stored entry keeps the provider's figure under `reported`, not `succeeded`, so the ledger's
-					// succeeded sum equals the booked refunds.
 					const ledgerSumA = succeededRefunds(rowA).reduce((sum, e) => sum + e.succeeded.amountMinor, 0);
 					ds.frozenEntry = entryA ? { succeeded: entryA.succeeded ?? null, reported: entryA.reported ?? null, open: entryA.open ?? null, disputed: entryA.disputed ?? null, keys: Object.keys(entryA) } : null;
 					ds.l1Frozen = { ledgerSucceededSum: ledgerSumA, orderRefunded: rowA.refundedAmountMinor };
 					assert(entryA && !((entryA.succeeded?.amountMinor ?? 0) >= 5), `the frozen entry still stores succeeded for the disputed 0.05: ${JSON.stringify(ds.frozenEntry)}`);
 					assert(ledgerSumA === rowA.refundedAmountMinor, `L1 during the freeze: ledger succeeded sum ${ledgerSumA} vs order refunded ${rowA.refundedAmountMinor}`);
 
-					// Compare money and status only; the row version moves on every write.
 					const moneyOf = (row) => { const { version: _v, ...rest } = brief(row); return rest; };
 					await sleep(8000);
 					const clean = await reconcileTap(tswId, "DS1 consistent reconcile");
@@ -8941,16 +7484,12 @@ async function tapPhase() {
 					const tapBefore = await tapRetry(() => tapRefundIdsOf(tswId), "TA1 Tap refunds");
 					await control("POST", "/drop", { kind: "webhook", match: tswId });
 					const startedAt = new Date().toISOString();
-					await fault({ method: "POST", urlIncludes: "/v2/refunds", urlExcludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-response", times: 1 });
-					await fault({ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", times: 8 });
-					await fault({ method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 });
 					const body = { totalAmount: { amount: "0.11", currency: "SAR" }, merchantRefundId: `ta1-${runId.slice(-10)}`, reason: "e2e r16 observed-key refund" };
-					let first;
-					try {
-						first = await adminCall("POST", `/orders/${tswId}/refund`, body);
-					} finally {
-						await control("DELETE", "/fault");
-					}
+					const first = await withFaults([
+						{ method: "POST", urlIncludes: "/v2/refunds", urlExcludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-response", times: 1 },
+						{ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", times: 8 },
+						{ method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 },
+					], () => adminCall("POST", `/orders/${tswId}/refund`, body));
 					const hits = (await faultHits()).filter((h) => h.at >= startedAt);
 					const lost = hits.find((h) => h.mode === "drop-response");
 					assert(lost && lost.providerStatus === 200 && /^re_/.test(lost.providerObject?.id ?? ""), `no lost Tap refund answer: hits ${JSON.stringify(hits)}; refund → ${codeOf(first)} ${JSON.stringify(first.json).slice(0, 200)}`);
@@ -8976,16 +7515,9 @@ async function tapPhase() {
 						}, label);
 					const entryOf = () => refundEntries(orderRow(tswId)).find((e) => e.id === refundId) ?? null;
 					const entryView = (e) => (e ? { succeeded: e.succeeded?.amountMinor ?? null, keyObserved: e.keyObserved ?? e.succeeded?.keyObserved ?? e.identity?.keyObserved ?? null, request: e.request ? "set" : e.succeeded?.request ? "set" : null } : null);
-					// (a) A refresh whose inline lookup is starved (the plain read's charge GET passes, the lookup's is dropped).
 					await sleep(3000);
 					const r2At = new Date().toISOString();
-					await fault({ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", skip: 1, times: 3 });
-					let r2;
-					try {
-						r2 = await refresh("TA1 starved refresh");
-					} finally {
-						await control("DELETE", "/fault");
-					}
+					const r2 = await withFaults([{ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", skip: 1, times: 3 }], () => refresh("TA1 starved refresh"));
 					await sleep(2500);
 					ta.starved = { status: codeOf(r2), reads: tapReadsOf(tswId, r2At), dropped: (await faultHits()).filter((h) => h.at >= r2At).length, pending: pendingOf(tswId).length, order: brief(orderRow(tswId)), entry: entryView(entryOf()), callbacks: callbacksFor(tswId).filter((c) => c.event?.refundId === refundId).length, confirmWarns: logs().filter((l) => l.at >= r2At && /confirming refund command|stays reserved until a confirmed read/.test(String(l.message))).length };
 					await sleep(4000);
@@ -9084,8 +7616,6 @@ async function tapPhase() {
 						await fn();
 						return { label, outcome: "resolved", reachedFetch: sent > n0 };
 					} catch (e) {
-						// The client's message is generic ("request body failed validation"); the decimal-places issue is in the error's
-						// details or cause, recorded when present.
 						let detail = "";
 						try {
 							detail = JSON.stringify({ d: e?.details ?? null, c: e?.cause?.issues ?? e?.cause?.message ?? null, i: e?.issues ?? null, r: e?.raw ?? null });
@@ -9102,8 +7632,6 @@ async function tapPhase() {
 					probes.push({ ...(await probe(label, () => client.createCharge(chargeBody(amount, currency)))), expectRefused });
 				round17.tprec = { engine, probes, stubCalls: sent };
 				const problems = [];
-				// The engine's body schema refuses the amount string first (400 VALIDATION_ERROR); INVALID_AMOUNT is also a local
-				// refusal.
 				if (!(r.status === 400 && ["INVALID_AMOUNT", "VALIDATION_ERROR"].includes(r.json?.code))) problems.push(`admin refund SAR 1.005 → ${engine.code}`);
 				if (engine.refundPosts !== 0) problems.push(`${engine.refundPosts} Tap refund POSTs`);
 				if (engine.order.refunded !== before.refunded) problems.push("the order's refunds moved");
@@ -9204,15 +7732,7 @@ async function tapPhase() {
 					const tapBefore = await tapRetry(() => tapRefundIdsOf(tswId), "TA2 Tap refunds");
 					await control("POST", "/drop", { kind: "webhook", match: tswId });
 					const startedAt = new Date().toISOString();
-					await fault({ method: "POST", urlIncludes: "/v2/refunds", urlExcludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-response", times: 1 });
-					await fault({ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", times: 8 });
-					await fault({ method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 });
-					let first;
-					try {
-						first = await adminCall("POST", `/orders/${tswId}/refund`, { totalAmount: { amount: "0.12", currency: "SAR" }, merchantRefundId: `ta2-${runId.slice(-10)}`, reason: "e2e r17 observed-key refund, reconcile path" });
-					} finally {
-						await control("DELETE", "/fault");
-					}
+					const first = await withFaults([{ method: "POST", urlIncludes: "/v2/refunds", urlExcludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-response", times: 1 }, { method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", times: 8 }, { method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 }], () => adminCall("POST", `/orders/${tswId}/refund`, { totalAmount: { amount: "0.12", currency: "SAR" }, merchantRefundId: `ta2-${runId.slice(-10)}`, reason: "e2e r17 observed-key refund, reconcile path" }));
 					const hits = (await faultHits()).filter((h) => h.at >= startedAt);
 					const lost = hits.find((h) => h.mode === "drop-response");
 					assert(lost && lost.providerStatus === 200 && /^re_/.test(lost.providerObject?.id ?? ""), `no lost Tap refund answer: ${JSON.stringify(hits.map((h) => h.mode))}; refund → ${codeOf(first)}`);
@@ -9272,8 +7792,7 @@ async function tapPhase() {
 				},
 			);
 
-		// OW1: the engine's request never reaches Tap; a separate refund made straight through Tap's API carries the
-		// command's key (`reference.idempotent`) with another amount, so no read can confirm it. Operator disown.
+		// OW1: a direct Tap refund carries the command's key with another amount, so no read can confirm it; the operator disowns.
 		if (ts.siblingId)
 			await step(
 				"OW1",
@@ -9291,17 +7810,13 @@ async function tapPhase() {
 					const tapBefore = await tapRetry(() => tapRefundIdsOf(tswId), "OW1 Tap refunds");
 					await control("POST", "/drop", { kind: "webhook", match: tswId });
 					const startedAt = new Date().toISOString();
-					await fault({ method: "POST", urlIncludes: "/v2/refunds", urlExcludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 });
-					await fault({ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", times: 8 });
-					await fault({ method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 });
 					const body = { totalAmount: { amount: "0.13", currency: "SAR" }, merchantRefundId: `ow1-${runId.slice(-10)}`, reason: "e2e r17 disown" };
 					ow1Ctx.body = body;
-					let first;
-					try {
-						first = await adminCall("POST", `/orders/${tswId}/refund`, body);
-					} finally {
-						await control("DELETE", "/fault");
-					}
+					const first = await withFaults([
+						{ method: "POST", urlIncludes: "/v2/refunds", urlExcludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 },
+						{ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", times: 8 },
+						{ method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 },
+					], () => adminCall("POST", `/orders/${tswId}/refund`, body));
 					const hits = (await faultHits()).filter((h) => h.at >= startedAt);
 					const cmd = pendingOf(tswId);
 					o.first = { code: codeOf(first), message: msg(first), pending: cmd.length, droppedPosts: hits.filter((h) => h.method === "POST" && h.path === "/v2/refunds").length, hits: hits.map((h) => `${h.mode}:${h.method} ${maskIds(h.path ?? "")}`), realPosts: tapReadsOf(tswId, startedAt).refundPosts };
@@ -9384,8 +7899,7 @@ async function tapPhase() {
 				},
 			);
 
-		// OW1r: a same-key reissue after the disown. Tap replays reference.idempotent, so the reissue's POST meets the
-		// disowned outside refund; the engine must not let it complete the new command.
+		// OW1r: Tap replays reference.idempotent, so a same-key reissue meets the disowned refund and must not complete.
 		if (ow1Ctx.directId && rawJournal(tswId).find((e) => e.id === ow1Ctx.commandId)?.state === "released")
 			await step(
 				"OW1r",
@@ -9493,15 +8007,7 @@ async function tapPhase() {
 				const tapBefore = await tapRetry(() => tapRefundIdsOf(tswId), "NF1T Tap refunds");
 				await control("POST", "/drop", { kind: "webhook", match: tswId });
 				const startedAt = new Date().toISOString();
-				await fault({ method: "POST", urlIncludes: "/v2/refunds", urlExcludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 });
-				await fault({ method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", times: 8 });
-				await fault({ method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 });
-				let first;
-				try {
-					first = await adminCall("POST", `/orders/${tswId}/refund`, { totalAmount: { amount: "0.29", currency: "SAR" }, merchantRefundId: `nf1t-${runId.slice(-10)}`, reason: "e2e r19 typo release" });
-				} finally {
-					await control("DELETE", "/fault");
-				}
+				const first = await withFaults([{ method: "POST", urlIncludes: "/v2/refunds", urlExcludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 }, { method: "GET", urlIncludes: `/v2/charges/${tswId}`, mode: "drop-request", times: 8 }, { method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: tswId, mode: "drop-request", times: 8 }], () => adminCall("POST", `/orders/${tswId}/refund`, { totalAmount: { amount: "0.29", currency: "SAR" }, merchantRefundId: `nf1t-${runId.slice(-10)}`, reason: "e2e r19 typo release" }));
 				const endedAt = Date.now();
 				const cmd = pendingOf(tswId);
 				n.first = { code: codeOf(first), message: msg(first), pending: cmd.length, realPosts: tapReadsOf(tswId, startedAt).refundPosts };
@@ -9510,14 +8016,11 @@ async function tapPhase() {
 				const commandId = cmd[0].id;
 				const typo = fakeRefundId("NF1");
 				const tries = [];
-				let res;
-				for (;;) {
-					res = await adminCallRaw("POST", `/orders/${tswId}/resolve-command`, { commandId, outcome: "applied", refundIds: [typo] });
-					const inFlight = res.status === 409 && /may still be in flight/.test(String(res.json?.message ?? ""));
-					tries.push({ s: Math.round((Date.now() - endedAt) / 1000), code: codeOf(res), commandId: res.json?.commandId === commandId, inFlight });
-					if (!inFlight || Date.now() - endedAt > 240_000) break;
-					await sleep(5000);
-				}
+				const res = await retryInFlight(
+					() => adminCallRaw("POST", `/orders/${tswId}/resolve-command`, { commandId, outcome: "applied", refundIds: [typo] }),
+					() => Date.now() - endedAt > 240_000,
+					(r) => tries.push({ s: Math.round((Date.now() - endedAt) / 1000), code: codeOf(r), commandId: r.json?.commandId === commandId, inFlight: isInFlight(r) }),
+				);
 				const gated = tries.filter((t) => t.inFlight);
 				n.if1 = { tries: tries.length, first: tries[0], lastGatedAtS: gated.at(-1)?.s ?? null, acceptedAtS: tries.at(-1).s, endedWith: tries.at(-1).code, leaseEndS: cmd[0].leaseUntil ? Math.round((cmd[0].leaseUntil - endedAt) / 1000) : null };
 				round19.inflight.push({ route: "resolve-command", outcome: "applied", label: "IF1 (Tap, NF1T's command)", tries: tries.length, waitedS: tries.at(-1).s, commandIdOn409: Boolean(tries[0].commandId), endedWith: tries.at(-1).code });
@@ -9586,9 +8089,7 @@ async function tapPhase() {
 				const need = 52;
 				const made = [];
 				const errors = [];
-				// Tap's shared sandbox refuses every refund after the 16th on one charge ("Duplicate Request", still refused 30 minutes
-				// later), and any repeated amount. After 3 such refusals in a row the step stops creating and checks single-page
-				// discovery instead (NOTE MP1-LIMIT).
+				// Tap's sandbox refuses every refund after the 16th on one charge and any repeated amount; 3 refusals in a row stop.
 				let dupRun = 0;
 				for (let i = 0; i < need && errors.length <= 10 && dupRun < 3; i++) {
 					await sleep(2200);
@@ -9613,8 +8114,7 @@ async function tapPhase() {
 						"MP1-LIMIT",
 						`Tap's sandbox stopped accepting refunds on the charge after ${made.length} (0.01–${made.at(-1).amount.toFixed(2)}): ${JSON.stringify([...new Set(errors.map((e) => e.replace(/^[\d.]+: /, "")))])}; a second list page (> 50 refunds) is not reachable here, so MP1 checks single-page discovery of the ${made.length} outside refunds`,
 					);
-				// A row can still be PENDING when the reconcile reads the list. Wait until Tap's list shows every outside refund
-				// settled.
+				// Wait until Tap's list shows every outside refund settled (a row can still be PENDING).
 				await waitFor(
 					"every outside refund settled",
 					async () => {
@@ -9622,7 +8122,8 @@ async function tapPhase() {
 						const rows = (page.refunds ?? []).filter((r) => made.some((m) => m.id === r.id));
 						return rows.length === made.length && rows.every((r) => r.status === "REFUNDED");
 					},
-					{ timeoutMs: 120_000, intervalMs: 10_000 },
+					// Tap's shared sandbox has taken more than 2 minutes to settle a burst of 16 refunds.
+					{ timeoutMs: 240_000, intervalMs: 10_000 },
 				);
 				await sleep(8000);
 				const startedAt = new Date().toISOString();
@@ -9749,10 +8250,7 @@ async function tapPhase() {
 }
 
 
-/**
- * `--only tapnew`: SF1 and IF1 on one fresh Tap charge, kept out of the full Tap run so that run stays inside Pinggy's
- * 60 minutes and a stuck state here cannot touch the other scenarios.
- */
+// `--only tapnew`: SF1 and IF1 on one fresh charge, outside the full Tap run so it stays inside Pinggy's 60 minutes.
 async function tapNewPhase() {
 	log("\n══ Tap (round 18: SF1, IF1) ══");
 	const blocked = primeBrowser();
@@ -9801,12 +8299,7 @@ async function tapNewPhase() {
 		await fault({ method: "GET", urlIncludes: `/v2/charges/${C}`, mode: "drop-request", times: 8 });
 		await fault({ method: "POST", urlIncludes: "/v2/refunds/list", bodyIncludes: C, mode: "drop-request", times: 8 });
 		const before = new Set(raw().map((e) => e.id));
-		let res;
-		try {
-			res = await adminCall("POST", `/orders/${C}/refund`, { totalAmount: { amount, currency: "SAR" }, merchantRefundId: `${ref}-${runId.slice(-10)}`, reason: `e2e r18 ${ref}` });
-		} finally {
-			await control("DELETE", "/fault");
-		}
+		const res = await withFaults([], () => adminCall("POST", `/orders/${C}/refund`, { totalAmount: { amount, currency: "SAR" }, merchantRefundId: `${ref}-${runId.slice(-10)}`, reason: `e2e r18 ${ref}` }));
 		const endedAt = Date.now();
 		const cmd = raw().find((e) => !before.has(e.id) && e.state === "pending");
 		return { res, cmd, endedAt };
@@ -9900,8 +8393,6 @@ async function tapNewPhase() {
 				await sleep(1500);
 				s2.applied = { code: codeOf(a), command: a.json?.command ?? null, message: a.status === 200 ? null : mask(a.json?.message).slice(0, 240), x1: view(), order: brief(orderRow(C)), commands: (a.json?.order?.commands ?? []).map((c) => ({ state: c.state, amountMinor: c.amountMinor })) };
 				if (!(a.status === 200 && a.json?.command === "updated" && s2.applied.x1?.awaiting)) problems.push(`applied naming an unrecorded refund on the failed command → ${JSON.stringify(s2.applied)}`);
-				// A hold's reservation is the engine's `claimed` money (claimedRefundMinor), not pendingRefundAmountMinor; the admin
-				// view lists it.
 				if (!s2.applied.commands.some((c) => c.state === "awaiting_reconciliation" && c.amountMinor === 21)) problems.push(`the admin view does not list the hold reserving 21: ${JSON.stringify(s2.applied.commands)}`);
 				const replay1 = await adminCall("POST", `/orders/${C}/refund`, { totalAmount: { amount: "0.21", currency: "SAR" }, merchantRefundId: `sf1-${runId.slice(-10)}`, reason: "e2e r18 sf1" });
 				s2.replayWhileHeld = { code: codeOf(replay1), state: replay1.json?.state ?? null };
@@ -9915,8 +8406,6 @@ async function tapNewPhase() {
 					await sleep(1500);
 					s2.corrected = { code: codeOf(fix), command: fix.json?.command ?? null, message: fix.status === 200 ? null : mask(fix.json?.message).slice(0, 300), x1: view(), order: brief(orderRow(C)) };
 					if (fix.status !== 200) {
-						// failureProves rejects R1's failure report (its merchant reference is the outside refund's, not the command's
-						// merchantRefundId) before it counts SF1's ownership decision, so naming R1 alone is refused.
 						note("SF2-REFUSED", `applied naming R1 (assigned to this command by SF1's ownership decision) on the hold → ${s2.corrected.code}: ${s2.corrected.message?.slice(0, 120)}`);
 						const own = await ownerCallWaiting(C, { refundIds: [r.r1], commandId: X1, reason: "e2e r18 SF2: R1 is this command's failed refund" }, "tap", { label: "SF2" });
 						await sleep(1500);
@@ -9940,7 +8429,6 @@ async function tapNewPhase() {
 				const problems = [];
 				const R2 = r.r2;
 				const t0 = new Date().toISOString();
-				// The drop rules must come first (the first matching rule wins), so the FAILED rewrite is lifted for the dispatch only.
 				await control("DELETE", "/fault");
 				const lost = await lostCommand("0.22", "if1");
 				await rewriteR1();
@@ -9949,19 +8437,17 @@ async function tapNewPhase() {
 				const leaseUntil = cmdOf(X2)?.leaseUntil ?? null;
 				const reason = "e2e r18 IF1: in-flight gate";
 				const tries = [];
-				let ok = null;
 				const start = Date.now();
-				for (;;) {
-					const res = await ownerRaw({ refundIds: [R2], commandId: X2, reason });
-					const at = Date.now();
-					tries.push({ s: Math.round((at - lost.endedAt) / 1000), code: codeOf(res), commandId: res.json?.commandId === X2, inFlight: /may still be in flight/.test(String(res.json?.message ?? "")) });
-					if (!(res.status === 409 && tries.at(-1).inFlight)) {
-						ok = { res, at };
-						break;
-					}
-					if (at - start > 240_000) break;
-					await sleep(5000);
-				}
+				let at;
+				const answer = await retryInFlight(
+					() => ownerRaw({ refundIds: [R2], commandId: X2, reason }),
+					() => at - start > 240_000,
+					(r) => {
+						at = Date.now();
+						tries.push({ s: Math.round((at - lost.endedAt) / 1000), code: codeOf(r), commandId: r.json?.commandId === X2, inFlight: /may still be in flight/.test(String(r.json?.message ?? "")) });
+					},
+				);
+				const ok = isInFlight(answer) ? null : { res: answer, at };
 				const first = tries[0];
 				const last409 = tries.filter((t) => t.inFlight).at(-1);
 				f.dispatch = { code: codeOf(lost.res), realPosts: reads(t0).refundPosts, leaseAfterDispatchS: leaseUntil ? Math.round((leaseUntil - lost.endedAt) / 1000) : null };
@@ -9986,7 +8472,6 @@ async function tapNewPhase() {
 					return out;
 				})();
 				await sleep(3000);
-				// R1 is still read FAILED through the rewrite here, so the three-way check waits for SF1c/TN9 (Tap's truth).
 				const lg = `order after IF1 ${JSON.stringify(brief(orderRow(C)))} (three-way check in SF1c/TN9)`;
 				if (brief(orderRow(C)).pendingRefund !== 0) problems.push(`still reserved ${brief(orderRow(C)).pendingRefund}`);
 				f.ledger = lg;
@@ -10059,8 +8544,6 @@ async function crossChecks() {
 				`callbackIds delivered more than once: ${JSON.stringify(dupIds)}`,
 			);
 			const money = all.filter((c) => c.event);
-			// A void total can change more than once (`:<n>` suffix), so the callback ID is the key there. A capture correction
-			// (`correction: true`, `<id>:corrected:<n>`) is its own money event, and so is every later `:moved:<n>` movement.
 			const isCaptureMove = (c) => c.type === "captured" && (c.correction === true || /:(corrected|moved):\d+$/.test(c.callbackId));
 			const moneyKey = (c) =>
 				c.type === "voided" || isCaptureMove(c)
@@ -10102,15 +8585,10 @@ async function crossChecks() {
 					);
 			}
 			assert(problems.length === 0, problems.join("; "));
-			// `<provider>:<kind>:<nativeId>[:event][:total]`, every variable segment percent-encoded.
 			const OP_ID =
-				/^(moyasar|tap):(captured|refunded|voided):([^:]+)(:(pending|succeeded|failed|corrected|moved))?(:\d+)?$/; // capture changes: `:moved:<n>`, `:corrected:<n>`
+				/^(moyasar|tap):(captured|refunded|voided):([^:]+)(:(pending|succeeded|failed|corrected|moved))?(:\d+)?$/;
 			const ORDER_ID = /^(moyasar|tap):[^:]+:v\d+:[a-z_]+$/i;
 			const badIds = [];
-			// Operation callbacks (captured/refunded/voided) use the operation shape; every other callback, including `canceled`
-			// for an unpaid checkout (it carries an event but no native money ID), uses the order shape
-			// `<provider>:<reference>:v<version>:<status>`. A provider-pending refund's `refundPending` (and a later
-			// `refundFailed`) carries the operation shape `<provider>:refunded:<refundId>:pending|failed`.
 			const opCallbacks = money.filter(
 				(c) =>
 					["captured", "refunded", "voided"].includes(c.type) ||
@@ -10176,8 +8654,7 @@ async function crossChecks() {
 					);
 				}
 			}
-			// CP1 decides 3.00 on a payment Moyasar shows captured 5.00 (a deliberate operator correction below the truth), so that
-			// order's capture mismatch is expected and noted.
+			// CP1 deliberately decides 3.00 on a payment Moyasar shows captured 5.00, so that mismatch is expected.
 			const cp1Order = round13.cp1Order;
 			const deliberate = ledgerMismatches.filter((m) => m.label.startsWith("L1/") && cp1Order && m.providerOrderId === `${cp1Order.slice(0, 12)}…` && m.problems.every((p) => /^(captured|refundable): order 300 vs provider 500/.test(p)));
 			if (deliberate.length) note("L1-CP1", `CP1's order books the operator's 3.00 against Moyasar's 5.00 (deliberate correction): ${JSON.stringify(deliberate[0].problems)}`);
@@ -10240,7 +8717,6 @@ async function crossChecks() {
 				for (const c of cbs) {
 					const t = totalsOf(c);
 					if (prev) {
-						// An operator capture correction lowers the capture by design (correction: true).
 						if (t.captured < prev.captured && c.correction === true)
 							(round13.x9Corrections ??= []).push(`${row.orderReferenceId.slice(0, 13)}…: captured ${prev.captured} → ${t.captured} (correction)`);
 						else if (t.captured < prev.captured)
@@ -10251,7 +8727,6 @@ async function crossChecks() {
 							problems.push(
 								`${row.orderReferenceId}: refunded ${prev.refunded} → ${t.refunded} at ${c.type}`,
 							);
-						// A refund recorded after a void may lower what the void books (documented); otherwise the void total only rises.
 						if (t.voided < prev.voided && !(t.refunded > prev.refunded))
 							problems.push(
 								`${row.orderReferenceId}: voided ${prev.voided} → ${t.voided} at ${c.type} without a refund`,
@@ -10327,8 +8802,6 @@ async function crossChecks() {
 		"Round 9 (N8-1 regression): every reconcile that recorded a discrepancy block answered 409 RECONCILE_FAILED, never 502",
 		async () => {
 			assert(blockReconciles.length > 0, "no block was recorded through a reconcile");
-			// A reconcile that raises only the unshown-refund hold answers 200 with the hold on the order; 409 RECONCILE_FAILED
-			// applies only while a read meets impossible money. Those are recorded as NOTE N9-UNSHOWN, not checked here.
 			const unshown = blockReconciles.filter((r) => /^UN1/.test(r.step));
 			if (unshown.length) note("N9-UNSHOWN", `reconciles that raised only discrepancy.unshown answered ${JSON.stringify(unshown.map((r) => `${r.step} ${r.status} ${r.code ?? ""}`.trim()))} (the hold is stored and refunds answer 409 PROVIDER_DISCREPANCY)`);
 			const bad = blockReconciles.filter(
@@ -10381,12 +8854,10 @@ async function crossChecks() {
 				orderLeaks.length === 0,
 				`${orderLeaks.length} engine log lines name a merchant order reference: ${JSON.stringify(orderLeaks.slice(0, 4).map((l) => `${l.level}: ${l.message.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "<uuid>").slice(0, 200)}`))}`,
 			);
-			// `raw` copies are minimal, so no log line (any level, http included) and no stored order row carries the payer's
-			// identity (email, name).
+			// No engine log line and no stored order row may carry the payer's identity.
 			const identity = [BUYER.email, ADMIN.email, BUYER.name, ADMIN.name, "Test Buyer"];
 			const allLines = logs();
 			const anyLeaks = allLines.filter((l) => identity.some((v) => JSON.stringify(l).includes(v)));
-			// The harness's own http lines (server.mjs) are recorded but only engine lines must be clean.
 			const identityLeaks = anyLeaks.filter((l) => l.level !== "http");
 			const rowLeaks = sql('SELECT * FROM "gccPaymentOrder"').filter((r) =>
 				identity.some((v) => JSON.stringify(r).includes(v)),
@@ -10570,8 +9041,6 @@ async function crossChecks() {
 		async () => {
 			const all = logs();
 			const errors = all.filter((l) => l.level === "error");
-			// A checkout creation that failed on the network is not a money outcome; it rightly logs at error, so it is excluded
-			// here.
 			const unknownErrors = errors.filter(
 				(l) =>
 					/network error|fetch failed|outcome|void failed|refund failed|cancel failed/i.test(
@@ -10709,7 +9178,6 @@ async function crossChecks() {
 				if (Array.isArray(value)) return value.forEach((v, i) => walk(v, `${path}[${i}]`, row));
 				if (value && typeof value === "object") {
 					for (const [key, child] of Object.entries(value)) {
-						// The scrubber drops every *_url field, so any url-named key (null included) fails.
 						if (
 							/^(authentication_value|authentication_token|cavv|xid|cryptogram|eci_cryptogram|tavv)$/i.test(
 								key,
@@ -10772,9 +9240,7 @@ async function crossChecks() {
 		"Server log has zero Tap refund-discovery or charge-discovery warnings",
 		async () => {
 			const all = logs();
-			// TI1 and TI2 fail POST /v2/refunds/list on purpose, and the adapter logs each such partial discovery at warn. A
-			// "listing refunds failed … network error" line within 60 s after an injected refund-list fault is that scenario's
-			// evidence, not a discovery problem.
+			// TI1 and TI2 fail the refund list on purpose; a discovery warn within 60 s of that fault is their evidence.
 			const injectedList = all
 				.filter(
 					(l) => l.message === "provider fetch fault injected" && l.path === "/v2/refunds/list",
@@ -10788,8 +9254,7 @@ async function crossChecks() {
 					`${l.message} ${l.args ? JSON.stringify(l.args) : ""}`,
 				),
 			);
-			// UX1, UN1 and DS1 rewrite, omit or redirect Tap reads on purpose; a discovery line within 60 s after such an injected
-			// response is that scenario's evidence (counted separately).
+			// UX1, UN1 and DS1 alter Tap reads on purpose; a discovery line within 60 s of that is their evidence.
 			const injectedR12 = all
 				.filter((l) => ["provider response rewritten", "provider response object omitted", "provider request redirected"].includes(l.message) && /^\/v2\/(refunds|charges)/.test(l.path ?? ""))
 				.map((l) => Date.parse(l.at));
@@ -10805,8 +9270,7 @@ async function crossChecks() {
 		},
 	);
 
-	// A provider rate limit during webhook processing answers 503 PROVIDER_RATE_LIMITED with a warn log. It cannot be
-	// forced against the shared sandbox, so this checks whatever happened naturally.
+	// A 503 PROVIDER_RATE_LIMITED cannot be forced against the shared sandbox, so this checks what happened naturally.
 	{
 		const all = logs();
 		const tapResponses = all.filter(
@@ -10915,8 +9379,7 @@ async function crossChecks() {
 
 async function main() {
 	log(`run ${runId}; data in ${DATA.replace(here, "")}`);
-	BASE = await startTunnel();
-	AUTH = `${BASE}/api/auth`;
+	setBase(await startTunnel());
 	log(`tunnel ${tunnelKind} <tunnel> (host masked)`);
 	startServer(BASE);
 	await waitFor("local server", async () => (await fetch(`${LOCAL}/health`)).ok, {
@@ -10932,7 +9395,7 @@ async function main() {
 			},
 			{ timeoutMs: 90_000, intervalMs: 2000 },
 		);
-		// The non-public probe is retried too: a tunnel that just came up can fail one fetch.
+		// A tunnel that just came up can fail one fetch.
 		const blocked = await waitFor("non-public probe", () => fetch(`${BASE}/api/auth/get-session`), { timeoutMs: 60_000, intervalMs: 3000 });
 		return `GET ${BASE.replace(/https:\/\/([^.]+)/, "https://<tunnel>")}/payment/ping → ${res.status}; non-public path → ${blocked.status}`;
 	});
@@ -10948,8 +9411,7 @@ async function main() {
 		}
 	} finally {
 		if ((createdWebhookId || createdWebhookIds.size) && !keepWebhook) {
-			// ensureWebhook never deletes duplicates, so delete every webhook on this run's tunnel host (and every ID this run
-			// created), whatever its path.
+			// ensureWebhook never deletes duplicates, so delete every webhook on this run's tunnel host.
 			await step(
 				"C1",
 				"Delete every Moyasar webhook this run created (all webhooks on this run's tunnel host)",
@@ -10990,16 +9452,9 @@ async function main() {
 						ledgerMismatches,
 						totalsMismatches,
 					},
-					round10: redact(JSON.parse(JSON.stringify(round10))),
-					round11: redact(JSON.parse(JSON.stringify(round11))),
-					round12: redact(JSON.parse(JSON.stringify(round12))),
-					round13: redact(JSON.parse(JSON.stringify(round13))),
-					round14: redact(JSON.parse(JSON.stringify(round14))),
-					round15: redact(JSON.parse(JSON.stringify({ ...round15, tapRefundGets: globalThis.__tapRefundGets ?? {} }))),
-					round16: redact(JSON.parse(JSON.stringify(round16))),
-					round17: redact(JSON.parse(JSON.stringify(round17))),
-					round18: redact(JSON.parse(JSON.stringify(round18))),
-					round19: redact(JSON.parse(JSON.stringify(round19))),
+					...Object.fromEntries(
+						Object.entries({ round10, round11, round12, round13, round14, round15: { ...round15, tapRefundGets: globalThis.__tapRefundGets ?? {} }, round16, round17, round18, round19 }).map(([k, v]) => [k, redact(JSON.parse(JSON.stringify(v)))]),
+					),
 				},
 				null,
 				2,
